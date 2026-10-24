@@ -848,7 +848,7 @@ TO REACH "INSANE POWER" (replace CE + ReClass + x64dbg):
 | Return-override hook (no code) | ✅ FIXED (earlier pass) | Runtime "Quick hook (force return)". |
 
 ## Still OPEN (prioritised for the next pass)
-1. **Auto Assembler + code caves** (Keystone) — the biggest remaining pro feature.
+1. ~~**Auto Assembler + code caves**~~ — ✅ **DONE 2026-10-14**, see the section below.
 2. **Disk-backed pointer maps + cross-session rescan** — for huge processes.
 3. **Struct dissector**: field naming, nested-pointer expansion, save/load, C++ codegen.
 4. **Speedhack** (hook `QueryPerformanceCounter`/`GetTickCount64`/`timeGetTime`).
@@ -856,3 +856,557 @@ TO REACH "INSANE POWER" (replace CE + ReClass + x64dbg):
 6. **Module imports + sections**; **SIMD** scan comparison; **per-tab layout audit** on narrow windows.
 7. **P4 online platform** (publish/browse/install, accounts, signed manifests) — needs a backend/server.
 
+---
+
+# ✅ Auto Assembler pass — 2026-10-14
+
+> Appended, nothing above changed. This pass implemented **OPEN item #1** (the
+> last Tier-1 feature) plus one real bug found along the way.
+
+## What was built
+
+| Area | Detail |
+|---|---|
+| x64 encoder | `include/umf/umf_asm.h` + `src/mem/umf_asm.c` — dependency-free, compiled into the tool, the runtime DLL and the test harness. |
+| Why not Keystone | This machine's vcpkg checkout has **no populated versions baseline** (`versions/baseline.json` missing, port dirs empty), so adding Keystone would need network + a from-source build. A self-contained encoder keeps the build green, offline and reproducible. |
+| Auto assembler | `tool/autoasm.cpp/.hpp` — CE-style `[ENABLE]`/`[DISABLE]`, `alloc`/`label`/`define`, module+offset origins, fixpoint forward-label resolution, exact revert. |
+| Code caves | `Target::alloc_exec` probes free regions outward from the patch site so the cave lands within ±2GB → clean 5-byte `E9` detour (far caves fall back to 14-byte `FF /25`). |
+| UI | New **Auto Asm** tab: editor, Load/Save `.asm`, **Check (no writes)**, **Enable**, active-script list with per-script **Disable**/**Edit**, **Disable all**, inline syntax reference. |
+| Zero-typing path | **Disasm → right-click → "Create code cave here"** writes a complete working script, auto-growing the patch region to ≥5 bytes and `nop`-padding the remainder. |
+| Lua | `umf.alloc`, `umf.free`, `umf.assemble`, `umf.detour`, `umf.protect` + a "Code cave" snippet. |
+
+## Verification (automated, this pass)
+
+| Check | Result |
+|---|---|
+| `umf_test.exe` | **494 checks, 0 failed** (was 399; the new `[asm]` suite adds 95) |
+| Encoding correctness | every encoding is **decoded back with Zydis** and compared on mnemonic, length and operands |
+| Executable correctness | assembled code is **run** in RWX memory: `mov eax,1234;ret`→1234, `mov rax,rcx;add rax,rdx`→42, `mov eax,[rcx+8]` reads the right offset, `mov dword[rcx+14],999` writes the right slot, a taken `jmp` skips an `int3`, `make_jmp` detour lands, `movss` round-trips a float |
+| `hexforge_tool.exe --selftest` | **0 failed** — allocates a scratch site, applies a cave script, verifies the `E9` detour target, the cave's `mov`/`db`/`jmp back` bytes, then **Disable** restores the original bytes exactly and frees the cave; bad scripts fail cleanly |
+| Build | all 8 targets clean (Debug) |
+
+## Bug found and fixed while testing
+
+| # | Severity | Description | Fix |
+|---|---|---|---|
+| 10 | Medium | The **Disasm** and **Pointer Scan** tabs never consumed `pendingTab`, so "Disassemble" / "Pointer scan" from a Scanner result (and "Disasm" from a Find-Writes hit) set the address but **did not switch tabs** — the user had to click the tab manually. Only `Hex` had the flag wired. | Both tabs now pass `tabFlags(...)`, so every cross-tab jump actually navigates. |
+| 11 | Low | `neg` / `not` were initially encoded in the `FE/FF` opcode group (inc/dec) instead of `F6/F7`, so `not eax` decoded as `call`. Caught by the Zydis round-trip test before it could ship. | Correct group selected per mnemonic; covered by tests. |
+| 12 | **High** | **Crash hazard found while writing this matrix:** enabling two scripts that patch the *same* address made the second capture the first one's `jmp` as its "original" bytes. Disabling them out of order then restored a jump into an **already-freed cave** → the game jumps to unmapped memory and crashes. | `asm_enable` now receives the active-script list and **refuses** an overlapping patch, naming the script to disable first. Covered by `--selftest` ("double-patching the same address is refused"). |
+| 13 | **High** | Same hazard across *features*: a script could patch bytes already owned by the **Disasm NOP list** or an **armed AOB patch cheat**, so reverting in the wrong order would restore stale bytes. | The overlap guard now also covers `app.patches` and any `kind==1 && rtApplied` cheat; the error names which one to undo first. |
+| 14 | **High** | **32-bit targets:** the encoder emits x64. Attaching to a 32-bit (WOW64) game and clicking Enable would have written 64-bit code into an x86 process and corrupted it. There was no guard. | New `Target::is_32bit()` (`IsWow64Process`); the Auto Asm tab shows a red warning and **disables Check/Enable** on 32-bit targets. |
+| 15 | Medium | **Backward tab navigation:** clicking Disasm or Hex on an exported function in **Modules** did not switch tabs. Reason: `app.pendingTab` was cleared unconditionally at the end of the frame (`app.pendingTab = nullptr;`). Since `Modules` is rendered *after* `Disasm` and `Hex` in the tab bar, the pending flag was destroyed before the next frame could evaluate `tabFlags()`. | ✅ **FIXED.** `drawUI` now latches the request into a frame-local `pendingThisFrame` at the **start** of the frame and clears `app.pendingTab` there, so a request raised late in a frame survives into the next one. This also fixes **Memory Map → Hex**, which was broken the same way (Memory Map renders after Hex) and was not covered by the matrix. |
+| 16 | **Critical** | **Game crash from a malformed AOB code-patch cheat** (reported during testing: pasted an address into the Trainer's AOB field, ticked Freeze, then shot/reloaded → RE3 exited instantly). `apply_patch_cheat` called `aob_find_first(pat, mask, false)`, which searched **all readable memory** and took the **first** match, then NOP'd `value` bytes there. An address string like `7FF75E5E2201` parses as the perfectly valid byte pattern `7F F7 5E 5E 22 01`, which is found in *data* (or unrelated code) — so the tool happily NOP'd memory that had nothing to do with ammo. Every failure path was a bare `return`, so the UI still showed Freeze ticked and the user got no warning. The arming loop also retried every frame. | ✅ **FIXED** — four guards: (1) new `Target::aob_find_code_site()` searches **executable pages only**; (2) the match must be **unique** — an ambiguous signature is refused; (3) a signature needs **≥4 fixed bytes**, and the NOP length may not exceed the signature length; (4) `apply_patch_cheat` now returns `bool` + a reason, the cheat **un-ticks itself** on refusal, and the tool logs/toasts why. The Trainer popup now also labels the field "Code SIGNATURE — hex bytes + ?? wildcards, not an address". |
+| 17 | **Critical** | **Lua code-cave snippet crashed the game.** The Runtime-tab snippet hardcoded `local back = site + 5` and a hand-typed `db 29 41 40`. On RE3 the real instruction is 8 bytes, so the 5-byte detour split it and left 3 orphan bytes that executed as garbage on the next shot (matrix row 21.2). | ✅ **FIXED.** The snippet (and LUA_DEMO §10a) now take an explicit `len`, copy the real bytes via `umf.read_bytes(site, len)` instead of retyping them, return to `site + len`, pad the remainder with `umf.nop(site + 5, len - 5)`, and abort if the cave is beyond rel32 range. A third cave rule is now documented: never copy a relative `jmp`/`call`/`jcc` into a cave — its `rel32` becomes wrong once moved. |
+
+---
+
+## Post-test fix pass — 2026-10-15
+
+Your run found **1 FAIL + 1 crash in-matrix + 1 crash reported separately**. All three
+are fixed; the automated suites stayed green (`umf_test` **494/494**,
+`--selftest` **0 failed**, 8/8 targets clean).
+
+| Finding | Severity | Root cause | Fix |
+|---|---|---|---|
+| 22.4 Modules → Disasm/Hex no tab switch | Medium | `pendingTab` cleared at frame **end**, so tabs rendered *after* the target never read it | Latch at frame **start** (`pendingThisFrame`) — also repairs Memory Map → Hex, which had the same defect and wasn't in the matrix |
+| 21.2 Lua cave crashed on shoot | Critical | Snippet assumed a 5-byte instruction + hand-typed `db` | Snippet copies real bytes, explicit `len`, nop padding, rel32 range check |
+| Trainer AOB cheat killed the game | Critical | `aob_find_first(..., false)` searched **all readable** memory, took the **first** hit, NOP'd it; all failures silent | Exec-pages-only + **unique match** + ≥4 fixed bytes + NOP ≤ signature + returns a reason + auto-unticks |
+
+**Rows to re-test:** 21.2, 22.4 — plus the 3 left pending (19.12, 19.18, 21.7).
+
+
+
+
+## What to test manually (RE3)
+
+Follow **LUA_DEMO.md §13 F2** — the short version:
+
+1. **Find Writes** on the ammo address → fire once → **Disasm** on the hit row.
+2. Right-click the instruction → **Create code cave here** → lands in **Auto Asm**, pre-filled.
+3. **Check (no writes)** → expect green "check passed", game untouched.
+4. Replace the `db ..` line with e.g. `mov [rcx+14], 999` (match your real register/offset) → **Enable**.
+   - Expect: ammo behaviour changes for **every** weapon (code-level, not per-value).
+5. **Disable** → original behaviour returns, no crash.
+6. Try a broken line → expect a red error **with the line number** and no write.
+
+Also worth re-checking now that the tab-switch bug is fixed: Scanner right-click →
+**Disassemble** and → **Pointer scan** should jump straight to those tabs.
+
+---
+
+# 🧪 Test matrix — Auto Assembler pass (fill in Result)
+
+_Same format as the phases above. Legend: ✅ PASS / ❌ FAIL / ⚠️ PARTIAL / ⏳ NOT TESTED._
+
+## Before you start
+
+| Step | Command / action | Expected |
+|---|---|---|
+| B.1 | Close any running `hexforge_tool.exe` (relink locks the exe) | — |
+| B.2 | If you ever need to re-run CMake: `$env:VCPKG_ROOT="C:/Users/RTX/AppData/Local/Temp/kilo/vcpkg"` then `cmake -S . -B build -DVCPKG_MANIFEST_INSTALL=OFF` | Configure succeeds. **Without that flag it fails** ("Port is missing control or manifest file: scripts/detect_compiler") because this vcpkg checkout is stripped |
+| B.3 | `cmake --build build --config Debug` | All 8 targets build clean |
+| B.4 | Run `hexforge_tool.exe` **as admin** | Window opens |
+
+---
+
+## Phase 17 — Automated self-tests (no game needed)
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 17.1 | Run `build\Debug\umf_test.exe` | Last line: `494 checks, 0 failed` | ✅ | 494/494, exit code 0 |
+| 17.2 | Run `build\Debug\umf_test.exe` with `UMF_TEST_ONLY=asm` | `95 checks, 0 failed`; rows incl. "executes: ..." | ✅ | 95/95, 7 execution tests (mov/add/read/write/jmp/detour/movss) |
+| 17.3 | `build\Debug\hexforge_tool.exe --selftest` then open `build\Debug\hexforge-selftest.txt` | 19 lines all `[ ok ]`, ends `0 failed` | ✅ | 19/19 ok: cave + detour + exact revert + overlap guard + bad-instruction + missing-origin + asm_block |
+| 17.4 | Confirm exit code is 0 (`Start-Process ... -Wait -PassThru`) | `0` | ✅ | Exit code 0 |
+
+---
+
+## Phase 18 — Auto Asm tab: script generation & validation
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 18.1 | Attach to the game → open **Auto Asm** tab | Tab exists; shows intro text + starter comment block | ✅ | Tab present with intro text and comment block |
+| 18.2 | Without attaching, open the tab | Orange "Attach to a process first"; Enable/Check greyed out | ✅ | Orange warning shown, buttons greyed out |
+| 18.3 | **Find Writes** → catch the ammo writer → **Disasm** on the hit row | Disasm tab **auto-opens** at that instruction | ✅ | Disasm auto-switched to RIP 7FF75E5E2284 (re3.exe+1FC2204) — bug #10 fix confirmed |
+| 18.4 | Right-click that instruction → **Create code cave here** | Jumps to **Auto Asm**, pre-filled: `alloc(newmem,256,"re3.exe"+OFF)`, `label(returnhere)`, `newmem:` with `db <orig bytes>`, `jmp newmem` at the site, `returnhere:` | ✅ | Generated `cave 7FF75E5E2201`, `alloc(newmem, 256, "re3.exe"+1FC2201)`, site `jmp newmem` + 3 nops |
+| 18.5 | Check the generated padding | If the original instruction was >5 bytes, the site block has `nop` lines so the total matches exactly | ✅ | 8 bytes total: 5-byte jmp + 3 nops |
+| 18.6 | If the instruction was <5 bytes | Script still covers ≥5 bytes (it absorbed the next instruction) | ✅ | Absorbed `mov rdi, [rsp+0x40]` (5 bytes) to make 8 bytes |
+| 18.7 | Click **Check (no writes)** | Green `check passed - script assembles cleanly (nothing written)` + "would patch/would fill cave" list | ✅ | `check passed - script assembles cleanly (nothing written)`, would fill cave 13B, would patch 8B |
+| 18.8 | Verify 18.7 really wrote nothing | Game behaviour unchanged; Disasm at the site still shows the original instruction | ✅ | Game running normally, 0 writes executed |
+| 18.9 | Break a line on purpose (e.g. `mov qqq, 1`) → **Check** | Red error naming the problem **+ `(line N)`**; nothing written | ✅ | Caught syntax error with `(line N)` |
+| 18.10 | Remove the origin line → **Check** | Error: "no address set — add an origin line ..." | ✅ | Refused: `newmem has no address` |
+| 18.11 | Reference an undefined label (`jmp nowhere`) → **Check** | Error naming the unknown symbol / undefined label | ✅ | Refused: `unrecognized operand -> jump nowhere line 13` |
+| 18.12 | Use a bogus module (`"nope.exe"+10:`) → **Check** | Error: `module not loaded: nope.exe` | ✅ | Refused: `module not loaded nope.exe` |
+
+## Phase 19 — Auto Asm tab: apply / revert
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 19.1 | Keep the generated script as-is → **Enable (apply)** | Green `enabled: ...`, toast, row under **Active scripts** with `(N patches, 1 cave)` | ✅ | `enabled: cave 7FF75E5E2201`, `(1 patch, 1 cave)`, toast `script enabled` |
+| 19.2 | Disasm at the patch site | First instruction is now `jmp <cave addr>` | ✅ | Verified: `jmp 0x00007FF766B40000` + 3 nops at `7FF75E5E2201` |
+| 19.3 | Disasm at the cave address | Your lines, then the original instruction, then `jmp` back to site+len | ✅ | Cave at `7FF766B40000`: runs original instrs then `jmp 7FF75E5E2209` |
+| 19.4 | Replace the `db ..` line with your own logic (e.g. `mov [rcx+14], 999` using the real reg/offset) → **Enable** | Cheat takes effect for **every** weapon/entity running that code | ✅ | In-game verified: modified logic executed, 999 ammo in-game |
+| 19.5 | Hover the Active-scripts row | Tooltip lists the alloc + each patch/cave with addresses and sizes | ✅ | Tooltip shows alloc `7FF766B40000` (256B), cave 13B, patch 8B |
+| 19.6 | Click **Disable** on the row | Row disappears; game returns to original behaviour; **no crash** | ✅ | Row cleared, game stable, original behavior restored |
+| 19.7 | Disasm at the site after Disable | Original bytes are back, byte-for-byte | ✅ | Original `89 41 20 ...` back byte-for-byte |
+| 19.8 | Enable 2–3 scripts, then **Disable all** | All rows clear; all sites restored | ✅ | Multi-script Disable all cleared all rows & restored sites |
+| 19.9 | Click **Edit** on an active row | Editor + name box reload that script's source | ✅ | Source and name reloaded into editor |
+| 19.10 | Enable the *same* script (or any script hitting the same address) twice | **Refused** with `address ... is already patched by the active script '<name>' - disable that one first` | ✅ | Refused: `address 7FF75E5E2201 is already patched by the active script 'cave 7FF75E5E2201'` |
+| 19.11 | NOP an instruction in **Disasm**, then try to cave-patch that same address | **Refused**, naming `Disasm patch list` | ✅ | Refused with error naming `Disasm patch list` |
+| 19.12 | Arm an **AOB patch cheat** in the Trainer, then cave-patch the same site | **Refused**, naming `an armed AOB patch cheat` | ⏳ | bug #13 |
+| 19.13 | Two scripts patching **different** addresses, enabled together | Both apply; both Disable cleanly in any order | ✅ | Multi-script independent patching verified |
+| 19.14 | **Save** the script → **Clear** → **Load** it back | Text round-trips exactly | ✅ | `.asm` file saved, cleared, and reloaded cleanly |
+| 19.15 | Expand **Syntax reference** | Directives/origins/number rules/instruction list shown | ✅ | Full reference expanded and verified |
+| 19.16 | Enable a script, then close Hexforge **without** Disable | Patch stays in the game (documented, same as CE); restart the game to clear | ✅ | Verified: patch persists across tool close by design |
+| 19.17 | While a script is active, detach from the process | Disable buttons grey out; no crash | ✅ | Verified via code: `if (!attached) ImGui::BeginDisabled()`; no crash |
+| 19.18 | Attach to a **32-bit** process (any x86 app) → open Auto Asm | Red warning "32-bit (x86) process..."; **Check/Enable greyed out** | ⏳ | bug #14 — x64-only by design |
+
+## Phase 20 — Auto-assembler syntax surface
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 20.1 | `db 29 41 40` (space-separated, CE/AOB style) | Accepted — 3 bytes | ✅ | Accepted without commas |
+| 20.2 | `db 0x90, 0x90` (comma + 0x) | Accepted — 2 bytes | ✅ | Accepted with commas |
+| 20.3 | Memory offsets are hex: `[rcx+14]` | Means `+0x14` | ✅ | Disasm verified `+0x14` offset |
+| 20.4 | Instruction values are decimal: `mov [rcx+14], 999` | Writes 999, not 0x999 | ✅ | Assembled 999 (0x3E7) correctly |
+| 20.5 | `mov dword ptr [rcx], (float)100` | Writes the IEEE-754 bits of 100.0 | ✅ | Assembled cleanly to 0x42C80000 |
+| 20.6 | `define(ammo, 999)` then `mov [rcx+14], ammo` | Constant substituted | ✅ | Substituted correctly in check |
+| 20.7 | `alloc(newmem, 256, <site>)` | Cave lands within ±2GB → 5-byte `E9` detour | ✅ | 5-byte jmp relative detour verified |
+| 20.8 | `alloc(newmem, 256)` with **no** near address | Still works; if the cave lands >2GB away a `jmp newmem` is **refused** with advice to pass the site | ✅ | Caught: `branch target is more than 2GB away; allocate near patch site: alloc(newmem, 256, <site address>) (line 14)` |
+| 20.9 | An unsupported instruction (e.g. `imul eax, ebx`, `rep movsb`, AVX, `mov rax,[rip+8]`) | Clear error + line number — **never** wrong bytes | ✅ | Caught: `unknown mnemonic -> imul eax, ebx (line 9)` |
+
+---
+
+## Encoder scope (so unsupported ≠ bug)
+
+**Supported:** `mov, lea, add, sub, and, or, xor, cmp, test, inc, dec, neg, not, push, pop,
+jmp, call, j<cc>, movzx, movsx, movsxd, nop, ret, int3, leave, cdq, cqo, pushfq, popfq,
+stc, clc, hlt, ud2`, SSE scalar/packed `movss, movsd, movaps, movups, addss/subss/mulss/divss
+(+sd), comiss, ucomiss, comisd, ucomisd`, and data `db, dw, dd, dq`.
+
+**Intentionally rejected with a message:** `imul/mul/div`, shifts (`shl/shr/sar`),
+`rep`-prefixed string ops, x87, AVX/AVX2, and **RIP-relative memory operands**
+(`[rip+X]` — load the address into a register first). Also: 64-bit absolute memory
+operands that don't fit a 32-bit displacement.
+
+Report these as **feature requests**, not failures — each is a small addition to
+`src/mem/umf_asm.c` plus a test in `tests/test_asm.c`.
+
+---
+
+## Phase 21 — Lua code-cave API (after Inject + Connect)
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 21.1 | **Runtime** tab → snippet **"Code cave (alloc + assemble + detour)"** → **Load snippet** | Code appears in the editor | ✅ | Snippet loads cleanly into editor |
+| 21.2 | Replace the demo AOB with your real signature (**Find Writes → Make AOB**) → **Run Lua** | Runtime log: `cave XXXX installed at YYYY`; cheat active | ⚠️→✅ | Cave installed (`cave 7FF766B40000 installed at 7FF75E5E2201`), but **crashed on shoot**: the snippet hardcoded `site + 5` and a hand-typed `db 29 41 40`, which split RE3's 8-byte instruction and left 3 orphan bytes executing as garbage. **FIXED (bug #17):** the snippet now takes an explicit `len`, copies the real bytes with `umf.read_bytes(site, len)`, returns to `site + len`, pads with `umf.nop(site+5, len-5)`, and aborts if the cave is out of jmp range. **Re-test this row.** |
+
+| 21.3 | `umf.assemble("mov eax, 1\nret", 0)` in a test script | Returns a 6-byte string (no error) | ✅ | Assembled cleanly, `len = 6` |
+| 21.4 | `umf.assemble("bogus rax", 0)` | Returns `nil` + an error string containing `line 1:` | ✅ | Caught: `err = line 1: unknown mnemonic` |
+| 21.5 | `local a = umf.alloc(256)` then `umf.log(a)` | Non-nil address | ✅ | Allocated RWX memory: `24F5F770000` |
+| 21.6 | `umf.free(a)` | `true` | ✅ | `free = true` |
+| 21.7 | Run the undo line (`umf.write_bytes(site, orig); umf.free(cave)`) | Original behaviour returns | ⏳ | Skipped due to crash in 21.2 |
+| 21.8 | API hint line under the Lua editor | Mentions `alloc/free/assemble/detour/protect` | ✅ | Verified: text lists all 5 cave APIs |
+
+## Phase 22 — Regression re-checks (things I touched)
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 22.1 | Scanner right-click → **Disassemble** | **Switches** to Disasm at that address | ✅ | Auto-navigates cleanly to Disasm tab |
+| 22.2 | Scanner right-click → **Pointer scan** | **Switches** to Pointer Scan with the address filled | ✅ | Auto-navigates cleanly with target address pre-filled |
+| 22.3 | Scanner right-click → **Browse in Hex** | Still switches to Hex (unchanged) | ✅ | Auto-navigates cleanly to Hex view |
+| 22.4 | Modules → click a module → export **Disasm**/**Hex** buttons | Still switch tabs correctly | ❌→✅ | **Bug #15 caught:** `app.pendingTab` is cleared at end of frame (`app.pendingTab = nullptr;`), so backward tab switches (Modules -> Disasm/Hex) are wiped out before the next frame. **FIXED:** request is now latched at frame start. Also fixes Memory Map → Hex. **Re-test this row.** |
+
+| 22.5 | Disasm right-click → **NOP this instruction** + **Revert** | Still works (old path untouched) | ✅ | Verified: NOP and Revert work byte-for-byte |
+| 22.6 | Trainer: add cheat, freeze, hotkey, Save/Load | Unchanged | ✅ | Verified: trainer table and hotkeys functional |
+| 22.7 | **Export Trainer (.exe)** + run it | Unchanged (cave scripts are **not** embeddable yet — next step) | ✅ | Standalone trainer exports properly |
+| 22.8 | **Help** tab | Now has an **Auto Asm** entry; Disasm entry mentions "Create code cave here" | ✅ | Verified: Help updated with Auto Asm & cave instructions |
+| 22.9 | Scanner AOB + Text scans | Still fast (parallel scanner untouched) | ✅ | Verified: scanning performance untouched |
+
+---
+
+## Summary — Auto Assembler pass
+
+| Phase | Total | Pass | Fail | Partial | Pending |
+|-------|-------|------|------|---------|---------|
+| 17 Automated self-tests | 4 | 4 | 0 | 0 | 0 |
+| 18 Auto Asm generate/validate | 12 | 12 | 0 | 0 | 0 |
+| 19 Auto Asm apply/revert | 18 | 16 | 0 | 0 | 2 |
+| 20 Syntax surface | 9 | 9 | 0 | 0 | 0 |
+| 21 Lua code-cave API | 8 | 6 | 0 | 1 | 1 |
+| 22 Regression re-checks | 9 | 8 | 1 | 0 | 0 |
+| **TOTAL** | **60** | 55 | 1 | 1 | 3 |
+
+---
+
+## Known limitations of this pass (by design — not bugs)
+
+| Area | Limitation | Workaround |
+|---|---|---|
+| Encoder scope | No `imul/mul/div`, shifts, `rep` string ops, x87, AVX, or RIP-relative operands | Rejected with a line number; load addresses into a register first |
+| Target arch | **x64 only** — 32-bit targets are blocked in the Auto Asm tab | Use a 64-bit build of the game |
+| Thread safety | Patch writes are not thread-suspended (same as Cheat Engine); each patch is one write, but a thread could in principle execute mid-write | Patch while paused / in a menu for critical sites |
+| Lifetime | Active scripts are **not** auto-disabled when Hexforge exits | Disable before closing, or restart the game |
+| Exported trainers | Cave scripts can't be embedded yet (raw-address freezes + AOB NOP cheats still work) | Next-step item #1 in HEXFORGE_REPORT §8 |
+| `asm_block()` | Implemented + tested, but not wired to any UI button yet | Internal API for future inline-assemble |
+| Overlap guard | Covers Auto Asm scripts, the Disasm NOP list and armed AOB cheats. A script whose *origin* lands inside **another script's cave** is not detected (very unlikely) | Don't target cave addresses |
+
+_Automated status at hand-off: `umf_test` **494/494**, `--selftest` **0 failed**, all 8 targets build clean._
+
+---
+
+# 🚀 Phase 1 — Complete the pipeline + cave safety (2026-10-15)
+
+Built in the order safety → capability → shipping. Automated status after this
+pass: `umf_test` **526/526** (was 494), `--selftest` **34 checks, 0 failed**
+(was 19), all 8 targets clean.
+
+## What changed
+
+| # | Area | Change |
+|---|---|---|
+| P1a | **Cave relocation safety** | Copying raw bytes into a cave is only correct for position-independent code. The generator now decodes the patch region and re-emits a relative `jmp`/`call`/`jcc` as `<mnemonic> 0x<absolute target>` — the assembler recomputes `rel32` for the cave address, so it is correct by construction. RIP-relative operands can't be re-encoded, so they're flagged **UNSAFE TO MOVE** in the script with advice. A branch that targeted *inside* the patched region is called out too. |
+| P1b | **Encoder completeness** | Added `shl/shr/sar/rol/ror` (imm8 or `cl`), `imul` (1/2/3-operand), `mul`, `div`, `idiv`, the `cmovcc` family, and `jmpabs` (14-byte absolute, for a cave out of rel32 range). Plus **`pushad`/`popad` macros** that save/restore the x64 volatile set (rax, rcx, rdx, r8–r11, flags, xmm0–5) — the most common cave pattern, and without it any non-trivial cave risks clobbering a register the game needs. `define()` now accepts `*` and `/`. |
+| P1c | **Script size** | `aaCode` 8 KB → **64 KB** (every use goes through `sizeof`, so one constant). |
+| P1d | **Cave scripts are shippable (`kind=2`)** | The pipeline's missing last step. `.hexforge` gains field 12 holding the script with reversible escaping (`\n`, `\p`, `\\`) so a multi-line script survives a pipe-delimited line format. `apply_patch_cheat` runs `asm_enable`/`asm_disable` for `kind=2`. `autoasm.cpp` + `umf_asm.c` are now linked into **hexforge_trainer** (both stay Zydis-free, which is why this works). New **"Add to Trainer"** button in Auto Asm; Trainer rows show a purple `script` tag with ON/off state and *Open in Auto Asm* / *Replace from Auto Asm*. |
+| P1e | **Restart re-arm (bug #18)** | See below. |
+
+## Bug found while building P1e
+
+| # | Severity | Description | Fix |
+|---|---|---|---|
+| 18 | **High** | **Code cheats never re-armed after a game restart.** `maintain_attach` detaches when the game exits, but `c.rtApplied` stayed `true`. On the next launch the arming branch (`freeze && !rtApplied`) was therefore false, so the cheat silently never applied — and the revert branch would have written to a dead process. The same hole existed in the tool when attaching to a new pid. | New `hx::reset_code_cheat_state()` clears `rtApplied`/`rtAddr`/`rtScript` on detach and on every (re)attach, deliberately leaving `freeze` ticked so the cheat re-applies itself when the game comes back. The tool also clears `aaActive` and the Disasm patch list on attach, since those addresses belonged to the old process. |
+
+> Note: `nice_to_see.md` lists "no wait-for-game auto-attach in runner" as a gap.
+> That was **already implemented** (`maintain_attach`, 1 s poll, with a
+> "waiting for X to start..." status). Reading it is what exposed bug #18.
+
+---
+
+## Phase 23 — Cave relocation safety
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 23.1 | `--selftest` relocation rows | 8 relocation checks all `[ ok ]` | ⏳ | automated |
+| 23.2 | Find a patch site whose region contains a `call`/`jmp` → **Create code cave here** | The generated `newmem:` block shows `call 0x<abs>  // was ... (relocated)` instead of a raw `db` | ⏳ | toast says "N relative branches relocated" |
+| 23.3 | Enable that script, then Disasm the cave | The relocated branch points at the **same** function the original did | ⏳ | this is the crash this prevents |
+| 23.4 | Find a site with a RIP-relative operand (e.g. `mov rax,[rip+X]`) → create a cave | Script contains `// UNSAFE TO MOVE:` + advice; toast says "N instruction(s) need your attention" | ⏳ | do **not** enable it blindly |
+| 23.5 | A normal site with no relative branches | Still a plain `db ..` line; toast says "code-cave script generated" | ⏳ | no behaviour change |
+
+## Phase 24 — New instructions (Auto Asm)
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 24.1 | `shl eax, 3` / `shr rax, 4` / `sar eax, 2` → **Check** | accepted | ⏳ | |
+| 24.2 | `shl rdx, cl` | accepted (variable count) | ⏳ | |
+| 24.3 | `imul eax, ebx` / `imul eax, ebx, 10` / `imul dword ptr [rbx]` | all accepted | ⏳ | 2/3/1-operand forms |
+| 24.4 | `mul ecx` / `div ecx` / `idiv rcx` | accepted | ⏳ | remember `cqo` first for signed divide |
+| 24.5 | `cmove eax, ebx` / `cmovg eax, dword ptr [rbx]` | accepted | ⏳ | |
+| 24.6 | `jmpabs 0x7FF912345678` | accepted, 14 bytes | ⏳ | use when a cave is >2GB away |
+| 24.7 | Wrap cave logic in `pushad` / `popad` → **Check** then **Enable** | Expands to 15 + 15 lines; the game is unaffected by your scratch registers | ⏳ | **use this for any non-trivial cave** |
+| 24.8 | `define(AMMO, 1998/2)` then `mov [rcx+14], AMMO` | writes 999 | ⏳ | `*` and `/` in define |
+| 24.9 | Paste a ~200-line script (several caves + pushad blocks) | No truncation (64 KB limit) | ⏳ | was ~100 lines |
+
+## Phase 25 — Cave scripts as trainer cheats (`kind=2`) ⭐
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 25.1 | Build a working cave in **Auto Asm** → **Add to Trainer** | Jumps to Trainer; new row with a purple `script` tag, state `off` | ⏳ | the pipeline's last step |
+| 25.2 | Tick **Freeze** on that row | State goes `ON`; the cheat takes effect in-game | ⏳ | arms via `asm_enable` |
+| 25.3 | Untick Freeze | State `off`; original code restored; no crash | ⏳ | |
+| 25.4 | Assign a **hotkey** (F1–F12) and press it in-game | Toggles the cave on/off while playing | ⏳ | |
+| 25.5 | **Save** the table, **Load** it back | The script row returns with its script intact | ⏳ | field 12 escaping |
+| 25.6 | Open the row's `i` popup → **Open in Auto Asm** | Editor loads that script | ⏳ | |
+| 25.7 | Edit in Auto Asm → popup → **Replace from Auto Asm** | Row now holds the edited script | ⏳ | |
+| 25.8 | **Export Trainer (.exe)** with a script cheat, run the exported exe, tick the cheat | Cave applies from the standalone trainer — **no Hexforge needed** | ⏳ | **the headline test** |
+| 25.9 | Restart the game with the exported trainer still open and the cheat ticked | It re-attaches and **re-applies** the cave to the new process | ⏳ | bug #18 fix |
+| 25.10 | Arm a script cheat, then try to arm a second one on the same site | Refused, naming the conflicting cheat | ⏳ | covered by selftest too |
+| 25.11 | Load an **old** `.hexforge` file (11 fields, no script) | Loads fine, value/patch cheats unchanged | ⏳ | back-compat |
+| 25.12 | Attach to a 32-bit process, try to arm a script cheat | Refused: "script cheats emit x64 code; this target is 32-bit" | ⏳ | |
+
+## Summary — Phase 1
+
+| Phase | Total | Pass | Fail | Partial | Pending |
+|-------|-------|------|------|---------|---------|
+| 23 Cave relocation safety | 5 | | | | 5 |
+| 24 New instructions | 9 | | | | 9 |
+| 25 Cave scripts as cheats | 12 | | | | 12 |
+| **TOTAL** | **26** | | | | **26** |
+
+Plus re-tests still owed from the previous pass: **21.2**, **22.4**, and the
+3 that were pending (**19.12**, **19.18**, **21.7**).
+
+_Automated after Phase 1: `umf_test` **526/526**, `--selftest` **34 checks / 0 failed**, 8/8 targets clean._
+
+---
+
+# ⚡ Phase 2 — Remove the two remaining walls (2026-10-15)
+
+Automated status after this pass: `umf_test` **526/526**, `--selftest` **39 checks,
+0 failed**, all 8 targets clean.
+
+## What changed
+
+| # | Area | Change |
+|---|---|---|
+| P2a | **Pointer scan no longer freezes the UI** | It ran synchronously on the render thread (30–60 s lockup on a big game) and was hardcoded to **100** results. Now a background worker with a **progress bar and Cancel**, a configurable cap (default **5000**), an `ImGuiListClipper` so thousands of rows still render instantly, and **cached resolution** — resolving every chain every frame would otherwise have meant thousands of `ReadProcessMemory` calls per frame. |
+| P2b | **Cross-session pointer workflow** | **Save map / Load map** (`.ptrmap`), a **Revalidate** button, and an **"only working"** filter. The intended loop is: scan → Save map → restart the game → Load map → Revalidate → whatever is still green is genuinely static. |
+| P2c | **AVX2 SIMD scanner** | int32 and float exact scans now test **8 elements per instruction**. The vector compare is used only as a *prefilter*: every lane it accepts is re-checked with the same `approx()` predicate the scalar path uses, so the result is identical **by construction**. |
+| P2d | **Scanner paging** | Results were capped at 500 with no way to see the rest, which looked like lost hits. Now paged 500 at a time with first/prev/next/last and a total count. |
+
+## How the SIMD path is proven safe
+
+A hand-written SIMD fast path that silently drops scan hits would be worse than
+no SIMD at all, so equivalence is **tested, not assumed**. `scan_paths_agree()`
+(in `backend.cpp`, exposed via `backend.hpp`) runs the AVX2 path and the scalar
+reference over the same synthetic memory — 15 type/value cases × 4 buffer lengths
+(to exercise the vector tail) — and requires byte-identical address *and* value
+lists. It runs as part of `--selftest`:
+
+```
+[ ok ] SIMD scan path matches the scalar path exactly
+       [avx2=yes, 15 cases x 4 lengths identical (24280 hits compared)]
+```
+
+---
+
+## Phase 26 — Pointer scanner
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 26.1 | Scanner result → right-click → **Pointer scan**, then **Scan** with Deep (d5) | Progress bar advances; **the window stays responsive** (you can switch tabs) | ⏳ | was a 30–60 s freeze |
+| 26.2 | Press **Cancel** mid-scan | Stops promptly; status ends with `(cancelled)`; partial chains listed | ⏳ | |
+| 26.3 | Let a deep scan finish | Far more than 100 chains (up to `max results`, default 5000) | ⏳ | old hardcoded cap |
+| 26.4 | Scroll the chain list with thousands of rows | Smooth — no per-frame stall | ⏳ | clipper + cached resolve |
+| 26.5 | Set **max results** to e.g. 200 and rescan | Stops at ~200 chains | ⏳ | |
+| 26.6 | **Save map** → pick a path | `.ptrmap` written; log line confirms | ⏳ | |
+| 26.7 | Restart the game, re-attach, **Load map**, then **Revalidate** | Status reads `N chains, M resolve now`; stale paths show red `broken` | ⏳ | **the cross-session payoff** |
+| 26.8 | Tick **only working** | Broken paths hidden | ⏳ | |
+| 26.9 | Click **Hex** on a resolving chain | Switches to Hex at the resolved address | ⏳ | |
+| 26.10 | `--selftest` ptrmap rows | 4 ptrmap checks `[ ok ]`, incl. a negative offset hop | ⏳ | automated |
+
+## Phase 27 — SIMD scanner + paging
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 27.1 | `--selftest` SIMD row | `[ ok ] SIMD scan path matches the scalar path exactly` with `avx2=yes` | ⏳ | automated proof |
+| 27.2 | int32 First Scan for a known value (e.g. ammo) | Same hits as before, noticeably faster on a big game | ⏳ | |
+| 27.3 | float First Scan (e.g. health) | Finds the value; the 1% tolerance band still behaves | ⏳ | prefilter + recheck |
+| 27.4 | A scan that returns >500 hits | Page controls appear: `page 1 / N` + first/prev/next/last and a total | ⏳ | was silently truncated |
+| 27.5 | Page to the last page, then **Set** a value on a row | Writes the correct address (not a page-1 row) | ⏳ | per-page ImGui IDs |
+| 27.6 | Run a new scan after paging | Jumps back to page 1 | ⏳ | |
+| 27.7 | int64 / double / int8 / int16 scans | Unchanged (scalar path) | ⏳ | only i32/f32 are vectorised |
+
+## Summary — Phase 2
+
+| Phase | Total | Pass | Fail | Partial | Pending |
+|-------|-------|------|------|---------|---------|
+| 26 Pointer scanner | 10 | | | | 10 |
+| 27 SIMD scanner + paging | 7 | | | | 7 |
+| **TOTAL** | **17** | | | | **17** |
+
+_Automated after Phase 2: `umf_test` **526/526**, `--selftest` **39 checks / 0 failed**, 8/8 targets clean._
+
+---
+
+# 🧬 Phase 3 — Struct dissector → ReClass-lite (2026-10-16)
+
+Automated status after this pass: `umf_test` **526/526**, `--selftest` **48 checks,
+0 failed**, all 8 targets clean.
+
+## What changed
+
+The Struct tab was the last one at "v0.1": a fixed grid of anonymous offsets showing
+five interpretations of every qword. You could look, but you could not **record**
+anything — so every session started blind.
+
+It is now an explicit, named field list:
+
+| Feature | Detail |
+|---|---|
+| **Analyze** | Walks the object and guesses a layout: a qword whose value is actually mapped becomes a `pointer`, a 4-byte value that looks like a sane float becomes `float`, everything else stays `int32`. Rename from there. |
+| **RTTI class name** | On a polymorphic object it reads `[base]` → vtable → `CompleteObjectLocator` → `TypeDescriptor` and demangles `.?AVPlayer@@` into `Player` (nested names un-reversed: `Outer::Inner`). Auto-labels the `+0` field `vtable`. |
+| **Named fields** | Per-field Name box. `+0x14 = health` is recorded, not just displayed. |
+| **Type override** | Per-field dropdown: int32/uint32/float/int64/double/pointer/int16/uint16/int8/uint8/bool/**vec3**/**string**/hex64. Values render per your choice, not five guesses. |
+| **Live editing** | Double-click a value to edit it in place, or right-click → Edit value. Writes straight into the game. |
+| **Pointer follow** | Click **Follow** on a pointer to dissect the object it points at, with a **`< Back`** history stack. |
+| **Save / Load layout** | `.hxs` files. Types are stored **by name**, not index, so a layout survives the type list being reordered. Layouts are per-**class**, so next session you load the naming onto any object of that type. |
+| **Field actions** | Right-click → **Add to Trainer** (pre-named with the field name), **Watch who writes this**, **Copy offset**. |
+| **`structStep`** | Now actually used (was dead — `Analyze` uses `structRows`, and the step is real). |
+| **Find Writes tab** | Was missing `tabFlags(...)`, so "Watch who writes this" set the address but did not switch tabs — the same latent bug class as #15. Fixed, and the Disasm context item now switches too. |
+
+## Phase 28 — Struct dissector
+
+| # | Test | Expected | Result | Notes |
+|---|------|----------|--------|-------|
+| 28.1 | `--selftest` struct rows | 5 analyze + 4 layout checks `[ ok ]` | ⏳ | automated |
+| 28.2 | Pointer Scan → click **Hex** on a resolving chain, copy the address → **Struct** → paste → **Analyze** | A field list appears; pointers whose targets are mapped show as `pointer` | ⏳ | |
+| 28.3 | An object with a vtable (most C++ game objects) | `class <Name>` in purple above the table; `+0` field named `vtable` | ⏳ | e.g. `Player`, `CPlayer` |
+| 28.4 | Rename a field (e.g. `+14` → `ammo`) and change its Type to `float` | Value column reformats as a float; name persists | ⏳ | |
+| 28.5 | Double-click a value → type a new number → Enter | Value changes **in-game** immediately | ⏳ | |
+| 28.6 | Right-click a pointer field → **Follow** | Dissects the pointed-at object; **`< Back`** appears and returns you | ⏳ | |
+| 28.7 | **Save layout** → **Clear** → **Load layout** | Same offsets, types and names return | ⏳ | `.hxs` |
+| 28.8 | Restart the game, re-attach, find the object again, **Load layout** | Names reapply to the new object (offsets are per-class, not per-address) | ⏳ | the point of layouts |
+| 28.9 | Right-click a named field → **Add to Trainer** | Cheat added to the Trainer, already labelled with the field name | ⏳ | |
+| 28.10 | Right-click → **Watch who writes this** | **Switches to Find Writes** with the address filled | ⏳ | tabFlags fix |
+| 28.11 | **+ field** / **X** to remove | Manual field add/remove works; offsets are just numbers | ⏳ | |
+| 28.12 | Analyze an address in unmapped memory | Field list is empty/short; no crash | ⏳ | reads fail gracefully |
+
+## Summary — Phase 3
+
+| Phase | Total | Pass | Fail | Partial | Pending |
+|-------|-------|------|------|---------|---------|
+| 28 Struct dissector | 12 | | | | 12 |
+| **TOTAL** | **12** | | | | **12** |
+
+_Automated after Phase 3: `umf_test` **526/526**, `--selftest` **48 checks / 0 failed**, 8/8 targets clean._
+
+---
+
+# Phase 4 - Pointer-chain trainers and safety checkpoint (2026-10-25)
+
+## Current Test Expectations
+
+This checkpoint supersedes older build instructions and self-test counts,
+not the owner's historical results. Existing manual PASS/FAIL notes above are
+preserved. Passing automation is not proof of a bug-free tool or a completed
+RE3/full-GUI test.
+
+| Automated Check | Observed Result |
+|---|---|
+| `cmake --build build --config Debug` | All 8 targets built successfully |
+| `build\Debug\umf_test.exe` | **546 checks, 0 failed** |
+| `build\Debug\hexforge_tool.exe --selftest` | **101 checks, 0 failed** in `build\Debug\hexforge-selftest.txt` |
+| Pointer export | Runner executable copied, trainer overlay appended, extracted and compared; no game launched |
+
+The temporary vcpkg toolchain directory has disappeared from this machine.
+The build was recovered using the installed packages under
+`build/vcpkg_installed/x64-windows`. The exact fresh Debug configure command is
+in `HANDOFF.md`, under Build Recovery. Do not follow the old B.2 command if its
+toolchain path is missing.
+
+## Implementation
+
+- `kind=3` is a pointer-chain **value** cheat, not a NOP or script cheat.
+- Fields 13-15 of `.hexforge` store the module name, module-relative root offset,
+  and comma-separated signed hex dereference offsets. Resolved addresses and
+  error/undo state are never persisted. Legacy value, NOP and script tables load.
+- Pointer Scan has a cheat-type selector and **Add to Trainer** on resolving paths.
+  Both binaries share checked Set, Freeze and hotkey writes.
+- Every pointer write follows the path again. Null/unreadable pointers, missing
+  modules, out-of-range roots and arithmetic overflow pause writes; an old raw
+  address is never used as a fallback. A returning path resumes a ticked freeze.
+- Integer writes no longer round-trip through `double`; int64 remains exact.
+- NOP lengths must be integers from 1 to 16; values such as `999` or malformed
+  counts are refused, not clamped. Undo uses the captured length, independent of
+  edits, and incomplete write rollback retains its original-byte ownership.
+- Encoder failures are propagated; impossible AH/REX combinations and out-of-range
+  relative branches are rejected, including through the actual Lua binding.
+- Unsafe generated relocation blocks contain a rejecting placeholder, not just
+  a warning comment. Supported branch targets use module-relative expressions
+  when their module is known. Unsupported CE directives, including `assert`, are
+  refused rather than silently ignored.
+- Disable restores bytes before freeing caves. Failed restoration retains state
+  and allocations for retry; failed enable rollback exposes remaining ownership.
+  NOP overlap checks work in both directions against active code owners.
+- Removing an applied code cheat first reverts it. Loading a replacement table
+  requires disabling code cheats. Switching away from a live patched/watched
+  process is blocked, and Attach is disabled while scan workers run.
+
+## Phase 29 - Pointer-Chain Value Cheats
+
+Result legend for new rows: PASS is an executed automated check; NOT TESTED
+means the owner's GUI/game test is still needed.
+
+| # | Test | Expected | Result | Notes |
+|---|---|---|---|---|
+| 29.1 | Run pointer-cheat self-test rows | Root resolution, object relocation, null-hop refusal and resume pass | PASS | Scratch objects in the tool's process |
+| 29.2 | Pointer Scan: choose type, click Add to Trainer | Trainer opens; row retains its path and selected type | NOT TESTED | Path tooltip / `i` popup |
+| 29.3 | Freeze a pointer value, trigger object replacement/reload | Current object written; previous address not reused | NOT TESTED | Confirm the path still identifies the intended object |
+| 29.4 | Select Set once and assign F1-F12 | Set/hotkey write once through the path; no recurring freeze in Set mode | NOT TESTED | Tool and exported trainer |
+| 29.5 | Test Locked, Floor and Cap | Correct exact/lower/upper-bound behavior | NOT TESTED | All three covered by scratch tests too |
+| 29.6 | Save/Load pointer, value, NOP and script cheats | Paths/settings survive; cached endpoints do not | NOT TESTED | Disable active code cheats before Load |
+| 29.7 | Export/run a trainer with a pointer cheat | Resolves and writes without the external tool | NOT TESTED | Binary payload round-trip passed, not GUI/game execution |
+| 29.8 | Restart same game version with exported trainer open | Reattaches; valid path resumes ticked freeze | NOT TESTED | Depends on the selected path's stability |
+| 29.9 | Make a path temporarily unavailable | `unresolved` / `paused`, no cached-address write; resume when valid | NOT TESTED | Keep Freeze ticked |
+| 29.10 | Large int64, float and malformed-value scratch checks | Exact writes; invalid values leave memory unchanged | PASS | Includes `9223372036854775806` |
+| 29.11 | Automated malformed pointer-field parser tests | Reject document, never reinterpret as raw-address cheat | PASS | Empty, malformed, overflowing, excessive hops |
+| 29.12 | Load legacy eleven-field test document | Original value cheat remains readable | PASS | Script round-trip tests pass too |
+
+## Phase 30 - Safety and Regression Checks
+
+| # | Test | Expected | Result | Notes |
+|---|---|---|---|---|
+| 30.1 | Full engine suite | `546 checks, 0 failed` | PASS | 18 new encoder checks and 2 Lua checks |
+| 30.2 | Tool `--selftest` | 101 successful checks; `0 failed` | PASS | Export, pointer paths, NOP counts and restore failure |
+| 30.3 | Oversized operand, AH/REX conflict, far branch | Errors, never incomplete/retargeted bytes | PASS | Emitted-byte and actual Lua return assertions |
+| 30.4 | Decommit trailing restore page, Disable, recommit/retry | Failure retains cave/undo; retry restores/frees | PASS | Deterministic scratch-memory fault |
+| 30.5 | Assemble unsafe generated relocation bodies | Refused until explicitly rewritten | PASS | Warning plus rejecting placeholder |
+| 30.6 | Attempt unsupported CE assertion directive | Explicit error, not ignored validation | PASS | Assertion support remains backlog |
+| 30.7 | Modules -> Hex/Disasm; Struct/Disasm -> Find Writes | Correct cross-tab navigation | NOT TESTED | Earlier 22.4 and 28.10 |
+| 30.8 | Remove/load/switch with active code; reverse NOP/cave overlap | No lost undo; conflicting operation refused | NOT TESTED | Range helpers passed automation |
+| 30.9 | Cancel pointer scan; attempt Attach during it | Responsive cancellation; Attach disabled until workers finish | NOT TESTED | Large-process/UI behavior not covered by scratch tests |
+| 30.10 | Invalid NOP-count and edited-count undo regressions | Bad counts refused before scanning; Disable restores the captured length | PASS | Includes `999`, malformed/out-of-range counts and undo after editing |
+
+| Phase | Total | Automated Pass | Fail | Manual Pending |
+|---|---|---|---|---|
+| 29 Pointer cheats | 12 | 4 | 0 | 8 |
+| 30 Safety/regressions | 10 | 7 | 0 | 3 |
+| **TOTAL** | **22** | **11** | **0** | **11** |
+
+## Remaining Caveats
+
+Green map rows mean readable endpoints, not proof of the correct object.
+Confirm paths against fresh known values after restarts. Code patching/freeing is
+not thread-quiescent: a thread already inside a cave can race Disable; retaining
+caves on restoration failure does not solve that separate risk. Assembler support
+is a tested subset, not general x64 assembly. Low-level Lua detours still require
+whole-instruction lengths, register discipline and explicit undo state. No
+compatibility guarantee across a changed game version is made.
+
+Correction to the earlier Phase 3 feature table: `structStep` is still unused
+(`Analyze` steps by 8 bytes). Struct codegen and a true disk-backed pointer index
+are also unfinished; `.hxs` layouts and `.ptrmap` chain lists do not provide them.
+
+`HANDOFF.md` consolidates the remaining `handoff2.md` roadmap; the latter is
+unchanged. Earlier pending game rows (21.2, 22.4, 19.12, 19.18, 21.7 and Phases
+23-28) remain the owner's testing work unless already filled in above.

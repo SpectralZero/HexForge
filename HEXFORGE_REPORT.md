@@ -1,16 +1,20 @@
 # Hexforge — Status Report
 
 _Native memory + injection toolkit (external scanner/trainer tool + injectable runtime engine)._
-_Last updated: 2026-10-11._
+_Last updated: 2026-10-25._
 
 ---
 
 ## 0. TL;DR
 
 - **Build:** VS 2022 + vcpkg. Configure/build the `build/` dir (preset `x64-debug`). Targets: `hexforge_tool.exe` (the app), `hexforge_trainer.exe` (the exported-trainer runner), `umf_runtime.dll` (injectable engine), `umf_test.exe` (engine tests).
-- **Engine tests:** `399 / 399` passing (last run this session). Engine code was not touched by the recent tool work.
+- **Engine tests:** `546 / 546` passing, including encoder rejection and actual Lua error-propagation regressions.
+- **Tool self-test:** `hexforge_tool.exe --selftest`: **101 checks, 0 failed**, including pointer export/relocation, invalid NOP counts, null paths and failed-restore retention.
+- **Latest checkpoint:** pointer-chain value cheats (`kind=3`) save/load/export; both binaries re-resolve paths before writing. Pre-push review findings were corrected. Manual GUI/game re-tests are in `TEST_REPORT.md` Phases 29-30.
+- **Build recovery:** the old temporary vcpkg directory is gone. The verified Debug build uses packages already installed in `build/vcpkg_installed`; see `HANDOFF.md` for the configure command.
 - **Run:** close any open window, then launch `build\Debug\hexforge_tool.exe` (asks for admin — needed to read/write other processes).
-- **Recent focus:** crash fix, standalone trainer export, wizard, live editing, cover-image embedding, per-cheat notes, branding/icon.
+- **Recent focus:** **Auto Assembler + code caves**, then Phase 1: cave **relocation safety**, a fuller instruction set with `pushad`/`popad`, and **cave scripts exportable as trainer cheats** (`kind=2`) — the pipeline now runs Find Writes → Disasm → Auto Asm → Trainer → Export. Phase 2: background **pointer scan** with `.ptrmap` save/revalidate, an **AVX2** scan fast path (proven identical to scalar), and scanner paging. Phase 3: the **Struct** tab became a ReClass-style named-field dissector with RTTI class detection and `.hxs` layouts.
+
 
 ---
 
@@ -24,15 +28,22 @@ A Win32 + Dear ImGui + D3D11 app that opens a target process with `OpenProcess` 
 Key source files (`tool/`):
 | File | Role |
 |---|---|
-| `app.cpp` | All UI/tabs, scan orchestration, trainer table, wizard, export |
-| `backend.cpp/.hpp` | Process list, attach, read/write, scan engine, regions/modules, pointer scan, disasm (Zydis) |
+| `app.cpp` | All UI/tabs, scan orchestration, trainer table, wizard, export, `--selftest` |
+| `backend.cpp/.hpp` | Process list, attach, read/write, scan engine (parallel + AVX2), regions/modules, pointer scan, code-cave allocation (`alloc_exec`), code-site AOB resolver, disasm (Zydis) |
+| `autoasm.cpp/.hpp` | **Auto assembler**: CE-style script → code caves + code patches, with exact revert |
 | `trainer.hpp/.cpp` | Shared cheat model + `.hexforge` format + single-file overlay embed |
 | `trainer_runner.cpp` | The standalone trainer window that gets exported |
 | `ipc.cpp/.hpp` | Talks to the injected runtime over a named pipe |
 | `hexforge.rc` / `hexforge.ico` | App icon (resource `101`) |
 
+Shared with the engine:
+
+| File | Role |
+|---|---|
+| `include/umf/umf_asm.h`, `src/mem/umf_asm.c` | **Dependency-free x64 instruction encoder** (compiled into the tool, the runtime DLL and the test harness). Verified against Zydis. |
+
 ### 1b. `umf_runtime.dll` — the injectable engine (optional, advanced)
-A C engine you inject into a target for in-process power: inline/IAT/vtable/EAT hooks, a Lua sandbox, a mod loader, a DX11/GDI overlay, AOB scanning, mitigations. The tool's **Runtime** tab talks to it over IPC. This is where "real mod" territory lives (hooks, overlays, scripts). 399 unit tests cover it.
+A C engine you inject into a target for in-process power: inline/IAT/vtable/EAT hooks, a Lua sandbox, a mod loader, a DX11/GDI overlay, AOB scanning, mitigations. The tool's **Runtime** tab talks to it over IPC. The current engine suite contains 546 checks.
 
 ---
 
@@ -77,11 +88,49 @@ Pick Health/Money/Ammo/Speed/Other → enter the in-game number (or "I don't kno
 - **Hex:** `Live` re-read with changed-byte highlighting + **Data Inspector** (int/uint/float/double/ptr at once) — the tool for telling steady values from fast ones.
 - **Memory Map:** color-coded by protection (exec/write/read/guard) + writable-only filter + click to jump to Hex.
 - **Modules:** DLLs with base/size; click to Hex.
-- **Pointer Scan:** find a module+offset path to an address.
+- **Scanner speed:** parallel (one worker per core) + 16 MB batched reads + `memchr`
+  skip, and an **AVX2 fast path** for int32/float exact scans (8 elements per
+  instruction, prefilter + exact re-check, proven identical to the scalar path by
+  `--selftest`).
+- **Pointer Scan:** background worker with progress/Cancel, up to 5000 chains,
+  save/load `.ptrmap`, Revalidate, and an "only working" filter — the cross-session
+  workflow for finding genuinely static paths.
 - **Disasm:** Zydis disassembly at an address.
+- **Auto Asm:** the auto assembler (see 2.8).
 - **Runtime:** mitigations, hooks/mods lists, sandboxed Lua + live log (only after Inject).
 - **Log:** in-UI timestamps, text filter, severity colors, autoscroll, Copy/Save.
 - **Help:** per-tab explanations + recipes.
+
+### 2.8 Auto Assembler + code caves (the pro feature)
+The thing that separates a value editor from a real trainer maker: **change the
+code, not one value**. One patch then covers every weapon/entity that runs it.
+
+- **Dependency-free x64 encoder** (`umf_asm.c`). No Keystone/LLVM needed. Covers
+  what cheat scripts actually use: `mov/lea/add/sub/and/or/xor/cmp/test/inc/dec/
+  neg/not`, `push/pop`, `jmp/call/j<cc>`, `movzx/movsx/movsxd`, SSE scalar
+  (`movss/movsd/addss/.../comiss`), and `db/dw/dd/dq`. Unsupported forms produce
+  a **clear error with the line number** instead of wrong bytes.
+- **Correctness:** every encoding is decoded back with **Zydis** and compared in
+  `tests/test_asm.c`, and several snippets are **executed** in RWX memory
+  (`mov eax,1234; ret` → must return 1234; `mov rax,rcx; add rax,rdx` → 42;
+  memory load/store; a taken `jmp`; a `movss` float round-trip).
+- **Code caves:** `alloc(name, size, nearAddress)` allocates **within ±2GB** of the
+  patch site (probing free regions outward) so the detour is a clean 5-byte `E9`.
+  A far cave still works via a 14-byte `FF /25` indirect jump.
+- **CE-style script:** `[ENABLE]`/`[DISABLE]`, `alloc`, `label`, `define`, origin
+  lines (`"game.exe"+1A2B3C:`, `0xADDR:`, `newmem:`), and forward label references
+  resolved by repeating the layout pass until addresses stabilize.
+- **Safety:**
+  - **Check (no writes)** fully validates the script — allocations, labels, branch
+    reach, every encoding — and writes **nothing** to the game.
+  - Caves are written **before** the detour, so the game can never jump into a
+    half-built cave.
+  - Original bytes are captured before each patch; **Disable** restores them
+    exactly (reverse order) and frees the caves.
+  - A branch that cannot reach its target is **refused** with advice, not truncated.
+- **Zero-typing path:** **Find Writes → Disasm → right-click → "Create code cave
+  here"** generates a complete working script for that instruction, automatically
+  growing the patch region to ≥5 bytes and `nop`-padding the remainder.
 
 ### 2.7 Branding
 - New **multi-resolution `hexforge.ico`** (256/128/64/48/32/24/16) generated from `hex.png`. One icon drives the app window, taskbar, Explorer, desktop shortcut, **and** the in-trainer logo (the runner loads icon `101` as a texture). Master art kept at `tool/hexforge.png` (512²).
@@ -145,13 +194,14 @@ Before clicking **Export Trainer (.exe)**:
 
 Ordered by impact. This is the "don't make me list features" backlog, drawn from what Cheat Engine / x64dbg / ReClass / FLiNG / WeMod / BepInEx provide.
 
-> **Update (latest passes): P0 1–4, P1 5–9, P2 10–11, P3 14–19 are now DONE, and the injection/runtime path is fixed.** Remaining: P2 #12 (full visual hook manager with live arg inspection — basic install/list exists), P2 #13 (mod packaging), string **replace**-all, and the entire **P4 online platform** (needs a server/backend — can't be built offline). Everything else works.
+> **Update (latest passes): P0 1–4, P1 5–9, P2 10–11, P3 14–19 are now DONE, the injection/runtime path is fixed, and the Auto Assembler + code caves (the #1 remaining pro feature) is DONE.** Remaining: P2 #12 (full visual hook manager with live arg inspection — basic install/list exists), P2 #13 (mod packaging), string **replace**-all, and the entire **P4 online platform** (needs a server/backend — can't be built offline). Everything else works.
 
 ### P0 — the big missing capabilities
 1. ✅ **"Find what writes/accesses this address"** — **Find Writes** tab (debugger + hardware breakpoint). Catches the exact instructions; "Disasm" jumps to them.
-2. ✅ **Patch / NOP / assemble** — Disasm right-click **NOP this instruction** with a **Patches** list + one-click **Revert / Revert all**.
+2. ✅ **Patch / NOP / assemble** — Disasm right-click **NOP this instruction** with a **Patches** list + one-click **Revert / Revert all**, **plus a full Auto Assembler** (`Auto Asm` tab) with code caves, labels and exact revert.
 3. ✅ **AOB pattern scan** with wildcards — Scanner "search = AOB pattern"; also `umf.aob` in Lua.
 4. ✅ **Return-value override hooks** — Runtime tab "Quick hook (force return)" box (no code), plus `umf.hook` in Lua. God-mode/all-weapon in one click.
+
 
 ### P1 — robustness & discovery
 5. ✅ **Pointer-scan presets + revalidation** — Quick/Normal/Deep presets; a live "resolves" column via `resolve_chain`.
@@ -181,26 +231,109 @@ Ordered by impact. This is the "don't make me list features" backlog, drawn from
 
 ---
 
-## 9. Changelog — latest pass (TEST_REPORT follow-up)
+## 9. Changelog — Phase 3 (Struct dissector → ReClass-lite)
+- **The Struct tab is no longer a viewer.** It was a fixed grid of anonymous offsets
+  showing five interpretations of each qword — you could look but not *record*, so
+  every session started blind. It is now an explicit list of **named, typed fields**.
+- **Analyze** guesses a layout (values that are actually mapped become `pointer`,
+  plausible 4-byte values become `float`, the rest stay `int32`).
+- **RTTI class name**: reads `[base]` → vtable → `CompleteObjectLocator` →
+  `TypeDescriptor` and demangles `.?AVPlayer@@` to `Player` (nested names
+  un-reversed), auto-labelling the `+0` field `vtable`.
+- **Per-field type override** (14 types incl. `vec3` and `string`), **live editing**
+  (double-click a value), and **pointer Follow** with a `< Back` history stack.
+- **`.hxs` layouts**: per-class naming saved/loaded; types are stored **by name**,
+  so a file survives the type list being reordered.
+- **Fix (same class as #15):** the **Find Writes** tab never consumed `tabFlags`, so
+  "Watch who writes this" set the address but didn't switch tabs. Fixed, and the
+  Disasm "Watch who writes here" item now switches too.
+
+## 9a. Changelog — Phase 2 (remove the remaining walls)
+- **Pointer scan runs in the background**: progress bar + Cancel, so a deep scan no
+  longer freezes the window for 30–60 s. Cap raised from a hardcoded **100** to a
+  configurable **5000**, with an `ImGuiListClipper` and cached chain resolution so
+  thousands of rows stay smooth (resolving every chain per frame would have been
+  thousands of `ReadProcessMemory` calls per frame).
+- **Cross-session pointer workflow**: **Save map / Load map** (`.ptrmap`),
+  **Revalidate**, and an **"only working"** filter. Scan → save → restart the game →
+  load → revalidate; whatever is still green is a genuinely static path.
+- **AVX2 SIMD scanner** for int32/float exact scans (8 elements per instruction).
+  The vector compare is only a *prefilter* — every accepted lane is re-checked with
+  the same `approx()` predicate the scalar path uses, so results are identical by
+  construction. `scan_paths_agree()` proves it on every build (15 cases × 4 lengths,
+  byte-identical) and runs inside `--selftest`.
+- **Scanner paging**: results were capped at 500 with no way to reach the rest,
+  which looked like lost hits. Now paged 500 at a time with first/prev/next/last.
+
+## 9b. Changelog — Phase 1 (pipeline + cave safety)
+- **Cave relocation safety:** "Create code cave here" now decodes the patch region
+  and re-emits a relative `jmp`/`call`/`jcc` as `<mnemonic> 0x<absolute>` (the
+  assembler recomputes `rel32` at the cave, so it is correct by construction).
+  RIP-relative operands are flagged **UNSAFE TO MOVE**; a branch targeting inside
+  the patched region is called out. This closes the last of four crash vectors in
+  the "patch without respecting what's there" family.
+- **Encoder:** `shl/shr/sar/rol/ror` (imm8 or `cl`), `imul` (1/2/3-operand), `mul`,
+  `div`, `idiv`, `cmovcc`, `jmpabs` (14-byte absolute), and **`pushad`/`popad`
+  macros** for the x64 volatile set (rax, rcx, rdx, r8–r11, flags, xmm0–5).
+  `define()` accepts `*` and `/`. Script buffer 8 KB → 64 KB.
+- **`kind=2` script cheats — the pipeline's last step.** A cave script can now be
+  a trainer cheat: hotkeyable, saved in `.hexforge` (field 12, with `\n`/`\p`
+  escaping so a multi-line script survives the line format), and **shipped in an
+  exported .exe**. `autoasm.cpp` + `umf_asm.c` are linked into `hexforge_trainer`
+  (both are Zydis-free, which is what makes that possible).
+- **Fix (bug #18):** code cheats never re-armed after a game restart — `rtApplied`
+  stayed `true` across detach, so the arming branch never fired and the revert
+  branch would have written to a dead process. `reset_code_cheat_state()` now runs
+  on detach and on every (re)attach, leaving `freeze` ticked so cheats re-apply.
+
+## 9c. Changelog — Auto Assembler pass
+- **Dependency-free x64 encoder** (`include/umf/umf_asm.h`, `src/mem/umf_asm.c`): the
+  instruction subset trainers need, with clear per-line errors for anything else.
+  Chosen over Keystone because this vcpkg checkout has no populated versions
+  baseline (a from-source port build needs network + a long compile), and a
+  self-contained encoder keeps the build green and offline-reproducible.
+- **`tests/test_asm.c`** (new suite, +95 checks → **494 total**): every encoding is
+  decoded back with **Zydis** and compared (mnemonic + length + operands), and
+  assembled snippets are **executed** in RWX memory to prove they really run.
+- **Auto Assembler** (`tool/autoasm.cpp/.hpp`): CE-style `[ENABLE]`/`[DISABLE]`
+  scripts, `alloc`/`label`/`define`, module+offset origins, fixpoint label
+  resolution for forward references, caves-before-detour write ordering,
+  original-byte capture and exact revert, and a **dry-run Check**.
+- **Code-cave allocator** (`Target::alloc_exec`): probes free regions outward from
+  the patch site so the cave lands within ±2GB (clean 5-byte `E9` detour).
+- **`Auto Asm` tab**: editor, Load/Save `.asm`, Check/Enable, active-script list with
+  per-script Disable/Edit + "Disable all", inline syntax reference.
+- **Disasm → "Create code cave here"**: generates a complete working script,
+  auto-growing the patch region to ≥5 bytes and `nop`-padding the remainder.
+- **Lua API**: `umf.alloc`, `umf.free`, `umf.assemble`, `umf.detour`, `umf.protect`
+  + a "Code cave" snippet in the Runtime tab.
+- **Fixes:** the `Disasm` and `Pointer Scan` tabs never consumed `pendingTab`, so
+  "jump to Disasm/Pointer scan" set the address but didn't switch tabs — now they do.
+- **New:** `hexforge_tool.exe --selftest` runs a headless end-to-end check of the
+  whole cave pipeline (alloc → detour → verify bytes → Disable → verify revert +
+  cave freed) and writes `hexforge-selftest.txt`. No game required.
+
+## 9d. Changelog — prior pass (TEST_REPORT follow-up)
+
 - **Multi-threaded scanner** (work-stealing pool, one worker per core, 16 MB reads) + first-byte `memchr` skip for AOB. Targets the 26-minute AOB/string scans (TEST_REPORT #1, #2).
 - **UX papercuts** (#3, #4, #5): "Browse in Hex", Memory-Map region click, and Modules rows auto-switch to Hex; Modules rows are clickable; horizontal-scroll safety net so no widget goes off-screen.
 - **Pointer scanner fixed** (#6): index only real pointers (values in committed memory) + 8M cap, so it reaches module space and returns chains on 64-bit games.
 - **Find Writes → real AOB** (#8): "Make AOB" rebuilds the writing instruction's signature (Zydis) and pre-fills a working Lua patch; "+NOP cheat" adds a restart-proof patch straight to the Trainer.
 - **Restart-proof NOP cheats** (#9): new AOB code-patch cheat kind in the Trainer + exported trainer; re-finds the pattern each session and NOPs it (ASLR-proof).
 
-## 9a. Changelog — injection pass
+## 9e. Changelog — injection pass
 - **Injection fixed (was broken):** `Inject runtime` + `Connect` now work. Root causes were (a) the runtime's dependency DLLs (`Zydis.dll`, `lua.dll`, CRT) weren't on the target's search path, and (b) `DllMain` never started anything. Fixes: `inject_dll` adds the tool dir to the target's DLL search path then runs a new exported `umf_runtime_start` (boots logging + IPC pipe); CMake copies the CRT DLLs next to `umf_runtime.dll`. See LUA_DEMO.md §12.
 - **Return-override hook, no code (P0#4):** Runtime tab "Quick hook (force return)" box — enter address + return value → god mode / all-weapon with one click (builds a `umf.hook` call).
 - **Export options (P3#19):** author + version baked into the exported trainer and shown in its footer.
 - Full end-to-end **test checklist** added to LUA_DEMO.md §13.
 
-## 9b. Changelog — prior pass
+## 9f. Changelog — prior pass
 - **Disasm**: NOP/patch with original-bytes capture and Revert/Revert-all.
 - **Scanner**: AOB pattern (wildcards) and Text (ASCII/UTF-16) search modes; per-row **Set** live-write.
 - **Pointer Scan**: presets + live resolve/revalidate column.
 - **Struct** dissector tab; **Watch** tab; **Settings** tab (persisted); toast notifications; native file dialogs.
 - **Freeze types** (locked/floor/cap) in tool + exported trainer.
-- **Engine Lua API** expanded: memory read/write, `read_bytes`/`write_bytes`, `aob`, `nop`, `module_base`; Runtime tab snippet library. Engine tests still **399/399**.
+- **Engine Lua API** expanded: memory read/write, `read_bytes`/`write_bytes`, `aob`, `nop`, `module_base`; Runtime tab snippet library.
 - See **LUA_DEMO.md** for a full hands-on scripting walkthrough (all-weapon ammo, god-mode hook, reload-safe addresses).
 
 
@@ -210,21 +343,36 @@ Ordered by impact. This is the "don't make me list features" backlog, drawn from
 ## 6. Testing status & known limitations
 
 **Verified**
-- Engine unit tests: `399/399`.
-- `hexforge_tool.exe` and `hexforge_trainer.exe` compile clean (Debug).
+- Engine unit tests: `526/526` (x64 assembler suite: Zydis round-trip + **executed** machine code, incl. shifts/imul/idiv/cmov and a `pushad`/`popad` register-preservation test).
+- Tool self-test (`--selftest`): **48 checks, 0 failed** — code cave, detour, byte-level verification, exact revert, cave freed, overlap refusal, relocation safety, the `kind=2` serialize→parse→arm→disarm trainer path, `.ptrmap` and `.hxs` round-trips, SIMD-vs-scalar equivalence, and the struct analyzer.
+- `hexforge_tool.exe` and `hexforge_trainer.exe` compile clean (Debug); all 8 targets build.
 - Scanner no longer freezes/crashes on big processes; Next Scan race fixed.
 
 **Needs a manual smoke test (GUI, can't be unit-tested here)**
 - Run the full checklist in **LUA_DEMO.md §13** (covers every tab + the exported trainer + Lua).
-- Especially: **Inject runtime → Connect** (fixed this pass), **Find Writes** on a safe single-player game, and the Lua **Quick hook**.
+- Especially: the new **Auto Asm** flow (§F2: Create code cave here → Check → Enable → Disable)
+  on a safe single-player game, **Find Writes**, and the Lua **Quick hook**.
 
 **Known limitations today**
 - **Find Writes** makes the tool the game's debugger — use only on offline/single-player targets; never on anti-cheat-protected online games.
-- Exported trainers support both raw-address freezes and **AOB code-patch cheats** (restart-proof). Raw-address freezes still move on game updates; prefer an AOB/NOP cheat or a pointer path for permanence.
-- No full visual hook manager with live argument inspection yet (basic install/list + Lua hooks exist); no mod-packaging UI; string search has no replace-all.
+- **Auto Assembler:** the encoder covers the trainer-grade instruction subset listed in §2.8.
+  Anything outside it (AVX, most x87, rep-prefixed string ops, RIP-relative memory
+  operands) is **rejected with a message** rather than mis-encoded. RIP-relative
+  addressing is not supported — load the address into a register first.
+- Patching code while the game runs is not thread-suspended (same as Cheat Engine):
+  each patch is a single write, but a pathological thread could in principle execute
+  mid-write. Prefer patching while paused/in a menu for critical sites.
+- Active Auto Asm scripts are **not** auto-disabled when Hexforge exits (again, like CE):
+  Disable them first if you want the game's original code back.
+- Exported trainers support raw-address freezes, AOB NOP patches, cave scripts
+  (`kind=2`) and pointer-chain values (`kind=3`). Raw addresses are not restart-safe.
+  Pointer/module paths and signatures must be verified for the intended game
+  version; re-resolution is not a compatibility guarantee after an update.
+- No full visual hook manager with live argument inspection yet; no mod-packaging UI; string search has no replace-all.
 - Brand icons are clean drawn glyphs, not official PNG logos (drop-in TODO).
 - 32-bit targets: the tool is x64; reading x86 processes works for data, but code features assume x64.
 - **P4 community platform** (publish/browse/install, accounts, signed manifests) needs an online backend and is not built — the `.hexforge` format + single-file export are its local foundation.
+
 
 ---
 
@@ -236,4 +384,24 @@ Ordered by impact. This is the "don't make me list features" backlog, drawn from
 ---
 
 ## 8. Suggested next step
-Build **P0 #1 + #2** together: "find what writes to this address" → jump to the instruction → **NOP/patch with revert**. That single workflow is what turns Hexforge from a value editor into a real trainer/mod maker, and it directly fixes the "infinite ammo only affects one weapon" limitation.
+Phases 1–3 closed the pipeline, removed the two speed/usability walls, and lifted
+the last "v0.1" tab. The next highest-value items, in order:
+
+1. **Reliability and manual validation:** run Phases 23-30; address thread-quiescent
+   cave disable, complete CE assertion/symbol support, and large pointer-map
+   rescan/validation. `kind=3` pointer export now works in scratch-object and
+   embedded-payload tests; live-game testing is still pending.
+2. **Debugger depth** — DR1–DR3 for 4 simultaneous watches, plus register and
+   callstack capture at a Find-Writes hit (`DebugWatch` currently uses DR0 only and
+   records just RIP/tid/count). This is what turns "what wrote this" into "what was
+   the address, and from where".
+3. **Quick-win batch (~2 days total, all small):** log autoscroll respects scroll
+   position, toast cap, hotkey modifiers + press-to-bind, module **imports** + PE
+   sections, Disasm Ctrl+F, and **speedhack** (hook `QueryPerformanceCounter`/
+   `GetTickCount64`/`timeGetTime` behind a Runtime slider + `umf.speed(x)`) — the
+   best value/effort item left in the backlog.
+4. **Disasm as an analysis tool** — XREFs (`unordered_multimap` over `.text`),
+   persistent labels/comments keyed by exe+offset, function-boundary colouring.
+5. **Engine-aware helpers** (only if you want them): UE4/UE5 GObjects walking and
+   IL2CPP metadata dumping. Each is a multi-week project with per-version
+   maintenance, so weigh them against everything above.

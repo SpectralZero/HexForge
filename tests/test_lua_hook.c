@@ -36,6 +36,15 @@ void run_lua_hook_tests(void) {
     if (!L) { umf_shutdown(); return; }
     umf_lua_setup_api(L, NULL);
 
+    CHECK(umf_lua_run_string(L,
+          "local b,e = umf.assemble('mov eax, 1\\nret', 0x140001000)\n"
+          "assert(b and #b == 6 and e == nil)\n"), "Lua assemble returns a complete valid byte string");
+    CHECK(umf_lua_run_string(L,
+          "for _,s in ipairs({'jmp 0x240001005', 'mov ah, [r8]', 'mov eax, [0x100000000]'}) do\n"
+          "  local b,e = umf.assemble(s, 0x140001000)\n"
+          "  assert(b == nil and type(e) == 'string' and #e > 0)\n"
+          "end\n"), "Lua assemble refuses far branches and invalid memory/REX operands");
+
     /* Expose the C target to the script. */
     lua_pushlightuserdata(L, (void*)&lua_target_add);
     lua_setglobal(L, "TARGET");

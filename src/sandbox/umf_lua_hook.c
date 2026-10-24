@@ -15,6 +15,7 @@
  */
 
 #include "umf/umf.h"
+#include "umf/umf_asm.h"
 
 #include <lua.h>
 #include <lualib.h>
@@ -360,6 +361,134 @@ static int l_aob(lua_State* L) {
     return 1;
 }
 
+/* ── §ASM: code caves, assembling, and detours ──────────────────────────────
+ * These give Lua the same power the tool's Auto Assembler tab has: reserve an
+ * RWX cave, assemble instructions into it, and redirect game code there. */
+
+/* Allocate RWX memory, preferring a hole within +-2GB of `prefer` so that a
+ * 5-byte E9 jump can reach it; falls back to anywhere. */
+static void* alloc_exec_near(uintptr_t prefer, size_t size) {
+    const uintptr_t GRAN = 0x10000;
+    const uintptr_t SPAN = 0x7FFF0000ULL;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t minA = (uintptr_t)si.lpMinimumApplicationAddress;
+    uintptr_t maxA = (uintptr_t)si.lpMaximumApplicationAddress;
+    if (prefer) {
+        uintptr_t lo = (prefer > SPAN) ? prefer - SPAN : minA;
+        uintptr_t hi = (prefer + SPAN < maxA) ? prefer + SPAN : maxA;
+        if (lo < minA) lo = minA;
+        for (int dir = 0; dir < 2; ++dir) {
+            uintptr_t probe = (prefer + GRAN - 1) & ~(GRAN - 1);
+            while (probe >= lo && probe <= hi) {
+                MEMORY_BASIC_INFORMATION mbi;
+                if (VirtualQuery((LPCVOID)probe, &mbi, sizeof(mbi)) == 0) break;
+                uintptr_t rbase = (uintptr_t)mbi.BaseAddress;
+                if (mbi.State == MEM_FREE) {
+                    uintptr_t cand = (rbase + GRAN - 1) & ~(GRAN - 1);
+                    uintptr_t rend = rbase + mbi.RegionSize;
+                    if (cand + size <= rend && cand >= lo && cand <= hi) {
+                        void* p = VirtualAlloc((LPVOID)cand, size,
+                                               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                        if (p) return p;
+                    }
+                }
+                if (dir == 0) {
+                    uintptr_t next = rbase + mbi.RegionSize;
+                    if (next <= probe) break;
+                    probe = (next + GRAN - 1) & ~(GRAN - 1);
+                } else {
+                    if (rbase < GRAN) break;
+                    uintptr_t prev = rbase - GRAN;
+                    if (prev >= probe) break;
+                    probe = prev & ~(GRAN - 1);
+                }
+            }
+        }
+    }
+    return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+}
+
+/* umf.alloc(size [, nearAddress]) -> address (NOP-filled RWX), or nil */
+static int l_alloc(lua_State* L) {
+    size_t n = (size_t)luaL_checkinteger(L, 1);
+    uintptr_t prefer = (uintptr_t)(uint64_t)luaL_optinteger(L, 2, 0);
+    if (n == 0 || n > (16u << 20)) { lua_pushnil(L); return 1; }
+    void* p = alloc_exec_near(prefer, n);
+    if (!p) { lua_pushnil(L); return 1; }
+    memset(p, 0x90, n);
+    lua_pushinteger(L, (lua_Integer)(uintptr_t)p);
+    return 1;
+}
+
+/* umf.free(address) -> bool */
+static int l_free(lua_State* L) {
+    uintptr_t a = lua_addr(L, 1);
+    lua_pushboolean(L, a ? (VirtualFree((LPVOID)a, 0, MEM_RELEASE) != 0) : 0);
+    return 1;
+}
+
+/* umf.assemble(text [, atAddress]) -> byte string, or nil + error message.
+ * `text` may hold several newline-separated instructions. Addresses matter for
+ * jmp/call, so pass the address the code will live at. */
+static int l_assemble(lua_State* L) {
+    const char* text = luaL_checkstring(L, 1);
+    uint64_t rip = (uint64_t)(uintptr_t)luaL_optinteger(L, 2, 0);
+    unsigned char out[1024];
+    size_t total = 0;
+    char line[512], err[192];
+    const char* p = text;
+    int lineno = 0;
+    for (;;) {
+        size_t k = 0;
+        while (*p && *p != '\n' && k < sizeof(line) - 1) line[k++] = *p++;
+        line[k] = 0;
+        lineno++;
+        err[0] = 0;
+        size_t n = umf_asm_encode(line, rip + total, out + total,
+                                  sizeof(out) - total, err, sizeof(err));
+        if (!n && err[0]) {
+            lua_pushnil(L);
+            lua_pushfstring(L, "line %d: %s", lineno, err);
+            return 2;
+        }
+        total += n;
+        if (*p == '\n') { p++; continue; }
+        break;
+    }
+    if (!total) { lua_pushnil(L); lua_pushstring(L, "nothing to assemble"); return 2; }
+    lua_pushlstring(L, (const char*)out, total);
+    return 1;
+}
+
+/* umf.detour(at, dest) -> original bytes (string) or nil.
+ * Writes a 5-byte E9 jump when `dest` is within range, else a 14-byte FF/25
+ * indirect jump. Keep the returned string to restore the original code. */
+static int l_detour(lua_State* L) {
+    uintptr_t at = lua_addr(L, 1);
+    uintptr_t dest = lua_addr(L, 2);
+    unsigned char jmp[16], orig[16];
+    size_t n = umf_asm_make_jmp((uint64_t)at, (uint64_t)dest, jmp, sizeof(jmp));
+    if (!n) { lua_pushnil(L); return 1; }
+    if (!safe_copy(orig, (void*)at, n)) { lua_pushnil(L); return 1; }
+    if (!prot_write(at, jmp, n)) { lua_pushnil(L); return 1; }
+    lua_pushlstring(L, (const char*)orig, n);
+    return 1;
+}
+
+/* umf.protect(addr, size) -> previous protection flags, or nil */
+static int l_protect(lua_State* L) {
+    uintptr_t a = lua_addr(L, 1);
+    size_t n = (size_t)luaL_checkinteger(L, 2);
+    DWORD old = 0;
+    if (!n || !VirtualProtect((void*)a, n, PAGE_EXECUTE_READWRITE, &old)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushinteger(L, (lua_Integer)old);
+    return 1;
+}
+
 void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_newtable(L);                       /* umf = {} */
 
@@ -391,6 +520,13 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_pushcfunction(L, l_nop);        lua_setfield(L, -2, "nop");
     lua_pushcfunction(L, l_module_base);lua_setfield(L, -2, "module_base");
     lua_pushcfunction(L, l_aob);        lua_setfield(L, -2, "aob");
+
+    /* code caves / assembling / detours */
+    lua_pushcfunction(L, l_alloc);      lua_setfield(L, -2, "alloc");
+    lua_pushcfunction(L, l_free);       lua_setfield(L, -2, "free");
+    lua_pushcfunction(L, l_assemble);   lua_setfield(L, -2, "assemble");
+    lua_pushcfunction(L, l_detour);     lua_setfield(L, -2, "detour");
+    lua_pushcfunction(L, l_protect);    lua_setfield(L, -2, "protect");
 
     lua_setglobal(L, "umf");
 

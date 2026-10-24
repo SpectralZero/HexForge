@@ -8,6 +8,7 @@
 #include "backend.hpp"
 #include "ipc.hpp"
 #include "trainer.hpp"
+#include "autoasm.hpp"
 
 #include <Zydis/Zydis.h>
 #include <dbghelp.h>
@@ -155,6 +156,15 @@ static std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
     return s;
 }
+static std::wstring u2w(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+// Common file dialog; defined further down but needed by several tabs above it.
+static std::string pick_file(bool save, const wchar_t* filter, const wchar_t* defExt);
 
 static std::string json_escape(const std::string& in) {
     std::string o;
@@ -176,6 +186,32 @@ static std::string json_escape(const std::string& in) {
 
 // ── application state ────────────────────────────────────────────────────────
 using hx::Cheat;   // shared cheat model (see trainer.hpp)
+
+// ── struct dissector model ───────────────────────────────────────────────────
+// A dissected object is an explicit list of named, typed fields rather than a
+// fixed grid. That is what lets you record what you learned ("+0x14 = ammo")
+// and reuse it next session.
+struct FieldTypeDef { const char* name; int size; };
+static const FieldTypeDef kFieldTypes[] = {
+    { "int32",   4 }, { "uint32", 4 }, { "float",  4 },
+    { "int64",   8 }, { "double", 8 }, { "pointer", 8 },
+    { "int16",   2 }, { "uint16", 2 },
+    { "int8",    1 }, { "uint8",  1 }, { "bool",   1 },
+    { "vec3",   12 }, { "string", 32 }, { "hex64",  8 },
+};
+static const int kFieldTypeCount = (int)(sizeof(kFieldTypes) / sizeof(kFieldTypes[0]));
+
+static int field_type_by_name(const char* n) {
+    for (int i = 0; i < kFieldTypeCount; ++i)
+        if (_stricmp(kFieldTypes[i].name, n) == 0) return i;
+    return 0;
+}
+
+struct StructField {
+    int offset = 0;
+    int type = 0;            // index into kFieldTypes
+    char name[48] = "";
+};
 
 struct App {
     hx::Target target;
@@ -210,6 +246,7 @@ struct App {
     std::atomic<bool> scanning{false};
     std::atomic<bool> scanCancel{false};
     std::atomic<float> scanProgress{0.0f};
+    size_t scanPage = 0;         // result paging (500 per page)
 
     char hexAddr[32] = "";
     uint8_t hexBuf[4096] = {};
@@ -229,6 +266,22 @@ struct App {
     int64_t ptrMaxOff = 0x1000;
     std::vector<hx::PtrChain> ptrChains;
     std::string ptrStatus = "no pointer scan yet";
+    // Background worker: a deep scan on a big game takes 30-60s, which used to
+    // freeze the whole window.
+    std::thread ptrThread;
+    std::atomic<bool> ptrScanning{false};
+    std::atomic<bool> ptrCancel{false};
+    std::atomic<float> ptrProgress{0.0f};
+    std::vector<hx::PtrChain> ptrPending;      // worker output, moved under ptrMtx
+    std::mutex ptrMtx;
+    std::atomic<bool> ptrDone{false};           // worker publication flag
+    int ptrMaxResults = 5000;
+    // Resolution is cached, not recomputed every frame: with thousands of chains
+    // that would be thousands of ReadProcessMemory calls per frame.
+    std::vector<uintptr_t> ptrResolved;
+    bool ptrOnlyWorking = false;
+    int ptrCheatType = 2;
+    uintptr_t ptrScanTarget = 0;
 
     // disassembler
     char disasmAddr[32] = "";
@@ -242,10 +295,50 @@ struct App {
     struct Patch { uintptr_t addr; std::vector<uint8_t> orig; std::string desc; };
     std::vector<Patch> patches;
 
+    // auto assembler (code caves)
+    // auto assembler (code caves). 64 KB: a real multi-hook script with pushad
+    // blocks and several caves outgrows a few KB quickly. Every use goes through
+    // sizeof(), so this is the only place the limit is defined.
+    char aaName[64] = "cheat 1";
+    char aaCode[65536] =
+        "// Auto Assembler - allocate a code cave and redirect game code into it.\n"
+        "// Fastest way in: Find Writes -> Disasm -> right-click -> \"Create code cave here\".\n"
+        "// That fills this box with a working script for the real instruction.\n"
+        "//\n"
+        "// Manual example (replace the module/offset and the original bytes):\n"
+        "//\n"
+        "// [ENABLE]\n"
+        "// alloc(newmem, 256, \"game.exe\"+1A2B3C)\n"
+        "// label(returnhere)\n"
+        "//\n"
+        "// newmem:\n"
+        "//   mov [rcx+14], 999        // your logic (offsets hex, values decimal)\n"
+        "//   db 29 41 40              // the original instruction\n"
+        "//   jmp returnhere\n"
+        "//\n"
+        "// \"game.exe\"+1A2B3C:\n"
+        "//   jmp newmem\n"
+        "//   nop                      // pad to the original length\n"
+        "//\n"
+        "// returnhere:\n"
+        "// [DISABLE]\n";
+    std::vector<hx::ActiveScript> aaActive;
+    std::string aaStatus = "no script run yet";
+    std::vector<std::string> aaNotes;
+    int aaErrLine = 0;
+    bool aaErr = false;
+
     // struct dissector
     char structAddr[32] = "";
-    int structRows = 16;
-    int structStep = 8;          // bytes per row
+    int structRows = 16;             // rows produced by Analyze
+    int structStep = 8;              // bytes per analyzed row (4 or 8)
+    std::vector<StructField> structFields;
+    std::vector<uintptr_t> structBack;   // follow-pointer history
+    std::string structClass;             // RTTI class name, when detectable
+    std::string structStatus;
+    int structEdit = -1;                 // field index being value-edited
+    char structEditBuf[64] = "";
+
 
     // modules: selected module + its exports
     uintptr_t modSel = 0;
@@ -329,27 +422,18 @@ static std::string fmtValueAt(hx::Target& t, uintptr_t addr, hx::ScanType ty) {
 static void writeTyped(App& app, uintptr_t addr, hx::ScanType ty, double v) {
     hx::write_typed(app.target, addr, ty, v);
 }
-static double readTyped(App& app, uintptr_t addr, hx::ScanType ty) {
-    uint8_t b[8] = {};
-    if (!app.target.read(addr, b, hx::type_size(ty))) return 0.0;
-    switch (ty) {
-        case hx::ScanType::I8: return *(int8_t*)b;
-        case hx::ScanType::I16: return *(int16_t*)b;
-        case hx::ScanType::I32: return *(int32_t*)b;
-        case hx::ScanType::I64: return (double)*(int64_t*)b;
-        case hx::ScanType::F32: return *(float*)b;
-        case hx::ScanType::F64: return *(double*)b;
-    }
-    return 0.0;
-}
 // Apply a freeze honoring its freeze mode: locked / no-less-than / no-more-than.
 static void apply_freeze(App& app, Cheat& c) {
-    hx::ScanType ty = scanTypeOf(c.type);
-    double target = strtod(c.value, nullptr);
-    if (c.freezeMode == 0) { writeTyped(app, c.addr, ty, target); return; }
-    double cur = readTyped(app, c.addr, ty);
-    if (c.freezeMode == 1 && cur < target) writeTyped(app, c.addr, ty, target);   // floor
-    else if (c.freezeMode == 2 && cur > target) writeTyped(app, c.addr, ty, target); // cap
+    hx::apply_value_cheat(app.target, c, true);
+}
+
+static void set_cheat_value(App& app, Cheat& c) {
+    if (!hx::apply_value_cheat(app.target, c)) {
+        app.addlog(std::string("set refused: ") + c.label + " - " + c.rtError);
+        app.toast("value write refused - see Log");
+        return;
+    }
+    app.addlog(std::string("set: ") + c.label + " = " + c.value);
 }
 
 static App* g_app = nullptr;
@@ -368,10 +452,8 @@ static void on_hotkey(WPARAM id) {
     int idx = (int)id - HK_BASE;
     if (!g_app || idx < 0 || idx >= (int)g_app->cheats.size()) return;
     Cheat& c = g_app->cheats[idx];
-    if (c.mode == 1) {   // Set once: write the value now
-        if (g_app->target.attached())
-            writeTyped(*g_app, c.addr, scanTypeOf(c.type), strtod(c.value, nullptr));
-        g_app->addlog(std::string("hotkey set: ") + c.label + " = " + c.value);
+    if (c.mode == 1 && hx::is_value_cheat(c)) {
+        set_cheat_value(*g_app, c);
     } else {             // Toggle: flip the freeze lock
         c.freeze = !c.freeze;
         g_app->addlog(std::string("hotkey toggled: ") + c.label + (c.freeze ? " ON" : " OFF"));
@@ -383,6 +465,7 @@ static void start_first_scan(App& app, bool unknown) {
     if (app.scanThread.joinable()) app.scanThread.join();
     app.scanCancel = false;
     app.scanProgress = 0.0f;
+    app.scanPage = 0;
     app.scanning = true;
     int type = app.scanType;
     double v = strtod(app.scanValue, nullptr);
@@ -402,6 +485,7 @@ static void start_next_scan(App& app) {
     if (app.scanThread.joinable()) app.scanThread.join();
     app.scanCancel = false;
     app.scanProgress = 0.0f;
+    app.scanPage = 0;
     app.scanning = true;
     int cmp = app.scanCompare;
     double v = strtod(app.scanValue, nullptr);
@@ -423,6 +507,7 @@ static void start_aob_scan(App& app) {
     if (app.scanThread.joinable()) app.scanThread.join();
     app.scanCancel = false;
     app.scanProgress = 0.0f;
+    app.scanPage = 0;
     app.scanning = true;
     bool wo = app.writableOnly;
     app.scanThread = std::thread([&app, pat, mask, wo] {
@@ -439,6 +524,7 @@ static void start_string_scan(App& app) {
     if (app.scanThread.joinable()) app.scanThread.join();
     app.scanCancel = false;
     app.scanProgress = 0.0f;
+    app.scanPage = 0;
     app.scanning = true;
     std::string needle = app.strText;
     bool utf16 = app.strUtf16;
@@ -460,6 +546,27 @@ static void add_cheat_from(App& app, uintptr_t addr, int type) {
     snprintf(c.label, sizeof(c.label), "cheat %zu", app.cheats.size() + 1);
     app.cheats.push_back(c);
     app.addlog("added cheat @ " + std::string([&] { char b[20]; snprintf(b, 20, "%llX", (unsigned long long)addr); return std::string(b); }()));
+}
+
+static void add_pointer_cheat(App& app, const hx::PtrChain& chain) {
+    Cheat c;
+    c.kind = 3;
+    c.pointer = chain;
+    c.type = app.ptrCheatType;
+    uintptr_t a = hx::resolve_value_address(app.target, c);
+    std::string value = a ? fmtValueAt(app.target, a, scanTypeOf(c.type)) : "??";
+    if (!a || value == "??") {
+        app.addlog("pointer cheat refused: " + hx::format_pointer_chain(chain));
+        app.toast("pointer no longer resolves - Revalidate first");
+        return;
+    }
+    snprintf(c.value, sizeof(c.value), "%s", value.c_str());
+    snprintf(c.label, sizeof(c.label), "pointer %zu", app.cheats.size() + 1);
+    app.cheats.push_back(std::move(c));
+    app.hotkeysDirty = true;
+    app.pendingTab = "Trainer";
+    app.addlog("added pointer cheat: " + hx::format_pointer_chain(chain));
+    app.toast("pointer cheat added to Trainer");
 }
 
 // ── UI theme ─────────────────────────────────────────────────────────────────
@@ -543,17 +650,29 @@ static void drawTargets(App& app) {
     ImGui::Text("Selected: %s", app.selectedPid ? app.selectedName.c_str() : "(none)");
     bool has = app.selectedPid != 0;
     if (!has) ImGui::BeginDisabled();
+    ImGui::BeginDisabled(app.scanning.load() || app.ptrScanning.load());
     if (ImGui::Button("Attach", ImVec2(110, 0))) {
         std::string err;
-        if (app.target.attach(app.selectedPid, err)) {
+        bool ownedCode = !app.aaActive.empty() || !app.patches.empty();
+        for (const auto& c : app.cheats) if (hx::is_code_cheat(c) && c.rtApplied) ownedCode = true;
+        if (app.target.alive() && (app.target.pid() == app.selectedPid || ownedCode || app.watch.running())) {
+            app.addlog(app.target.pid() == app.selectedPid ? "already attached to this process" :
+                       "disable active code patches and stop Find Writes before switching processes");
+        } else if (app.target.attach(app.selectedPid, err)) {
             app.addlog("attached to pid " + std::to_string(app.selectedPid) + " (" + app.selectedName + ")");
             app.attachedName = app.selectedName;
             app.modules = app.target.modules();
             app.regions = app.target.regions();
+            // Any code patch from a previous process is gone with it: drop the
+            // stale undo state so ticked cheats re-arm against this process.
+            hx::reset_code_cheat_state(app.cheats);
+            app.aaActive.clear();
+            app.patches.clear();
         } else {
             app.addlog("attach failed: " + err);
         }
     }
+    ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Inject runtime", ImVec2(150, 0))) {
         std::string err;
@@ -668,6 +787,26 @@ static void drawScanner(App& app) {
     ImGui::TextDisabled("Writes go straight into the game (no trainer needed): a row's [Set] pokes the 'new value' into that one address; right-click -> Edit value to type a value; [Apply to all] writes every result.");
 
     ImGui::BeginChild("results", ImVec2(0, 0), true);
+    // Paging: a scan can return millions of hits. Showing only the first 500
+    // silently hid the rest, which looked like the scanner had lost results.
+    const size_t kPageSize = 500;
+    size_t total = app.target.result_count();
+    size_t pages = total ? (total + kPageSize - 1) / kPageSize : 1;
+    if (app.scanPage >= pages) app.scanPage = pages - 1;
+    if (total > kPageSize) {
+        if (ImGui::SmallButton("<< first")) app.scanPage = 0;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("< prev") && app.scanPage > 0) app.scanPage--;
+        ImGui::SameLine();
+        ImGui::Text("page %zu / %zu", app.scanPage + 1, pages);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("next >") && app.scanPage + 1 < pages) app.scanPage++;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("last >>")) app.scanPage = pages - 1;
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%zu results, %zu per page)", total, kPageSize);
+        ImGui::Separator();
+    }
     if (ImGui::BeginTable("res", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
         ImGui::TableSetupColumn("Address");
         ImGui::TableSetupColumn("Value (live)");
@@ -675,7 +814,7 @@ static void drawScanner(App& app) {
         ImGui::TableHeadersRow();
         // Iterate a private copy: the worker thread may rewrite the live
         // result set at any time, so never hold a reference into it.
-        std::vector<uintptr_t> res = app.target.results_snapshot(500);
+        std::vector<uintptr_t> res = app.target.results_page(app.scanPage * kPageSize, kPageSize);
         size_t shown = res.size();
         for (size_t i = 0; i < shown; ++i) {
             ImGui::TableNextRow();
@@ -711,7 +850,7 @@ static void drawScanner(App& app) {
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(fmtValueAt(app.target, res[i], scanTypeOf(app.scanType)).c_str());
             ImGui::TableSetColumnIndex(2);
-            ImGui::PushID((int)i);
+            ImGui::PushID((int)(app.scanPage * kPageSize + i));
             if (ImGui::SmallButton("Set")) {
                 writeTyped(app, res[i], scanTypeOf(app.scanType), strtod(app.setValue, nullptr));
                 app.addlog("set " + std::string(a) + " = " + app.setValue);
@@ -1004,8 +1143,119 @@ static void drawModules(App& app) {
     ImGui::EndChild();
 }
 
+// Re-resolve every chain once and cache the result. Called after a scan, after
+// loading a .ptrmap, and from the Revalidate button. Doing this per frame would
+// mean thousands of ReadProcessMemory calls per frame once a scan returns
+// thousands of chains.
+static void ptr_revalidate(App& app) {
+    app.ptrResolved.assign(app.ptrChains.size(), 0);
+    if (!app.target.attached()) return;
+    size_t ok = 0;
+    for (size_t i = 0; i < app.ptrChains.size(); ++i) {
+        app.ptrResolved[i] = app.target.resolve_chain(app.ptrChains[i]);
+        if (app.ptrResolved[i]) ok++;
+    }
+    app.ptrStatus = std::to_string(app.ptrChains.size()) + " chains, " +
+                    std::to_string(ok) + " resolve now";
+}
+
+static void start_pointer_scan(App& app) {
+    if (app.ptrScanning.load()) return;
+    uintptr_t t = (uintptr_t)strtoull(app.ptrAddr, nullptr, 16);
+    if (!t) { app.ptrStatus = "enter a target address first"; return; }
+    if (app.ptrThread.joinable()) app.ptrThread.join();
+    app.ptrCancel = false;
+    app.ptrProgress = 0.0f;
+    app.ptrScanning = true;
+    app.ptrDone = false;
+    app.ptrScanTarget = t;
+    int levels = app.ptrLevels;
+    int64_t maxoff = app.ptrMaxOff;
+    int cap = app.ptrMaxResults;
+    app.ptrThread = std::thread([&app, t, levels, maxoff, cap] {
+        auto chains = app.target.pointer_scan(t, levels, maxoff, cap, &app.ptrCancel, &app.ptrProgress);
+        {
+            std::lock_guard<std::mutex> lk(app.ptrMtx);
+            app.ptrPending = std::move(chains);
+            app.ptrDone = true;
+        }
+        app.ptrScanning = false;
+    });
+}
+
+// .ptrmap text format: one chain per line, module|moduleOffset|off,off,...
+static bool save_ptrmap(const App& app, const std::string& path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
+    fprintf(f, "HEXPTR1\n#TARGET=%llX\n", (unsigned long long)app.ptrScanTarget);
+    for (const auto& c : app.ptrChains) {
+        fprintf(f, "%s|%llX|", w2u(c.module).c_str(), (unsigned long long)c.module_offset);
+        for (size_t k = 0; k < c.offsets.size(); ++k)
+            fprintf(f, "%s%llX", k ? "," : "", (unsigned long long)c.offsets[k]);
+        fprintf(f, "\n");
+    }
+    fclose(f);
+    return true;
+}
+
+static bool load_ptrmap(App& app, const std::string& path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
+    std::vector<hx::PtrChain> out;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (s.empty() || s == "HEXPTR1") continue;
+        if (s[0] == '#') {
+            if (s.rfind("#TARGET=", 0) == 0) {
+                app.ptrScanTarget = (uintptr_t)strtoull(s.c_str() + 8, nullptr, 16);
+                snprintf(app.ptrAddr, sizeof(app.ptrAddr), "%llX",
+                         (unsigned long long)app.ptrScanTarget);
+            }
+            continue;
+        }
+        size_t p1 = s.find('|');
+        if (p1 == std::string::npos) continue;
+        size_t p2 = s.find('|', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        hx::PtrChain c;
+        c.module = u2w(s.substr(0, p1));
+        c.module_offset = (size_t)strtoull(s.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 16);
+        std::string offs = s.substr(p2 + 1);
+        size_t start = 0;
+        while (start <= offs.size()) {
+            size_t comma = offs.find(',', start);
+            std::string tok = offs.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (!tok.empty()) c.offsets.push_back((int64_t)strtoull(tok.c_str(), nullptr, 16));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (!c.offsets.empty()) out.push_back(std::move(c));
+    }
+    fclose(f);
+    app.ptrChains = std::move(out);
+    ptr_revalidate(app);
+    return true;
+}
+
 static void drawPointerScan(App& app) {
     bool attached = app.target.attached();
+    bool scanning = app.ptrScanning.load();
+
+    // collect the worker's output once it finishes
+    if (app.ptrDone) {
+        std::lock_guard<std::mutex> lk(app.ptrMtx);
+        if (app.ptrDone) {
+            app.ptrChains = std::move(app.ptrPending);
+            app.ptrPending.clear();
+            app.ptrDone = false;
+            ptr_revalidate(app);
+            if (app.ptrCancel.load()) app.ptrStatus += " (cancelled)";
+            app.addlog("pointer scan from " + std::string(app.ptrAddr) + ": " + app.ptrStatus);
+        }
+    }
+
     ImGui::TextWrapped("Finds a stable module+offset path to an address so a cheat survives restarts. "
                        "Fill the target (click a Scanner result -> Pointer scan), pick a preset, Scan.");
     // Presets
@@ -1028,54 +1278,119 @@ static void drawPointerScan(App& app) {
     int maxoff = (int)app.ptrMaxOff;
     if (ImGui::SliderInt("max offset", &maxoff, 0, 0x4000)) app.ptrMaxOff = maxoff;
     ImGui::SameLine();
-    if (!attached) ImGui::BeginDisabled();
-    if (ImGui::Button("Scan", ImVec2(90, 0))) {
-        uintptr_t t = (uintptr_t)strtoull(app.ptrAddr, nullptr, 16);
-        if (t) {
-            app.ptrChains = app.target.pointer_scan(t, app.ptrLevels, app.ptrMaxOff, 100);
-            app.ptrStatus = std::to_string(app.ptrChains.size()) + " chains";
-            app.addlog("pointer scan from " + std::string(app.ptrAddr) + ": " + app.ptrStatus);
+    ImGui::SetNextItemWidth(110);
+    ImGui::DragInt("max results", &app.ptrMaxResults, 10.0f, 50, 50000);
+
+    if (!attached || scanning) ImGui::BeginDisabled();
+    if (ImGui::Button("Scan", ImVec2(90, 0))) start_pointer_scan(app);
+    if (!attached || scanning) ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (!attached || scanning || app.ptrChains.empty()) ImGui::BeginDisabled();
+    if (ImGui::Button("Revalidate")) {
+        ptr_revalidate(app);
+        app.addlog("pointer map revalidated: " + app.ptrStatus);
+    }
+    if (!attached || scanning || app.ptrChains.empty()) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Re-resolve every path now. Do this after a game restart:\n"
+                          "paths that still go green are the stable ones worth keeping.");
+    ImGui::SameLine();
+    if (app.ptrChains.empty()) ImGui::BeginDisabled();
+    if (ImGui::Button("Save map")) {
+        std::string p = pick_file(true, L"Hexforge pointer map\0*.ptrmap\0All files\0*.*\0", L"ptrmap");
+        if (!p.empty() && save_ptrmap(app, p)) app.addlog("saved pointer map: " + p);
+    }
+    if (app.ptrChains.empty()) ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Load map")) {
+        std::string p = pick_file(false, L"Hexforge pointer map\0*.ptrmap\0All files\0*.*\0", L"ptrmap");
+        if (!p.empty()) {
+            if (load_ptrmap(app, p)) app.addlog("loaded pointer map: " + p + " - " + app.ptrStatus);
+            else app.addlog("could not load pointer map: " + p);
         }
     }
-    if (!attached) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Pointer maps are the cross-session workflow:\n"
+                          "scan -> Save map -> restart the game -> Load map -> Revalidate.\n"
+                          "Whatever still resolves is a genuinely static path.");
     ImGui::SameLine();
-    ImGui::TextDisabled("%s  (Revalidate after a restart to confirm a path still resolves)", app.ptrStatus.c_str());
+    ImGui::Checkbox("only working", &app.ptrOnlyWorking);
+    const char* valueTypes[] = { "int8", "int16", "int32", "int64", "float", "double" };
+    ImGui::SetNextItemWidth(110);
+    ImGui::Combo("cheat type", &app.ptrCheatType, valueTypes, 6);
+
+    if (scanning) {
+        ImGui::Separator();
+        ImGui::Text("Scanning for pointer paths... (window stays responsive)");
+        ImGui::ProgressBar(app.ptrProgress.load(), ImVec2(-1, 0));
+        if (ImGui::Button("Cancel")) app.ptrCancel = true;
+        return;
+    }
+    ImGui::TextDisabled("%s", app.ptrStatus.c_str());
 
     ImGui::Separator();
     ImGui::BeginChild("chains", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("chain", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
+    if (ImGui::BeginTable("chain", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
         ImGui::TableSetupColumn("Module");
         ImGui::TableSetupColumn("offset", ImGuiTableColumnFlags_WidthFixed, 90);
         ImGui::TableSetupColumn("chain -> target");
         ImGui::TableSetupColumn("resolves", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 100);
         ImGui::TableHeadersRow();
+
+        // Build the visible index list first so the clipper can skip rows: a
+        // 5000-chain map must not cost 5000 rows of work per frame.
+        static std::vector<int> rows;
+        rows.clear();
+        rows.reserve(app.ptrChains.size());
         for (size_t i = 0; i < app.ptrChains.size(); ++i) {
-            const auto& c = app.ptrChains[i];
-            ImGui::TableNextRow();
-            ImGui::PushID((int)(7000 + i));
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(w2u(c.module).c_str());
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%llX", (unsigned long long)c.module_offset);
-            ImGui::TableSetColumnIndex(2);
-            std::string s = "base";
-            for (auto off : c.offsets) {
-                char b[32];
-                snprintf(b, sizeof(b), " + 0x%llX", (unsigned long long)off);
-                s += b;
-            }
-            ImGui::TextUnformatted(s.c_str());
-            ImGui::TableSetColumnIndex(3);
-            uintptr_t resolved = attached ? app.target.resolve_chain(c) : 0;
-            if (resolved) {
-                if (ImGui::SmallButton("Hex")) snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)resolved);
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%llX", (unsigned long long)resolved);
-            } else {
-                ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "broken");
-            }
-            ImGui::PopID();
+            bool ok = (i < app.ptrResolved.size()) && app.ptrResolved[i] != 0;
+            if (!app.ptrOnlyWorking || ok) rows.push_back((int)i);
         }
+
+        ImGuiListClipper clip;
+        clip.Begin((int)rows.size());
+        while (clip.Step()) {
+            for (int vi = clip.DisplayStart; vi < clip.DisplayEnd; ++vi) {
+                int i = rows[vi];
+                const auto& c = app.ptrChains[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(7000 + i);
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(w2u(c.module).c_str());
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("%llX", (unsigned long long)c.module_offset);
+                ImGui::TableSetColumnIndex(2);
+                std::string s = "base";
+                for (auto off : c.offsets) {
+                    char b[32];
+                    snprintf(b, sizeof(b), " + 0x%llX", (unsigned long long)off);
+                    s += b;
+                }
+                ImGui::TextUnformatted(s.c_str());
+                ImGui::TableSetColumnIndex(3);
+                uintptr_t resolved = (i < (int)app.ptrResolved.size()) ? app.ptrResolved[i] : 0;
+                if (resolved) {
+                    if (ImGui::SmallButton("Hex")) {
+                        snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)resolved);
+                        app.pendingTab = "Hex";
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%llX", (unsigned long long)resolved);
+                } else {
+                    ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "broken");
+                }
+                ImGui::TableSetColumnIndex(4);
+                ImGui::BeginDisabled(!attached || !resolved);
+                if (ImGui::SmallButton("Add to Trainer")) add_pointer_cheat(app, c);
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Save this path as a value cheat, not this session's address.\n"
+                                      "The tool and exported trainer re-resolve it before every write.");
+                ImGui::PopID();
+            }
+        }
+        clip.End();
         ImGui::EndTable();
     }
     if (app.ptrChains.empty())
@@ -1085,10 +1400,22 @@ static void drawPointerScan(App& app) {
 
 // Write a patch, saving original bytes for one-click revert.
 static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& bytes, const std::string& desc) {
+    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(app.cheats);
+    busy.insert(busy.end(), app.aaActive.begin(), app.aaActive.end());
+    hx::ActiveScript dis;
+    dis.name = "Disasm patch list";
+    for (const auto& p : app.patches) dis.restore.push_back({p.addr, p.orig});
+    busy.push_back(std::move(dis));
+    std::string conflict = hx::patch_conflict(addr, bytes.size(), busy);
+    if (!conflict.empty()) { app.addlog("patch refused: " + conflict); return; }
     std::vector<uint8_t> orig(bytes.size());
     if (!app.target.read(addr, orig.data(), orig.size())) { app.addlog("patch: read failed"); return; }
-    if (!app.target.write(addr, bytes.data(), bytes.size())) { app.addlog("patch: write failed"); return; }
     app.patches.push_back({addr, orig, desc});
+    if (!app.target.write(addr, bytes.data(), bytes.size())) {
+        if (app.target.write(addr, orig.data(), orig.size())) app.patches.pop_back();
+        app.addlog("patch: write failed; any incomplete rollback remains in the patch list");
+        return;
+    }
     app.toast(desc);
     app.addlog("patched " + desc);
 }
@@ -1096,7 +1423,10 @@ static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& by
 static void revert_patch(App& app, size_t idx) {
     if (idx >= app.patches.size()) return;
     auto& p = app.patches[idx];
-    app.target.write(p.addr, p.orig.data(), p.orig.size());
+    if (!app.target.write(p.addr, p.orig.data(), p.orig.size())) {
+        app.addlog("revert failed; patch retained for retry: " + p.desc);
+        return;
+    }
     app.addlog("reverted " + p.desc);
     app.patches.erase(app.patches.begin() + idx);
 }
@@ -1148,6 +1478,118 @@ static void disassemble_at(App& app, uintptr_t a) {
         app.disasmTarget.push_back(tgt);
         off += ins.length;
     }
+}
+
+static std::string addr_to_module(App& app, uintptr_t a);   // defined below
+
+// Re-express the instructions in [addr, addr+len) as lines that are safe to
+// execute from a code cave.
+//
+// Copying raw bytes into a cave is only correct for position-independent
+// instructions. A relative jmp/call/jcc stores its target as a delta from its
+// OWN address, so the identical bytes executed from the cave land somewhere
+// else entirely - a silent wrong-branch or a crash. Those are re-emitted as
+// `<mnemonic> 0x<absolute target>`: the assembler recomputes rel32 for wherever
+// the line ends up, which is correct by construction.
+//
+// RIP-relative memory operands cannot be fixed that way (the encoder has no
+// RIP-relative form), so they are flagged loudly instead of silently breaking.
+static std::string relocate_block(uintptr_t addr, const uint8_t* code, int len,
+                                  int& relocated, int& unsafe,
+                                  const std::vector<hx::ModuleEntry>* modules = nullptr) {
+    relocated = 0;
+    unsafe = 0;
+    std::string out;
+    ZydisDecoder dec;
+    ZydisFormatter fmt;
+    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    int off = 0;
+    while (off < len) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + off, (size_t)(len - off), &ins, ops))) {
+            out += "  relocation_requires_review // incomplete instruction\n";
+            unsafe++;
+            break;
+        }
+        uintptr_t ia = addr + (uintptr_t)off;
+
+        char text[220];
+        ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible,
+                                        text, sizeof(text), ia, ZYAN_NULL);
+
+        // relative branch target (if any)
+        uintptr_t tgt = 0;
+        for (int k = 0; k < ins.operand_count_visible; ++k) {
+            if (ops[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[k].imm.is_relative) {
+                ZyanU64 abs = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &ops[k], ia, &abs)))
+                    tgt = (uintptr_t)abs;
+                break;
+            }
+        }
+        // RIP-relative memory operand?
+        bool riprel = false;
+        for (int k = 0; k < ins.operand_count_visible; ++k) {
+            if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                ops[k].mem.base == ZYDIS_REGISTER_RIP) { riprel = true; break; }
+        }
+
+        char line[400];
+        if (tgt) {
+            if (tgt >= addr && tgt < addr + (uintptr_t)len) {
+                snprintf(line, sizeof(line),
+                         "  // CHECK: this branch targeted %llX, inside the patched region -\n"
+                         "  //        from the cave it now jumps back into your detour.\n",
+                         (unsigned long long)tgt);
+                out += line;
+                unsafe++;
+                out += "  relocation_requires_review // branch into overwritten code\n";
+                off += ins.length;
+                continue;
+            }
+            char absolute[32];
+            snprintf(absolute, sizeof(absolute), "0x%llX", (unsigned long long)tgt);
+            std::string expression = absolute;
+            if (modules) for (const auto& m : *modules) {
+                if (tgt < m.base || tgt - m.base >= m.size) continue;
+                char offset[32];
+                snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)(tgt - m.base));
+                expression = "\"" + w2u(m.name) + "\"+" + offset;
+                break;
+            }
+            snprintf(line, sizeof(line), "  %s %s      // was %s (relocated)\n",
+                     ZydisMnemonicGetString(ins.mnemonic), expression.c_str(), text);
+            out += line;
+            relocated++;
+        } else {
+            if (riprel) {
+                snprintf(line, sizeof(line),
+                         "  // UNSAFE TO MOVE: %s\n"
+                         "  //   This reads/writes RIP-relative data, so the same bytes point\n"
+                         "  //   somewhere else from the cave. Load the absolute address into a\n"
+                         "  //   register first, or choose a different patch site.\n", text);
+                out += line;
+                unsafe++;
+                out += "  relocation_requires_review // rewrite this RIP-relative instruction\n";
+                off += ins.length;
+                continue;
+            }
+            std::string bytes;
+            for (int b = 0; b < ins.length; ++b) {
+                char hb[8];
+                snprintf(hb, sizeof(hb), "%02X ", code[off + b]);
+                bytes += hb;
+            }
+            while (!bytes.empty() && bytes.back() == ' ') bytes.pop_back();
+            snprintf(line, sizeof(line), "  db %-18s // %s\n", bytes.c_str(), text);
+            out += line;
+        }
+        off += ins.length;
+    }
+    return out;
 }
 
 static void drawDisasm(App& app) {
@@ -1219,6 +1661,49 @@ static void drawDisasm(App& app) {
                 snprintf(d, sizeof(d), "NOP %016llX (%d)", (unsigned long long)ia, ilen);
                 apply_patch(app, ia, nops, d);
             }
+            if (ImGui::MenuItem("Create code cave here (Auto Asm)")) {
+                // The detour needs 5 bytes: grow the patch region over the
+                // following instructions until it is at least that long.
+                int total = ilen;
+                for (size_t k = i + 1; total < 5 && k < app.disasmMeta.size(); ++k)
+                    total += app.disasmMeta[k].second;
+                std::vector<uint8_t> ob((size_t)total);
+                if (total > 0 && app.target.read(ia, ob.data(), ob.size())) {
+                    // prefer a "module.exe"+offset site so the script survives ASLR
+                    std::string mexpr = addr_to_module(app, ia);
+                    std::string site;
+                    size_t plus = mexpr.find('+');
+                    if (!mexpr.empty() && plus != std::string::npos)
+                        site = "\"" + mexpr.substr(0, plus) + "\"+" + mexpr.substr(plus + 1);
+
+                    // Relative branches must be rewritten before they can run
+                    // from the cave; RIP-relative operands get flagged.
+                    int reloc = 0, unsafe = 0;
+                    std::string body = relocate_block(ia, ob.data(), total, reloc, unsafe, &app.modules);
+
+                    std::string tpl = hx::asm_cave_template(ia, total, body, site);
+                    snprintf(app.aaCode, sizeof(app.aaCode), "%s", tpl.c_str());
+                    snprintf(app.aaName, sizeof(app.aaName), "cave %llX", (unsigned long long)ia);
+                    app.pendingTab = "Auto Asm";
+                    char msg[160];
+                    if (unsafe)
+                        snprintf(msg, sizeof(msg),
+                                 "cave script generated - %d instruction(s) need your attention", unsafe);
+                    else if (reloc)
+                        snprintf(msg, sizeof(msg),
+                                 "cave script generated (%d relative branch%s relocated)",
+                                 reloc, reloc == 1 ? "" : "es");
+                    else
+                        snprintf(msg, sizeof(msg), "code-cave script generated");
+                    app.toast(msg);
+                    app.addlog(std::string("auto-asm template built for ") +
+                               (mexpr.empty() ? std::string("0x") + [&] { char b[20]; snprintf(b, 20, "%llX", (unsigned long long)ia); return std::string(b); }() : mexpr) +
+                               " (" + std::to_string(total) + " bytes, " + std::to_string(reloc) +
+                               " relocated, " + std::to_string(unsafe) + " flagged)");
+                } else {
+                    app.addlog("code cave: could not read the instruction bytes");
+                }
+            }
             if (ImGui::MenuItem("Copy as AOB")) {
                 uint8_t b[16] = {};
                 if (ilen > 0 && ilen <= 16 && app.target.read(ia, b, ilen)) {
@@ -1236,7 +1721,10 @@ static void drawDisasm(App& app) {
                 ImGui::SetClipboardText(ab);
             }
             if (ImGui::MenuItem("Show in Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)ia); app.pendingTab = "Hex"; }
-            if (ImGui::MenuItem("Watch who writes here")) snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)ia);
+            if (ImGui::MenuItem("Watch who writes here")) {
+                snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)ia);
+                app.pendingTab = "Find Writes";
+            }
             ImGui::EndPopup();
         }
         ImGui::PopID();
@@ -1260,6 +1748,255 @@ static std::string addr_to_module(App& app, uintptr_t a) {
             return b;
         }
     return "";
+}
+
+// ── Auto Assembler tab: code caves + script-driven code patches ─────────────
+static void drawAutoAsm(App& app) {
+    const bool attached = app.target.attached();
+    const ImVec4 accent = accent_color(app.accent);
+
+    ImGui::TextWrapped(
+        "Allocate a code cave, redirect game code into it, run your own instructions, then jump "
+        "back. This is how real trainers make \"all weapons\" / \"unlimited\" cheats: they change "
+        "the code, not one value. Disable restores the original bytes and frees the cave.");
+    if (!attached)
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1), "Attach to a process first (left panel).");
+
+    // The encoder emits x64. Writing that into a 32-bit process would corrupt it.
+    const bool is32 = attached && app.target.is_32bit();
+    if (is32)
+        ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1),
+                           "This target is a 32-bit (x86) process. The assembler emits x64 code, "
+                           "so Check/Enable are disabled to avoid corrupting it.");
+    const bool canRun = attached && !is32;
+
+    ImGui::Separator();
+
+    ImGui::SetNextItemWidth(200);
+    ImGui::InputTextWithHint("##aaname", "script name", app.aaName, sizeof(app.aaName));
+    ImGui::SameLine();
+    if (ImGui::Button("Load")) {
+        std::string p = pick_file(false, L"Auto-assembler script\0*.asm;*.txt\0All files\0*.*\0", L"asm");
+        if (!p.empty()) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, p.c_str(), "rb") == 0 && f) {
+                size_t n = fread(app.aaCode, 1, sizeof(app.aaCode) - 1, f);
+                app.aaCode[n] = 0;
+                fclose(f);
+                app.aaStatus = "loaded " + p;
+                app.aaErr = false;
+                app.aaErrLine = 0;
+            }
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save")) {
+        std::string p = pick_file(true, L"Auto-assembler script\0*.asm\0All files\0*.*\0", L"asm");
+        if (!p.empty()) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, p.c_str(), "wb") == 0 && f) {
+                fwrite(app.aaCode, 1, strlen(app.aaCode), f);
+                fclose(f);
+                app.aaStatus = "saved " + p;
+                app.aaErr = false;
+            }
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) { app.aaCode[0] = 0; app.aaNotes.clear(); }
+
+    ImGui::InputTextMultiline("##aacode", app.aaCode, sizeof(app.aaCode), ImVec2(-1, 270),
+                              ImGuiInputTextFlags_AllowTabInput);
+
+    auto run_script = [&](bool dry) {
+        // Other things that already own game bytes must block an overlapping
+        // patch too, not just other scripts: the Disasm NOP list and any armed
+        // AOB patch cheat. Otherwise reverting out of order restores stale bytes.
+        std::vector<hx::ActiveScript> busy = app.aaActive;
+        {
+            hx::ActiveScript dis;
+            dis.name = "Disasm patch list";
+            for (const auto& p : app.patches) dis.restore.push_back({p.addr, p.orig});
+            if (!dis.restore.empty()) busy.push_back(std::move(dis));
+
+            hx::ActiveScript ch;
+            ch.name = "an armed AOB patch cheat";
+            for (const auto& c : app.cheats)
+                if (c.kind == 1 && c.rtApplied && c.rtAddr && c.rtOrigLen > 0)
+                    ch.restore.push_back({c.rtAddr,
+                                          std::vector<uint8_t>(c.rtOrig, c.rtOrig + c.rtOrigLen)});
+            if (!ch.restore.empty()) busy.push_back(std::move(ch));
+        }
+
+        hx::ActiveScript act;
+        hx::AsmResult res;
+        bool ok = hx::asm_enable(app.target, app.aaCode, app.aaName, act, res, dry, &busy);
+        app.aaNotes = res.notes;
+        app.aaErr = !ok;
+        app.aaErrLine = res.line;
+        if (!ok) {
+            if (!act.restore.empty() || !act.allocs.empty()) app.aaActive.push_back(std::move(act));
+            app.aaStatus = "error: " + res.error;
+            app.addlog("auto-asm failed: " + res.error);
+            return;
+        }
+        if (dry) {
+            app.aaStatus = "check passed - script assembles cleanly (nothing written)";
+            app.addlog("auto-asm check passed");
+        } else {
+            app.aaStatus = "enabled: " + act.name;
+            app.addlog("auto-asm enabled: " + act.name);
+            app.toast("script enabled");
+            app.aaActive.push_back(std::move(act));
+        }
+    };
+
+    if (!canRun) ImGui::BeginDisabled();
+    if (ImGui::Button("Enable (apply)")) run_script(false);
+    ImGui::SameLine();
+    if (ImGui::Button("Check (no writes)")) run_script(true);
+    if (!canRun) ImGui::EndDisabled();
+    ImGui::SameLine();
+    // The pipeline's last step: a cave script becomes a real trainer cheat, so
+    // it can be hotkeyed, saved to .hexforge, and shipped in an exported .exe.
+    if (ImGui::Button("Add to Trainer")) {
+        hx::Cheat c;
+        c.kind = 2;
+        c.script = app.aaCode;
+        snprintf(c.label, sizeof(c.label), "%s", app.aaName);
+        snprintf(c.value, sizeof(c.value), "script");
+        c.mode = 0;
+        c.freeze = false;
+        app.cheats.push_back(std::move(c));
+        app.gotoTrainer = true;
+        app.hotkeysDirty = true;
+        app.toast("script added to Trainer");
+        app.addlog("auto-asm script added to the trainer table: " + std::string(app.aaName));
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Turns this script into a trainer cheat (hotkey + Export Trainer).\n"
+                          "It re-applies itself every session, so it survives game restarts.");
+    ImGui::SameLine();
+    ImGui::TextDisabled("Check validates caves/labels/encodings without touching the game.");
+
+    if (!app.aaStatus.empty()) {
+        ImGui::TextColored(app.aaErr ? ImVec4(1.0f, 0.42f, 0.42f, 1) : ImVec4(0.35f, 0.9f, 0.55f, 1),
+                           "%s", app.aaStatus.c_str());
+        if (app.aaErr && app.aaErrLine > 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(line %d)", app.aaErrLine);
+        }
+    }
+
+    if (!app.aaNotes.empty()) {
+        ImGui::BeginChild("aanotes", ImVec2(0, 92), true);
+        for (const auto& n : app.aaNotes) ImGui::TextUnformatted(n.c_str());
+        ImGui::EndChild();
+    }
+
+    // ── active scripts ──
+    ImGui::Separator();
+    ImGui::TextColored(accent, "Active scripts (%zu)", app.aaActive.size());
+    if (!app.aaActive.empty()) {
+        ImGui::SameLine();
+        if (!attached) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("Disable all")) {
+            for (size_t i = app.aaActive.size(); i-- > 0;) {
+                std::string error;
+                if (hx::asm_disable(app.target, app.aaActive[i], &error)) {
+                    app.addlog("auto-asm disabled: " + app.aaActive[i].name);
+                    app.aaActive.erase(app.aaActive.begin() + i);
+                } else {
+                    app.addlog("auto-asm disable failed: " + error);
+                    app.aaStatus = error;
+                    app.aaErr = true;
+                }
+            }
+            app.toast(app.aaActive.empty() ? "all scripts disabled" : "cleanup incomplete - caves retained");
+        }
+        if (!attached) ImGui::EndDisabled();
+    }
+
+    int disableIdx = -1;
+    for (size_t i = 0; i < app.aaActive.size(); ++i) {
+        ImGui::PushID((int)(3000 + i));
+        if (!attached) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("Disable")) disableIdx = (int)i;
+        if (!attached) ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::Text("%s", app.aaActive[i].name.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%zu patch%s, %zu cave%s)",
+                            app.aaActive[i].restore.size(),
+                            app.aaActive[i].restore.size() == 1 ? "" : "es",
+                            app.aaActive[i].allocs.size(),
+                            app.aaActive[i].allocs.size() == 1 ? "" : "s");
+        if (ImGui::IsItemHovered() && !app.aaActive[i].notes.empty()) {
+            ImGui::BeginTooltip();
+            for (const auto& n : app.aaActive[i].notes) ImGui::TextUnformatted(n.c_str());
+            ImGui::EndTooltip();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Edit")) {
+            snprintf(app.aaCode, sizeof(app.aaCode), "%s", app.aaActive[i].source.c_str());
+            snprintf(app.aaName, sizeof(app.aaName), "%s", app.aaActive[i].name.c_str());
+        }
+        ImGui::PopID();
+    }
+    if (app.aaActive.empty())
+        ImGui::TextDisabled("Nothing applied yet. Enable a script and it appears here with a Disable button.");
+    if (disableIdx >= 0) {
+        std::string error;
+        if (hx::asm_disable(app.target, app.aaActive[disableIdx], &error)) {
+            app.addlog("auto-asm disabled: " + app.aaActive[disableIdx].name);
+            app.aaActive.erase(app.aaActive.begin() + disableIdx);
+            app.toast("script disabled");
+        } else {
+            app.aaStatus = error;
+            app.aaErr = true;
+            app.addlog("auto-asm disable failed: " + error);
+            app.toast("restore failed - cave retained for retry");
+        }
+    }
+
+    // ── reference ──
+    ImGui::Separator();
+    if (ImGui::CollapsingHeader("Syntax reference")) {
+        ImGui::TextWrapped(
+            "Directives:\n"
+            "  alloc(name, size, nearAddress)   reserve a code cave (near = keep it in jmp range)\n"
+            "  label(name)                      declare a label; 'name:' later sets its address\n"
+            "  define(name, value)              a named constant (value may use + - * /)\n"
+            "  registersymbol/dealloc            bookkeeping only (Disable is automatic)\n"
+            "  assert/aobscanmodule/...          unsupported directives are refused\n"
+            "\n"
+            "Addresses / origins:\n"
+            "  \"game.exe\"+1A2B3C:               write at a module offset (survives restarts)\n"
+            "  0x7FF6A1B2C3D4:                  write at a raw address\n"
+            "  newmem:                          continue writing inside that cave\n"
+            "\n"
+            "Numbers: instruction values are decimal (999), memory offsets are hex ([rcx+14]).\n"
+            "Use 0x.. anywhere to be explicit. (float)100 / (double)100 give IEEE-754 bits.\n"
+            "\n"
+            "pushad / popad   save and restore everything a cave can clobber (rax, rcx, rdx,\n"
+            "                 r8-r11, flags, xmm0-5). Wrap your cave logic in them whenever it\n"
+            "                 does more than one simple store - otherwise you may corrupt a\n"
+            "                 register the game still needs.\n"
+            "\n"
+            "Instructions: mov, lea, add, sub, and, or, xor, cmp, test, inc, dec, neg, not,\n"
+            "shl/shr/sar/rol/ror (by imm or cl), imul (1/2/3 operand), mul, div, idiv, cmovcc,\n"
+            "push, pop, jmp, call, j<cc>, jmpabs (14-byte absolute), movzx, movsx, movsxd,\n"
+            "nop, ret, int3, leave, cdq, cqo, pushfq, popfq,\n"
+            "movss/movsd/movaps/movups, addss/subss/mulss/divss (+sd), comiss/ucomiss,\n"
+            "and raw data: db / dw / dd / dq (hex by default, e.g. db 29 41 40).");
+        ImGui::TextDisabled("Unsupported forms are reported with the line number instead of writing wrong bytes.");
+        ImGui::TextDisabled("Not supported: rep string ops, x87, AVX, and RIP-relative operands ([rip+X]) -");
+        ImGui::TextDisabled("load the absolute address into a register instead.");
+    }
+
+    if (!app.aaActive.empty())
+        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the game (like Cheat Engine). "
+                            "Disable them first to restore the original code.");
 }
 
 // ── Watch list (quick, live, not exported) ───────────────────────────────────
@@ -1484,49 +2221,400 @@ static void drawFindWrites(App& app) {
 }
 
 // ── Struct dissector ──────────────────────────────────────────────────────────
+
+// Read an MSVC RTTI class name for a polymorphic object at `base`.
+//   [base]      -> vtable
+//   [vtable-8]  -> CompleteObjectLocator (COL)
+//   [COL+12]    -> image-relative pointer to a TypeDescriptor
+//   [TD+16]     -> mangled name, e.g. ".?AVPlayer@@"
+// The image base is the module that contains the COL. Returns "" when the
+// object isn't polymorphic or anything looks wrong - this is best-effort.
+static std::string rtti_class_name(App& app, uintptr_t base) {
+    if (!base) return "";
+    uintptr_t vt = 0;
+    if (!app.target.read(base, &vt, 8) || vt < 0x10000) return "";
+    uintptr_t col = 0;
+    if (!app.target.read(vt - 8, &col, 8) || col < 0x10000) return "";
+
+    uintptr_t modBase = 0;
+    for (const auto& m : app.modules)
+        if (col >= m.base && col < m.base + m.size) { modBase = m.base; break; }
+    if (!modBase) return "";
+
+    uint32_t tdRel = 0;
+    if (!app.target.read(col + 12, &tdRel, 4) || !tdRel) return "";
+    char raw[160] = {};
+    if (!app.target.read(modBase + tdRel + 16, raw, sizeof(raw) - 1)) return "";
+    raw[sizeof(raw) - 1] = 0;
+
+    std::string s = raw;
+    if (s.rfind(".?AV", 0) == 0 || s.rfind(".?AU", 0) == 0) s = s.substr(4);
+    else if (!s.empty() && s[0] == '.') s = s.substr(1);
+    size_t at = s.find("@@");
+    if (at != std::string::npos) s = s.substr(0, at);
+    if (s.empty() || s.size() > 100) return "";
+
+    // MSVC stores nested names inner-first: "Inner@Outer" is Outer::Inner.
+    std::vector<std::string> parts;
+    size_t st = 0;
+    while (st <= s.size()) {
+        size_t a = s.find('@', st);
+        parts.push_back(s.substr(st, a == std::string::npos ? std::string::npos : a - st));
+        if (a == std::string::npos) break;
+        st = a + 1;
+    }
+    std::string out;
+    for (size_t i = parts.size(); i-- > 0;) {
+        if (parts[i].empty()) continue;
+        if (!out.empty()) out += "::";
+        out += parts[i];
+    }
+    for (char c : out)
+        if (!(isalnum((unsigned char)c) || c == '_' || c == ':')) return "";
+    return out;
+}
+
+// Guess a field layout by looking at the memory. Pointers and plausible floats
+// are recognised; everything else falls back to integers. It is a starting
+// point you then rename - exactly how ReClass is used in practice.
+static void struct_analyze(App& app, uintptr_t base) {
+    app.structFields.clear();
+    app.structClass.clear();
+    if (!base || !app.target.attached()) return;
+
+    app.structClass = rtti_class_name(app, base);
+
+    auto sane_float = [](float v) {
+        if (v != v) return false;                      // NaN
+        float a = fabsf(v);
+        return a > 1e-4f && a < 1e9f;
+    };
+
+    int produced = 0;
+    for (int r = 0; r < app.structRows && produced < 512; ++r) {
+        int off = r * 8;
+        uint8_t b[8] = {};
+        if (!app.target.read(base + off, b, 8)) break;
+
+        uintptr_t q = 0;
+        memcpy(&q, b, 8);
+        bool looks_ptr = false;
+        if (q >= 0x10000 && q < 0x00007FFFFFFFFFFFULL) {
+            uint8_t probe = 0;
+            looks_ptr = app.target.read(q, &probe, 1);   // actually mapped?
+        }
+
+        StructField f;
+        f.offset = off;
+        if (looks_ptr) {
+            f.type = field_type_by_name("pointer");
+            // a vtable pointer at +0 is worth labelling
+            if (off == 0 && !app.structClass.empty())
+                snprintf(f.name, sizeof(f.name), "vtable");
+            app.structFields.push_back(f);
+            produced++;
+            continue;
+        }
+        // split the qword into two 4-byte fields; float when it looks like one
+        for (int half = 0; half < 2; ++half) {
+            float fv = 0.0f;
+            int32_t iv = 0;
+            memcpy(&fv, b + half * 4, 4);
+            memcpy(&iv, b + half * 4, 4);
+            StructField h;
+            h.offset = off + half * 4;
+            h.type = field_type_by_name(sane_float(fv) && (iv > 0x100000 || iv < -0x100000)
+                                            ? "float" : "int32");
+            app.structFields.push_back(h);
+            produced++;
+        }
+    }
+    char st[160];
+    snprintf(st, sizeof(st), "%zu fields%s", app.structFields.size(),
+             app.structClass.empty() ? "" : ("  class: " + app.structClass).c_str());
+    app.structStatus = st;
+}
+
+static std::string struct_field_text(App& app, uintptr_t addr, int type) {
+    const int sz = kFieldTypes[type].size;
+    uint8_t b[40] = {};
+    if (!app.target.read(addr, b, (size_t)sz)) return "??";
+    char out[128];
+    const char* tn = kFieldTypes[type].name;
+    if (!strcmp(tn, "int32"))   snprintf(out, sizeof(out), "%d", *(int32_t*)b);
+    else if (!strcmp(tn, "uint32")) snprintf(out, sizeof(out), "%u", *(uint32_t*)b);
+    else if (!strcmp(tn, "float"))  snprintf(out, sizeof(out), "%.4f", *(float*)b);
+    else if (!strcmp(tn, "int64"))  snprintf(out, sizeof(out), "%lld", (long long)*(int64_t*)b);
+    else if (!strcmp(tn, "double")) snprintf(out, sizeof(out), "%.6f", *(double*)b);
+    else if (!strcmp(tn, "int16"))  snprintf(out, sizeof(out), "%d", *(int16_t*)b);
+    else if (!strcmp(tn, "uint16")) snprintf(out, sizeof(out), "%u", *(uint16_t*)b);
+    else if (!strcmp(tn, "int8"))   snprintf(out, sizeof(out), "%d", *(int8_t*)b);
+    else if (!strcmp(tn, "uint8"))  snprintf(out, sizeof(out), "%u", (unsigned)b[0]);
+    else if (!strcmp(tn, "bool"))   snprintf(out, sizeof(out), "%s", b[0] ? "true" : "false");
+    else if (!strcmp(tn, "vec3"))   snprintf(out, sizeof(out), "%.3f, %.3f, %.3f",
+                                             *(float*)b, *(float*)(b + 4), *(float*)(b + 8));
+    else if (!strcmp(tn, "string")) {
+        b[sizeof(b) - 1] = 0;
+        bool printable = true;
+        for (int i = 0; i < 16 && b[i]; ++i)
+            if (b[i] < 0x20 || b[i] > 0x7E) { printable = false; break; }
+        snprintf(out, sizeof(out), "%s", printable ? (const char*)b : "(not text)");
+    } else if (!strcmp(tn, "pointer")) {
+        uintptr_t p = 0;
+        memcpy(&p, b, 8);
+        std::string mod = addr_to_module(app, p);
+        if (!mod.empty()) snprintf(out, sizeof(out), "%016llX -> %s", (unsigned long long)p, mod.c_str());
+        else snprintf(out, sizeof(out), "%016llX", (unsigned long long)p);
+    } else {   // hex64
+        uintptr_t p = 0;
+        memcpy(&p, b, 8);
+        snprintf(out, sizeof(out), "%016llX", (unsigned long long)p);
+    }
+    return out;
+}
+
+static void struct_write_field(App& app, uintptr_t addr, int type, const char* text) {
+    const char* tn = kFieldTypes[type].name;
+    uint8_t b[16] = {};
+    int sz = kFieldTypes[type].size;
+    if (!strcmp(tn, "float"))       *(float*)b = (float)strtod(text, nullptr);
+    else if (!strcmp(tn, "double")) *(double*)b = strtod(text, nullptr);
+    else if (!strcmp(tn, "int64") || !strcmp(tn, "pointer") || !strcmp(tn, "hex64"))
+        *(int64_t*)b = (int64_t)strtoll(text, nullptr, 0);
+    else if (!strcmp(tn, "int16") || !strcmp(tn, "uint16"))
+        *(int16_t*)b = (int16_t)strtol(text, nullptr, 0);
+    else if (!strcmp(tn, "int8") || !strcmp(tn, "uint8") || !strcmp(tn, "bool"))
+        b[0] = (uint8_t)strtol(text, nullptr, 0);
+    else if (!strcmp(tn, "vec3")) {
+        float v[3] = { 0, 0, 0 };
+        sscanf_s(text, "%f , %f , %f", &v[0], &v[1], &v[2]);
+        memcpy(b, v, 12);
+    } else *(int32_t*)b = (int32_t)strtol(text, nullptr, 0);
+    if (sz > (int)sizeof(b)) sz = (int)sizeof(b);
+    app.target.write(addr, b, (size_t)sz);
+}
+
+// .hxs layout file: type names (not indices) so the file survives reordering.
+static bool save_struct_layout(const App& app, const std::string& path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
+    fprintf(f, "HEXSTRUCT1\n");
+    if (!app.structClass.empty()) fprintf(f, "#CLASS=%s\n", app.structClass.c_str());
+    for (const auto& fl : app.structFields)
+        fprintf(f, "%X|%s|%s\n", fl.offset, kFieldTypes[fl.type].name, fl.name);
+    fclose(f);
+    return true;
+}
+
+static bool load_struct_layout(App& app, const std::string& path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
+    std::vector<StructField> out;
+    std::string cls;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (s.empty() || s == "HEXSTRUCT1") continue;
+        if (s[0] == '#') {
+            if (s.rfind("#CLASS=", 0) == 0) cls = s.substr(7);
+            continue;
+        }
+        size_t p1 = s.find('|');
+        if (p1 == std::string::npos) continue;
+        size_t p2 = s.find('|', p1 + 1);
+        StructField fl;
+        fl.offset = (int)strtol(s.substr(0, p1).c_str(), nullptr, 16);
+        std::string tn = s.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1);
+        fl.type = field_type_by_name(tn.c_str());
+        if (p2 != std::string::npos)
+            snprintf(fl.name, sizeof(fl.name), "%s", s.substr(p2 + 1).c_str());
+        out.push_back(fl);
+    }
+    fclose(f);
+    app.structFields = std::move(out);
+    app.structClass = cls;
+    app.structStatus = std::to_string(app.structFields.size()) + " fields loaded";
+    return true;
+}
+
 static void drawStruct(App& app) {
     bool attached = app.target.attached();
+
     ImGui::SetNextItemWidth(200);
     ImGui::InputTextWithHint("##sa", "base address (hex)", app.structAddr, sizeof(app.structAddr));
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(140);
-    ImGui::SliderInt("rows", &app.structRows, 4, 64);
-    ImGui::TextDisabled("Shows memory at base as a live struct: offset, raw qword, and the common interpretations. Great for mapping objects.");
+    uintptr_t base = (uintptr_t)strtoull(app.structAddr, nullptr, 16);
+    if (!attached || !base) ImGui::BeginDisabled();
+    if (ImGui::Button("Analyze")) {
+        struct_analyze(app, base);
+        app.addlog("struct analyzed at " + std::string(app.structAddr) + ": " + app.structStatus);
+    }
+    if (!attached || !base) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Guess a field layout from memory (pointers, floats, ints)\n"
+                          "and read the RTTI class name if the object has a vtable.");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    ImGui::SliderInt("rows", &app.structRows, 4, 128);
+    ImGui::SameLine();
+    if (!app.structBack.empty()) {
+        if (ImGui::Button("< Back")) {
+            uintptr_t prev = app.structBack.back();
+            app.structBack.pop_back();
+            snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)prev);
+            struct_analyze(app, prev);
+        }
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("Save layout")) {
+        std::string p = pick_file(true, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
+        if (!p.empty() && save_struct_layout(app, p)) app.addlog("saved struct layout: " + p);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Load layout")) {
+        std::string p = pick_file(false, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
+        if (!p.empty() && load_struct_layout(app, p)) app.addlog("loaded struct layout: " + p);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Layouts are per-class, not per-address: name the fields once,\n"
+                          "then load them onto any object of that type next session.");
+    ImGui::SameLine();
+    if (ImGui::Button("+ field")) {
+        StructField f;
+        f.offset = app.structFields.empty()
+                       ? 0
+                       : app.structFields.back().offset + kFieldTypes[app.structFields.back().type].size;
+        app.structFields.push_back(f);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) { app.structFields.clear(); app.structClass.clear(); app.structStatus.clear(); }
+
+    if (!app.structClass.empty()) {
+        ImGui::TextColored(accent_color(app.accent), "class %s", app.structClass.c_str());
+        ImGui::SameLine();
+    }
+    ImGui::TextDisabled("%s", app.structStatus.empty()
+                                  ? "Name the fields you identify, then save the layout and reuse it."
+                                  : app.structStatus.c_str());
     ImGui::Separator();
     if (!attached) { ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Attach to a target first."); return; }
-
-    uintptr_t base = (uintptr_t)strtoull(app.structAddr, nullptr, 16);
-    if (!base) { ImGui::TextDisabled("Enter a base address (e.g. click a result -> Pointer scan / Hex)."); return; }
+    if (!base) { ImGui::TextDisabled("Enter a base address (e.g. a Pointer Scan result or a Hex address)."); return; }
+    if (app.structFields.empty()) {
+        ImGui::TextDisabled("Click Analyze to lay this object out, or '+ field' to build it by hand.");
+        return;
+    }
 
     ImGui::BeginChild("struct", ImVec2(0, 0), true);
     if (ImGui::BeginTable("st", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 60);
-        ImGui::TableSetupColumn("int32", ImGuiTableColumnFlags_WidthFixed, 110);
-        ImGui::TableSetupColumn("int64", ImGuiTableColumnFlags_WidthFixed, 150);
-        ImGui::TableSetupColumn("float", ImGuiTableColumnFlags_WidthFixed, 110);
-        ImGui::TableSetupColumn("double / pointer");
+        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 64);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 96);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 170);
+        ImGui::TableSetupColumn("Value (live)");
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 120);
         ImGui::TableHeadersRow();
-        for (int r = 0; r < app.structRows; ++r) {
-            int off = r * 8;
-            uint8_t b[8] = {};
-            bool ok = app.target.read(base + off, b, 8);
+
+        int removeIdx = -1, followIdx = -1;
+        for (size_t i = 0; i < app.structFields.size(); ++i) {
+            auto& fl = app.structFields[i];
+            uintptr_t addr = base + (uintptr_t)fl.offset;
             ImGui::TableNextRow();
+            ImGui::PushID((int)(9000 + i));
+
             ImGui::TableSetColumnIndex(0);
-            ImGui::Text("+%X", off);
-            if (!ok) { ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("??"); continue; }
-            ImGui::TableSetColumnIndex(1); ImGui::Text("%d", *(int32_t*)b);
-            ImGui::TableSetColumnIndex(2); ImGui::Text("%lld", (long long)*(int64_t*)b);
-            ImGui::TableSetColumnIndex(3); ImGui::Text("%.4f", *(float*)b);
+            ImGui::Text("+%X", fl.offset);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%016llX", (unsigned long long)addr);
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##ty", kFieldTypes[fl.type].name)) {
+                for (int t = 0; t < kFieldTypeCount; ++t)
+                    if (ImGui::Selectable(kFieldTypes[t].name, t == fl.type)) fl.type = t;
+                ImGui::EndCombo();
+            }
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputTextWithHint("##nm", "name it", fl.name, sizeof(fl.name));
+
+            ImGui::TableSetColumnIndex(3);
+            if (app.structEdit == (int)i) {
+                ImGui::SetNextItemWidth(160);
+                if (ImGui::InputText("##ev", app.structEditBuf, sizeof(app.structEditBuf),
+                                     ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    struct_write_field(app, addr, fl.type, app.structEditBuf);
+                    app.addlog("struct write " + std::string(fl.name[0] ? fl.name : "field") + " = " +
+                               app.structEditBuf);
+                    app.structEdit = -1;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("x")) app.structEdit = -1;
+            } else {
+                std::string v = struct_field_text(app, addr, fl.type);
+                ImGui::TextUnformatted(v.c_str());
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                    app.structEdit = (int)i;
+                    snprintf(app.structEditBuf, sizeof(app.structEditBuf), "%s", v.c_str());
+                }
+            }
+
             ImGui::TableSetColumnIndex(4);
-            uintptr_t ptr = *(uintptr_t*)b;
-            std::string mod = addr_to_module(app, ptr);
-            if (!mod.empty()) ImGui::Text("%.6f   -> %s", *(double*)b, mod.c_str());
-            else ImGui::Text("%.6f   (%016llX)", *(double*)b, (unsigned long long)ptr);
+            if (!strcmp(kFieldTypes[fl.type].name, "pointer")) {
+                if (ImGui::SmallButton("Follow")) followIdx = (int)i;
+                ImGui::SameLine();
+            }
+            if (ImGui::SmallButton("Hex")) {
+                snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)addr);
+                app.pendingTab = "Hex";
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("X")) removeIdx = (int)i;
+
+            if (ImGui::BeginPopupContextItem("fctx")) {
+                if (ImGui::MenuItem("Edit value")) {
+                    app.structEdit = (int)i;
+                    snprintf(app.structEditBuf, sizeof(app.structEditBuf), "%s",
+                             struct_field_text(app, addr, fl.type).c_str());
+                }
+                if (ImGui::MenuItem("Add to Trainer")) {
+                    const char* tn = kFieldTypes[fl.type].name;
+                    int st = !strcmp(tn, "float") ? 4 : !strcmp(tn, "double") ? 5
+                             : !strcmp(tn, "int64") ? 3 : !strcmp(tn, "int16") ? 1
+                             : !strcmp(tn, "int8") ? 0 : 2;
+                    add_cheat_from(app, addr, st);
+                    if (fl.name[0])
+                        snprintf(app.cheats.back().label, sizeof(app.cheats.back().label), "%s", fl.name);
+                }
+                if (ImGui::MenuItem("Watch who writes this")) {
+                    snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)addr);
+                    app.pendingTab = "Find Writes";
+                }
+                if (ImGui::MenuItem("Copy offset")) {
+                    char b[32];
+                    snprintf(b, sizeof(b), "0x%X", fl.offset);
+                    ImGui::SetClipboardText(b);
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
         }
         ImGui::EndTable();
+
+        if (followIdx >= 0) {
+            uintptr_t p = 0;
+            if (app.target.read(base + app.structFields[followIdx].offset, &p, 8) && p) {
+                app.structBack.push_back(base);
+                snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)p);
+                struct_analyze(app, p);
+                app.structEdit = -1;
+            }
+        }
+        if (removeIdx >= 0) app.structFields.erase(app.structFields.begin() + removeIdx);
     }
     ImGui::EndChild();
 }
+
 
 static void drawRuntime(App& app) {
     if (ImGui::Button("Refresh runtimes")) app.refreshProcs();
@@ -1629,6 +2717,39 @@ static void drawRuntime(App& app) {
           "  umf.log(\"MessageBoxA intercepted\")\n"
           "  return umf.call_original(hwnd, text, cap, typ)\n"
           "end)\n" },
+        { "Code cave (alloc + assemble + detour)",
+          "-- The scripted twin of the Auto Asm tab: change the CODE, not a value.\n"
+          "-- Get a REAL pattern from Find Writes -> 'Make AOB' first.\n"
+          "local site = umf.aob(\"29 41 ?? 48 8B\")   -- the writing instruction\n"
+          "if not site then umf.log(\"pattern not found\"); return end\n"
+          "\n"
+          "-- len MUST cover WHOLE instructions and be >= 5 (the jmp needs 5 bytes).\n"
+          "-- Read the real length off the Disasm tab. Too small and you split an\n"
+          "-- instruction - the game will crash. (The Auto Asm tab does this for you.)\n"
+          "local len = 8\n"
+          "\n"
+          "local orig = umf.read_bytes(site, len)   -- the REAL bytes, no retyping\n"
+          "if not orig then umf.log(\"cannot read the site\"); return end\n"
+          "\n"
+          "local cave = umf.alloc(256, site)        -- cave within jmp range\n"
+          "if not cave then umf.log(\"alloc failed\"); return end\n"
+          "if cave - (site + 5) > 0x7FFFFFFF or (site + 5) - cave > 0x7FFFFFFF then\n"
+          "  umf.log(\"cave too far for a 5-byte jmp\"); umf.free(cave); return\n"
+          "end\n"
+          "\n"
+          "-- cave = [your logic][original instructions][jmp back to site+len]\n"
+          "local body, err = umf.assemble(\"mov dword ptr [rcx+14], 999\", cave)\n"
+          "if not body then umf.log(\"asm error: \" .. err); return end\n"
+          "local tail = cave + #body + #orig\n"
+          "local back = umf.assemble(string.format(\"jmp 0x%X\", site + len), tail)\n"
+          "umf.write_bytes(cave, body .. orig)\n"
+          "umf.write_bytes(tail, back)\n"
+          "\n"
+          "umf.detour(site, cave)                   -- 5-byte jmp into the cave\n"
+          "if len > 5 then umf.nop(site + 5, len - 5) end   -- pad the rest\n"
+          "\n"
+          "umf.log(string.format(\"cave %X at %X (%d bytes)\", cave, site, len))\n"
+          "-- undo:  umf.write_bytes(site, orig); umf.free(cave)\n" },
     };
     ImGui::SetNextItemWidth(300);
     if (ImGui::BeginCombo("snippet", snips[app.luaSnippet].name)) {
@@ -1652,7 +2773,8 @@ static void drawRuntime(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
-    ImGui::TextDisabled("API: umf.read_i32/f32/f64, write_*, read/write_bytes, aob, nop, module_base, resolve, hook, call_original, log");
+    ImGui::TextDisabled("API: read/write_*, read/write_bytes, aob, nop, module_base, resolve, hook,\n"
+                        "call_original, log, and alloc/free/assemble/detour/protect (code caves).");
 
     ImGui::TextUnformatted("Response:");
     ImGui::BeginChild("rtresp", ImVec2(0, 110), true);
@@ -1741,6 +2863,10 @@ static void load_trainer(App& app) {
     if (text.empty()) { app.addlog("load failed: file not found next to exe"); return; }
     hx::TrainerDoc d;
     if (!hx::parse_trainer(text, d)) { app.addlog("load failed: not a hexforge trainer file"); return; }
+    for (const auto& c : app.cheats) if (hx::is_code_cheat(c) && c.rtApplied) {
+        app.addlog("load refused: disable active code cheats before replacing the table");
+        return;
+    }
     app.cheats = d.cheats;
     if (!d.title.empty()) snprintf(app.trainerTitle, sizeof(app.trainerTitle), "%s", d.title.c_str());
     if (!d.github.empty()) snprintf(app.trainerGithub, sizeof(app.trainerGithub), "%s", d.github.c_str());
@@ -2029,49 +3155,59 @@ static void drawTrainer(App& app) {
             ImGui::InputText("##n", c.label, sizeof(c.label));
             ImGui::TableSetColumnIndex(1);
             char ab[20];
-            snprintf(ab, sizeof(ab), "%llX", (unsigned long long)(c.kind == 1 ? c.rtAddr : c.addr));
+            uintptr_t valueAddr = c.kind == 3 ? (attached ? c.rtAddr : 0) : c.addr;
+            snprintf(ab, sizeof(ab), "%llX", (unsigned long long)(c.kind == 1 ? c.rtAddr : valueAddr));
             if (c.kind == 1) {
                 ImGui::TextUnformatted(c.rtApplied ? ab : "AOB");
+            } else if (c.kind == 2) {
+                ImGui::TextDisabled("script");
+            } else if (c.kind == 3 && !valueAddr) {
+                ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "unresolved");
             } else if (ImGui::Selectable(ab)) {
                 snprintf(app.hexAddr, sizeof(app.hexAddr), "%s", ab);
                 snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%s", ab);
                 app.pendingTab = "Hex";
             }
+            if (c.kind == 3 && ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", hx::format_pointer_chain(c.pointer).c_str());
             ImGui::TableSetColumnIndex(2);
-            if (c.kind == 1) {
+            if (c.kind == 2) {
+                ImGui::TextColored(ImVec4(0.72f, 0.55f, 1.0f, 1), "script");
+            } else if (c.kind == 1) {
                 ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "patch");
             } else {
                 ImGui::SetNextItemWidth(-1);
                 ImGui::Combo("##t", &c.type, types, 6);
             }
             ImGui::TableSetColumnIndex(3);
-            if (c.kind == 1)
+            if (hx::is_code_cheat(c))
                 ImGui::TextColored(c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
                                    c.rtApplied ? "ON" : "off");
             else
-                ImGui::TextUnformatted(attached ? fmtValueAt(app.target, c.addr, scanTypeOf(c.type)).c_str() : "-");
+                ImGui::TextUnformatted(attached && valueAddr ? fmtValueAt(app.target, valueAddr, scanTypeOf(c.type)).c_str() : "??");
+            if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
             ImGui::TableSetColumnIndex(4);
             ImGui::SetNextItemWidth(-1);
-            ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
+            if (c.kind == 2) ImGui::TextDisabled("script");
+            else ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
             ImGui::TableSetColumnIndex(5);
-            if (c.kind == 1) {
+            if (hx::is_code_cheat(c)) {
                 ImGui::TextDisabled("toggle");
             } else {
                 ImGui::SetNextItemWidth(-1);
                 ImGui::Combo("##m", &c.mode, modes, 2);
             }
             ImGui::TableSetColumnIndex(6);
-            if (c.mode == 1 && c.kind == 0) ImGui::BeginDisabled();
+            if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::BeginDisabled();
             ImGui::Checkbox("##f", &c.freeze);
-            if (c.mode == 1 && c.kind == 0) ImGui::EndDisabled();
+            if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(7);
             int hi = hk_index(c.hotkey);
             ImGui::SetNextItemWidth(-1);
             if (ImGui::Combo("##h", &hi, hks, 13)) { c.hotkey = hk_vk(hi); app.hotkeysDirty = true; }
             ImGui::TableSetColumnIndex(8);
-            if (c.kind == 0) {
-                if (ImGui::SmallButton("Set"))
-                    writeTyped(app, c.addr, scanTypeOf(c.type), strtod(c.value, nullptr));
+            if (hx::is_value_cheat(c)) {
+                if (ImGui::SmallButton("Set")) set_cheat_value(app, c);
                 ImGui::SameLine();
             }
             // Note editor: "i" (filled if a note exists) opens a small popup.
@@ -2081,12 +3217,36 @@ static void drawTrainer(App& app) {
                 ImGui::TextDisabled("Tip shown in the trainer (e.g. game caps this at 60):");
                 ImGui::SetNextItemWidth(340);
                 ImGui::InputText("##note", c.note, sizeof(c.note));
-                if (c.kind == 1) {
-                    ImGui::TextDisabled("AOB pattern (NOP %s bytes at the match):", c.value);
+                if (c.kind == 2) {
+                    ImGui::TextDisabled("Auto-assembler script cheat (%zu chars).", c.script.size());
+                    ImGui::TextDisabled("Re-applied from source each session, so it survives restarts.");
+                    if (ImGui::Button("Open in Auto Asm")) {
+                        snprintf(app.aaCode, sizeof(app.aaCode), "%s", c.script.c_str());
+                        snprintf(app.aaName, sizeof(app.aaName), "%s", c.label);
+                        app.pendingTab = "Auto Asm";
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Replace from Auto Asm")) {
+                        c.script = app.aaCode;
+                        app.toast("script updated from the Auto Asm tab");
+                    }
+                } else if (c.kind == 1) {
+                    ImGui::TextDisabled("Code SIGNATURE - hex bytes + ?? wildcards, not an address.");
                     ImGui::SetNextItemWidth(340);
                     ImGui::InputText("##aob", c.aob, sizeof(c.aob));
+                    ImGui::TextDisabled("NOPs %s byte(s) at the match. Get this from Find Writes -> 'Make AOB'.", c.value);
                     ImGui::TextDisabled("Restart-proof: the pattern is re-found each session, then NOP'd.");
+                    ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1),
+                                       "Must match exactly once in executable memory, or it is refused.");
                 } else {
+                    if (c.kind == 3) {
+                        ImGui::TextWrapped("Pointer path: %s", hx::format_pointer_chain(c.pointer).c_str());
+                        ImGui::TextDisabled("Each arrow dereferences first, then adds its signed offset.");
+                        ImGui::TextDisabled("A broken path pauses writes; no old address is reused.");
+                        if (ImGui::SmallButton("Copy path"))
+                            ImGui::SetClipboardText(hx::format_pointer_chain(c.pointer).c_str());
+                        if (!c.rtError.empty()) ImGui::TextWrapped("%s", c.rtError.c_str());
+                    }
                     const char* fz[] = { "Locked (exact)", "No less than (floor)", "No more than (cap)" };
                     ImGui::SetNextItemWidth(340);
                     ImGui::Combo("freeze mode", &c.freezeMode, fz, 3);
@@ -2101,7 +3261,13 @@ static void drawTrainer(App& app) {
         ImGui::EndTable();
     }
     ImGui::EndChild();
-    if (removeIdx >= 0) { app.cheats.erase(app.cheats.begin() + removeIdx); app.hotkeysDirty = true; }
+    if (removeIdx >= 0) {
+        auto& c = app.cheats[removeIdx];
+        std::string error;
+        if (hx::is_code_cheat(c) && c.rtApplied && !hx::apply_patch_cheat(app.target, c, false, &error))
+            app.addlog("remove refused: " + error);
+        else { app.cheats.erase(app.cheats.begin() + removeIdx); app.hotkeysDirty = true; }
+    }
 }
 
 static void drawHelp(App& app) {
@@ -2118,17 +3284,18 @@ static void drawHelp(App& app) {
     ImGui::BeginChild("helpc", ImVec2(0, 0), true);
     item("TARGETS (left)", "Pick a process (search by name or PID). Attach = read/write its memory. Inject runtime = load the engine for hooks/overlay (not needed for scanning). Green [runtime] = already injected.");
     item("Wizard", "Start here. A guided 4-step flow: choose Health/Money/Ammo/Speed/Other, enter the in-game number, change it and say up/down/same, then click 'Make cheat' to drop it straight into the Trainer. No scanner knowledge needed.");
-    item("Scanner", "Find a value. Set type (int32 first; HP is often float; money often double), type the number, First Scan. Change it in-game, pick increased/decreased, Next Scan. Repeat to a few results. Right-click a result -> Add to Trainer / Watch / Hex / Disasm. 'First Scan (unknown)' when you don't know the number. Switch 'search' to AOB pattern (byte signature, survives updates) or Text string.");
-    item("Trainer", "Your saved cheats. Each has a value, a Mode (Toggle = hotkey flips Freeze on/off for god mode; Set once = hotkey writes the value one time), a Freeze lock, and a Hotkey (F1-F12) that works while in-game. Save/Load writes a .hexforge file next to the exe. 'Export Trainer (.exe)' bundles the table into a single shareable program that auto-finds the game by name.");
-    item("Pointer Scan", "Find a permanent path (module+offsets) to an address so it survives game restarts. Fill the target address (click a Scanner result first), pick a preset, Scan. The 'resolves' column revalidates each path live.");
+    item("Scanner", "Find a value. Set type (int32 first; HP is often float; money often double), type the number, First Scan. Change it in-game, pick increased/decreased, Next Scan. Repeat to a few results. int32 and float scans use an AVX2 fast path when your CPU has it. Results are paged (500 per page) - use the page buttons to see them all. Right-click a result -> Add to Trainer / Watch / Hex / Disasm. 'First Scan (unknown)' when you don't know the number. Switch 'search' to AOB pattern (byte signature, survives updates) or Text string.");
+    item("Trainer", "Saved value, AOB NOP, cave-script and pointer-chain cheats. Pointer cheats re-resolve the path before each write; if the path is broken, writes pause rather than reuse an old address. Toggle mode flips Freeze; Set once writes on the hotkey. Locked/floor/cap freezes and F1-F12 hotkeys work in-game. Save/Load preserves paths in .hexforge, and Export Trainer embeds them in a shareable executable that waits for the game.");
+    item("Pointer Scan", "Search for module+offset paths to an address using the background scan, progress and Cancel. Save map, restart the game, Load map, then Revalidate. Green means the path currently reaches readable memory, not proof it is the right object; compare it to the value you found again. Choose a cheat type and click Add to Trainer to save a resolving path as a restart-tolerant value cheat.");
     item("Find Writes", "Becomes the game's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly.");
-    item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, or Watch who writes.");
+    item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch who writes, or 'Create code cave here' to build an Auto Asm script for that instruction.");
+    item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the game (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the game's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it; 'Disable' puts the original bytes back and frees the cave. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
     item("Hex", "Raw bytes at an address. Pick a view size (256 B..4 KB), page with the arrows or mouse wheel. Tick 'Live' to re-read every frame - changed bytes flash red; the Data Inspector shows int/float/double. Click a byte to edit it. Unmapped rows show ??.");
-    item("Struct", "Shows memory at a base address as a live struct (offset, int, float, pointer). Great for mapping an object you found via pointer scan.");
+    item("Struct", "A ReClass-style object dissector. Enter a base address (from a Pointer Scan result or Hex) and click Analyze: it guesses the field layout (pointers, floats, ints) and reads the RTTI class name if the object has a vtable. Then NAME the fields you work out, change a field's Type, double-click a value to edit it live, and click Follow on a pointer to walk into the next object ('< Back' returns). Save layout / Load layout store the naming per class, so next session you load it onto any object of that type. Right-click a field for Add to Trainer / Watch who writes / Copy offset.");
     item("Watch", "Pin addresses to see their values live and freeze them, without building a trainer. Right-click a Scanner result -> Add to Watch.");
     item("Memory Map", "All memory regions of the target with protection (RW-, R-X...). Click a region to jump to it in Hex.");
     item("Modules", "Loaded DLLs with base + size. Click a module to list its exported functions (filterable); each export has Disasm/Hex buttons - the fastest way to find a function to hook or patch.");
-    item("Runtime", "Only after Inject runtime: talk to the engine over its pipe - mitigations, hook/mod lists, and sandboxed Lua, with a live log. Lua now has read/write/aob/nop/hook so you can script reload-safe and all-weapon cheats (see snippets).");
+    item("Runtime", "Only after Inject runtime: talk to the engine over its pipe - mitigations, hook/mod lists, and sandboxed Lua, with a live log. Lua has read/write/aob/nop/hook plus alloc/assemble/detour, so you can script reload-safe, all-weapon and code-cave cheats (see snippets).");
     item("Log", "What the tool did. A full copy is also written to hexforge.log next to the exe. Crashes write hexforge-crash.dmp.");
     ImGui::Separator();
     ImGui::TextWrapped("Quick infinite-ammo recipe: Attach -> Scanner int32 = ammo -> shoot -> Next Scan decreased -> repeat to 1-3 results -> right-click -> Add to Trainer -> set Value + tick Freeze (or assign F1).");
@@ -2270,13 +3437,44 @@ static void drawToasts(App& app) {
 
 static void drawUI(App& app) {
     if (app.rt.connected()) app.rt.pump();
+
+    // Tab-switch requests are consumed at the START of a frame, not the end.
+    // A request raised by a tab that sits *after* its target in the tab bar
+    // (e.g. Modules -> Disasm/Hex, Memory Map -> Hex) is set only after that
+    // target's BeginTabItem has already run, so it has to survive to the next
+    // frame. Clearing it at frame end destroyed exactly those requests.
+    const char* pendingThisFrame = app.pendingTab;
+    app.pendingTab = nullptr;
+
     if (app.target.attached()) {
         for (auto& c : app.cheats) {
-            if (c.kind == 1) {   // AOB code patch: arm/revert on freeze-state change
-                if (c.freeze && !c.rtApplied) hx::apply_patch_cheat(app.target, c, true);
-                else if (!c.freeze && c.rtApplied) hx::apply_patch_cheat(app.target, c, false);
-            } else if (c.mode == 0 && c.freeze) {
+            if (hx::is_code_cheat(c)) {
+                if (c.freeze && !c.rtApplied) {
+                    // Don't let a new code cheat patch bytes another armed cheat
+                    // (or the Disasm NOP list, or an Auto Asm script) already owns.
+                    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(app.cheats);
+                    for (const auto& a : app.aaActive) busy.push_back(a);
+                    if (!app.patches.empty()) {
+                        hx::ActiveScript dis;
+                        dis.name = "Disasm patch list";
+                        for (const auto& p : app.patches) dis.restore.push_back({p.addr, p.orig});
+                        busy.push_back(std::move(dis));
+                    }
+                    std::string perr;
+                    if (!hx::apply_patch_cheat(app.target, c, true, &perr, &busy)) {
+                        // Un-tick so this doesn't retry (and re-log) every frame,
+                        // and so the UI can't look "armed" when it isn't.
+                        c.freeze = false;
+                        app.addlog("code cheat '" + std::string(c.label) + "' refused: " + perr);
+                        app.toast("code cheat refused - see Log");
+                    }
+                } else if (!c.freeze && c.rtApplied) {
+                    if (!hx::apply_patch_cheat(app.target, c, false, &c.rtError)) c.freeze = true;
+                }
+            } else if (hx::is_value_cheat(c) && c.mode == 0 && c.freeze) {
                 apply_freeze(app, c);
+            } else if (c.kind == 3) {
+                hx::resolve_value_address(app.target, c);
             }
         }
         for (auto& w : app.watches)
@@ -2318,17 +3516,18 @@ static void drawUI(App& app) {
     ImGui::BeginChild("right", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
     if (ImGui::BeginTabBar("tabs")) {
         auto tabFlags = [&](const char* name) -> ImGuiTabItemFlags {
-            return (app.pendingTab && strcmp(app.pendingTab, name) == 0) ? ImGuiTabItemFlags_SetSelected : 0;
+            return (pendingThisFrame && strcmp(pendingThisFrame, name) == 0) ? ImGuiTabItemFlags_SetSelected : 0;
         };
         if (ImGui::BeginTabItem("Wizard")) { drawWizard(app); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Scanner")) { drawScanner(app); ImGui::EndTabItem(); }
-        ImGuiTabItemFlags trFlags = app.gotoTrainer ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags trFlags = app.gotoTrainer ? ImGuiTabItemFlags_SetSelected : tabFlags("Trainer");
         if (ImGui::BeginTabItem("Trainer", nullptr, trFlags)) { drawTrainer(app); ImGui::EndTabItem(); }
         app.gotoTrainer = false;
         if (ImGui::BeginTabItem("Watch")) { drawWatch(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Pointer Scan")) { drawPointerScan(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Find Writes")) { drawFindWrites(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Disasm")) { drawDisasm(app); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Pointer Scan", nullptr, tabFlags("Pointer Scan"))) { drawPointerScan(app); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Find Writes", nullptr, tabFlags("Find Writes"))) { drawFindWrites(app); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Disasm", nullptr, tabFlags("Disasm"))) { drawDisasm(app); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Auto Asm", nullptr, tabFlags("Auto Asm"))) { drawAutoAsm(app); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Hex", nullptr, tabFlags("Hex"))) { drawHex(app); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Struct")) { drawStruct(app); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Memory Map")) { drawMemoryMap(app); ImGui::EndTabItem(); }
@@ -2339,16 +3538,632 @@ static void drawUI(App& app) {
         if (ImGui::BeginTabItem("Log")) { drawLog(app); ImGui::EndTabItem(); }
         ImGui::EndTabBar();
     }
-    app.pendingTab = nullptr;
     ImGui::EndChild();
 
     drawToasts(app);
     ImGui::End();
 }
 
+// ── headless self-test (hexforge_tool.exe --selftest) ────────────────────────
+// Exercises the auto-assembler end to end against this very process: allocate a
+// scratch "code site", detour it into a cave, verify the emitted bytes, then
+// Disable and verify the original bytes came back and the cave was freed.
+// Results go to hexforge-selftest.txt next to the exe; exit code = failures.
+static int run_selftest() {
+    std::string rep;
+    int fails = 0;
+    auto check = [&](bool ok, const std::string& what) {
+        rep += (ok ? "[ ok ] " : "[FAIL] ") + what + "\n";
+        if (!ok) fails++;
+    };
+
+    hx::Target t;
+    std::string err;
+    if (!t.attach(GetCurrentProcessId(), err)) {
+        rep += "[FAIL] attach to self: " + err + "\n";
+        fails++;
+    } else {
+        check(true, "attached to self");
+
+        // A scratch page stands in for game code, so nothing real is patched.
+        uintptr_t site = t.alloc_exec(0, 0x1000);
+        check(site != 0, "alloc_exec scratch site");
+        const uint8_t orig[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+        if (site) {
+            check(t.write(site, orig, sizeof(orig)), "seed original bytes at the site");
+
+            char script[1024];
+            snprintf(script, sizeof(script),
+                     "[ENABLE]\n"
+                     "alloc(newmem, 256, 0x%llX)\n"
+                     "label(returnhere)\n"
+                     "\n"
+                     "newmem:\n"
+                     "  mov [rcx+14], 999\n"
+                     "  db 11 22 33 44 55 66\n"
+                     "  jmp returnhere\n"
+                     "\n"
+                     "0x%llX:\n"
+                     "  jmp newmem\n"
+                     "  nop\n"
+                     "\n"
+                     "returnhere:\n"
+                     "[DISABLE]\n",
+                     (unsigned long long)site, (unsigned long long)site);
+
+            hx::ActiveScript act;
+            hx::AsmResult res;
+            bool ok = hx::asm_enable(t, script, "selftest", act, res);
+            check(ok, std::string("asm_enable: ") + (ok ? "applied" : res.error +
+                  " (line " + std::to_string(res.line) + ")"));
+
+            if (ok) {
+                // Re-applying the same script must be refused: otherwise the
+                // second copy would capture the first detour as its "original".
+                std::vector<hx::ActiveScript> activeList;
+                activeList.push_back(act);
+                hx::ActiveScript dup;
+                hx::AsmResult dupRes;
+                bool dupOk = hx::asm_enable(t, script, "dup", dup, dupRes, false, &activeList);
+                check(!dupOk && dupRes.error.find("already patched") != std::string::npos,
+                      "double-patching the same address is refused");
+                if (dupOk) hx::asm_disable(t, dup);
+            }
+
+            if (ok) {
+                // the site must now start with a 5-byte E9 jmp, then a nop
+                uint8_t patched[6] = {};
+                check(t.read(site, patched, sizeof(patched)), "read patched site");
+                check(patched[0] == 0xE9, "site starts with E9 (jmp rel32)");
+                check(patched[5] == 0x90, "6th byte is the nop filler");
+
+                int32_t rel = 0;
+                memcpy(&rel, patched + 1, 4);
+                uintptr_t cave = (uintptr_t)((int64_t)site + 5 + rel);
+                bool caveKnown = !act.allocs.empty() && cave == act.allocs[0];
+                check(caveKnown, "detour rel32 points at the allocated cave");
+
+                // the cave must hold: mov [rcx+0x14],999 | original 6 bytes | jmp back
+                uint8_t cb[32] = {};
+                if (t.read(cave, cb, sizeof(cb))) {
+                    // mov dword ptr [rcx+14], 999 => C7 41 14 E7 03 00 00
+                    bool movOk = cb[0] == 0xC7 && cb[1] == 0x41 && cb[2] == 0x14 &&
+                                 cb[3] == 0xE7 && cb[4] == 0x03 && cb[5] == 0x00 && cb[6] == 0x00;
+                    check(movOk, "cave holds the assembled mov [rcx+14], 999");
+                    bool dbOk = memcmp(cb + 7, orig, 6) == 0;
+                    check(dbOk, "cave holds the original instruction bytes (db)");
+                    check(cb[13] == 0xE9, "cave ends with a jmp back");
+                    int32_t rel2 = 0;
+                    memcpy(&rel2, cb + 14, 4);
+                    uintptr_t back = (uintptr_t)((int64_t)cave + 13 + 5 + rel2);
+                    check(back == site + 6, "jmp back targets returnhere (site+6)");
+                } else {
+                    check(false, "read cave bytes");
+                }
+
+                hx::asm_disable(t, act);
+                uint8_t after[6] = {};
+                check(t.read(site, after, sizeof(after)), "read site after Disable");
+                check(memcmp(after, orig, 6) == 0, "Disable restored the original bytes exactly");
+
+                MEMORY_BASIC_INFORMATION mbi{};
+                SIZE_T q = VirtualQuery((LPCVOID)cave, &mbi, sizeof(mbi));
+                check(q != 0 && mbi.State == MEM_FREE, "Disable freed the code cave");
+            }
+            t.free_exec(site);
+        }
+
+        // a bad script must fail cleanly with a message, not crash
+        {
+            hx::ActiveScript act2;
+            hx::AsmResult res2;
+            bool bad = hx::asm_enable(t, "[ENABLE]\nnewmem:\n  frobnicate rax\n", "bad", act2, res2);
+            check(!bad && !res2.error.empty(), "a bad instruction reports an error instead of crashing");
+        }
+        {
+            hx::ActiveScript act3;
+            hx::AsmResult res3;
+            bool bad = hx::asm_enable(t, "[ENABLE]\n  mov rax, 1\n", "noorigin", act3, res3);
+            check(!bad && !res3.error.empty(), "missing origin line is rejected");
+        }
+        {
+            hx::ActiveScript act;
+            hx::AsmResult res;
+            check(!hx::asm_enable(t, "[ENABLE]\nassert(0x10000, 90)\n", "assert", act, res) &&
+                  res.error.find("unsupported directive: assert") != std::string::npos,
+                  "unsupported assertion directives are refused, never silently ignored");
+        }
+
+        // ── kind=2 script cheat: the exported-trainer path ──
+        // A cave script must survive the .hexforge round trip and then arm and
+        // disarm as a trainer cheat, because that is how it ships to a user.
+        {
+            uintptr_t site = t.alloc_exec(0, 0x1000);
+            if (site) {
+                const uint8_t seed[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+                t.write(site, seed, sizeof(seed));
+                char script[1024];
+                snprintf(script, sizeof(script),
+                         "[ENABLE]\n"
+                         "alloc(newmem, 256, 0x%llX)\n"
+                         "label(returnhere)\n"
+                         "newmem:\n"
+                         "  pushad\n"
+                         "  mov [rcx+14], 999\n"
+                         "  popad\n"
+                         "  db 11 22 33 44 55 66 77 88\n"
+                         "  jmp returnhere\n"
+                         "0x%llX:\n"
+                         "  jmp newmem\n"
+                         "  nop\n"
+                         "  nop\n"
+                         "  nop\n"
+                         "returnhere:\n"
+                         "[DISABLE]\n",
+                         (unsigned long long)site, (unsigned long long)site);
+
+                hx::TrainerDoc doc;
+                doc.title = "selftest";
+                doc.target = "none.exe";
+                hx::Cheat sc;
+                sc.kind = 2;
+                sc.script = script;
+                snprintf(sc.label, sizeof(sc.label), "cave cheat");
+                doc.cheats.push_back(sc);
+
+                std::string text = hx::serialize_trainer(doc);
+                hx::TrainerDoc back;
+                bool parsed = hx::parse_trainer(text, back) && back.cheats.size() == 1;
+                check(parsed, "kind=2 cheat survives serialize/parse");
+                check(parsed && back.cheats[0].kind == 2 &&
+                          back.cheats[0].script == std::string(script),
+                      "kind=2 script round-trips byte-for-byte (newlines escaped)");
+
+                if (parsed) {
+                    std::string perr;
+                    bool armed = hx::apply_patch_cheat(t, back.cheats[0], true, &perr);
+                    check(armed, std::string("kind=2 cheat arms") + (armed ? "" : ": " + perr));
+                    if (armed) {
+                        uint8_t head = 0;
+                        t.read(site, &head, 1);
+                        check(head == 0xE9, "kind=2 cheat installed the detour");
+
+                        // arming a second cheat on the same site must be refused
+                        hx::Cheat dup = back.cheats[0];
+                        dup.rtApplied = false;
+                        dup.rtScript = hx::ActiveScript{};
+                        std::vector<hx::ActiveScript> busy = hx::armed_code_patches(back.cheats);
+                        std::string derr;
+                        bool dok = hx::apply_patch_cheat(t, dup, true, &derr, &busy);
+                        check(!dok && derr.find("already patched") != std::string::npos,
+                              "a second cheat on the same site is refused");
+                        if (dok) hx::apply_patch_cheat(t, dup, false);
+
+                        hx::apply_patch_cheat(t, back.cheats[0], false);
+                        uint8_t after[8] = {};
+                        t.read(site, after, sizeof(after));
+                        check(memcmp(after, seed, sizeof(seed)) == 0,
+                              "kind=2 cheat disarm restored the original bytes");
+                        check(!back.cheats[0].rtApplied, "kind=2 cheat clears its applied state");
+                    }
+                }
+                t.free_exec(site);
+            }
+        }
+    }
+
+    // Pointer cheats use the same shared path in both binaries. Simulate an
+    // object's relocation and missing roots without touching a game process.
+    {
+        struct Values { int64_t large; int32_t ammo; float health; } first{0, 12, 1.5f}, second{0, 30, 2.5f};
+        struct Node { uintptr_t padding; Values* values; } a{0, &first}, b{0, &second};
+        static Node* root = nullptr;
+        root = &a;
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring module = exe;
+        module = module.substr(module.find_last_of(L"\\/") + 1);
+        hx::Cheat c;
+        c.kind = 3;
+        c.type = 2;
+        c.freeze = true;
+        c.pointer.module = module;
+        c.pointer.module_offset = (uintptr_t)&root - (uintptr_t)GetModuleHandleW(nullptr);
+        c.pointer.offsets = { (int64_t)offsetof(Node, values), (int64_t)offsetof(Values, ammo) };
+        c.addr = (uintptr_t)&first.ammo; // deliberately poison the obsolete-address fallback
+        snprintf(c.value, sizeof(c.value), "777");
+        check(hx::resolve_value_address(t, c) == (uintptr_t)&first.ammo,
+              "pointer cheat resolves a module-relative, two-hop path");
+        check(hx::apply_value_cheat(t, c, true) && first.ammo == 777,
+              "pointer cheat freezes the resolved value");
+        root = &b;
+        snprintf(c.value, sizeof(c.value), "888");
+        check(hx::apply_value_cheat(t, c, true) && second.ammo == 888 && first.ammo == 777,
+              "pointer cheat follows a relocated object without writing the old address");
+        root = nullptr;
+        check(!hx::apply_value_cheat(t, c, true) && !c.rtAddr && !c.rtError.empty() && second.ammo == 888,
+              "null pointer root pauses writes and clears the cached endpoint");
+        root = &b;
+        b.values = nullptr;
+        check(!hx::apply_value_cheat(t, c) && first.ammo == 777 && second.ammo == 888,
+              "null intermediate pointer never falls back to the old address");
+        b.values = &second;
+        snprintf(c.value, sizeof(c.value), "999");
+        check(hx::apply_value_cheat(t, c, true) && second.ammo == 999,
+              "pointer freeze resumes automatically when the path returns");
+        c.freezeMode = 1;
+        second.ammo = 150;
+        snprintf(c.value, sizeof(c.value), "100");
+        check(hx::apply_value_cheat(t, c, true) && second.ammo == 150,
+              "pointer floor freeze permits increases above the floor");
+        second.ammo = 20;
+        check(hx::apply_value_cheat(t, c, true) && second.ammo == 100,
+              "pointer floor freeze restores values below the floor");
+        c.freezeMode = 2;
+        second.ammo = 20;
+        check(hx::apply_value_cheat(t, c, true) && second.ammo == 20,
+              "pointer cap freeze permits values below the cap");
+        second.ammo = 150;
+        check(hx::apply_value_cheat(t, c, true) && second.ammo == 100,
+              "pointer cap freeze limits values above the cap");
+        c.mode = 1;
+        snprintf(c.value, sizeof(c.value), "200");
+        check(hx::apply_value_cheat(t, c) && second.ammo == 200,
+              "pointer Set-once writes independently of freeze mode");
+        root = (Node*)((uintptr_t)&b.values + 8);
+        c.pointer.offsets[0] = -8;
+        check(hx::resolve_value_address(t, c) == (uintptr_t)&second.ammo,
+              "pointer resolver supports signed negative offsets");
+        root = &b;
+        c.pointer.offsets[0] = (int64_t)offsetof(Node, values);
+        hx::PtrChain bad = c.pointer;
+        bad.offsets[0] = INT64_MAX;
+        check(t.resolve_chain(bad) == 0, "pointer resolver rejects unreachable positive offsets");
+        bad.offsets[0] = INT64_MIN;
+        check(t.resolve_chain(bad) == 0, "pointer resolver rejects subtraction underflow");
+        bad = c.pointer;
+        bad.module_offset = SIZE_MAX;
+        check(t.resolve_chain(bad) == 0, "pointer root must be inside the loaded module");
+        bad = c.pointer;
+        bad.module = L"hexforge-no-such-module.dll";
+        check(t.resolve_chain(bad) == 0, "missing pointer module is unresolved");
+        bad = c.pointer;
+        for (auto& ch : bad.module) ch = (wchar_t)towupper(ch);
+        check(t.resolve_chain(bad) == (uintptr_t)&second.ammo, "pointer module names are case-insensitive");
+        c.type = 3;
+        c.pointer.offsets.back() = (int64_t)offsetof(Values, large);
+        snprintf(c.value, sizeof(c.value), "9223372036854775806");
+        check(hx::apply_value_cheat(t, c) && second.large == INT64_MAX - 1,
+              "pointer int64 Set preserves all bits without a double round-trip");
+        snprintf(c.value, sizeof(c.value), "9223372036854775808");
+        check(!hx::apply_value_cheat(t, c) && second.large == INT64_MAX - 1,
+              "out-of-range pointer value is refused without writing");
+        c.type = 4;
+        c.pointer.offsets.back() = (int64_t)offsetof(Values, health);
+        snprintf(c.value, sizeof(c.value), "7.5");
+        check(hx::apply_value_cheat(t, c) && second.health == 7.5f, "pointer float Set uses the selected type");
+        snprintf(c.value, sizeof(c.value), "not-a-number");
+        check(!hx::apply_value_cheat(t, c) && second.health == 7.5f,
+              "malformed pointer value is refused without writing");
+        c.type = 2;
+        c.pointer.offsets = { -8, (int64_t)offsetof(Values, ammo) };
+        c.mode = 0;
+        c.hotkey = VK_F3;
+        c.freezeMode = 1;
+        snprintf(c.label, sizeof(c.label), "pointer ammo");
+        snprintf(c.value, sizeof(c.value), "100");
+        hx::TrainerDoc doc;
+        doc.cheats.push_back(c);
+        std::string serialized = hx::serialize_trainer(doc);
+        hx::TrainerDoc loaded;
+        bool parsed = hx::parse_trainer(serialized, loaded) && loaded.cheats.size() == 1;
+        check(parsed && loaded.cheats[0].kind == 3 && loaded.cheats[0].pointer.module == c.pointer.module &&
+              loaded.cheats[0].pointer.module_offset == c.pointer.module_offset && loaded.cheats[0].pointer.offsets == c.pointer.offsets,
+              "pointer cheat round-trips root, module and signed hops through .hexforge");
+        check(parsed && !loaded.cheats[0].addr && !loaded.cheats[0].rtAddr && loaded.cheats[0].freeze &&
+              loaded.cheats[0].hotkey == VK_F3 && loaded.cheats[0].freezeMode == 1,
+              "pointer serialization preserves settings but never cached addresses");
+        std::wstring exported = exe_dir() + L"hexforge-selftest-pointer.exe";
+        bool embedded = CopyFileW((exe_dir() + L"hexforge_trainer.exe").c_str(), exported.c_str(), FALSE) &&
+                        hx::append_trainer_overlay(exported, doc);
+        hx::TrainerDoc embeddedDoc;
+        bool extracted = embedded && hx::read_embedded_trainer(embeddedDoc, exported);
+        check(extracted && embeddedDoc.cheats.size() == 1 && embeddedDoc.cheats[0].kind == 3,
+              "exported trainer overlay includes pointer cheats");
+        check(extracted && embeddedDoc.cheats[0].pointer.offsets == c.pointer.offsets &&
+              embeddedDoc.cheats[0].pointer.module_offset == c.pointer.module_offset,
+              "exported pointer path survives binary overlay extraction");
+        DeleteFileW(exported.c_str());
+        std::vector<hx::Cheat> reset = { c };
+        hx::reset_code_cheat_state(reset);
+        check(!reset[0].rtAddr && reset[0].freeze && reset[0].rtError.empty(),
+              "process-state reset keeps pointer freeze enabled and discards stale status");
+        const char* invalidPaths[] = {
+            "module.dll|GG|0", "module.dll|0|", "module.dll|0|8,,4", "module.dll|0|8,trailing",
+            "module.dll|0|FFFFFFFFFFFFFFFFF", "module.dll|0|0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+        };
+        for (const char* fields : invalidPaths) {
+            hx::TrainerDoc rejected;
+            check(!hx::parse_trainer(std::string("HEXFORGE1\nbad|DEAD|2|9|1|0|0||0|3|||") + fields + "\n", rejected)
+                  && rejected.cheats.empty(), "malformed pointer fields reject the document, not a fallback value cheat");
+        }
+        hx::TrainerDoc legacy;
+        check(hx::parse_trainer("HEXFORGE1\nlegacy|10000|2|7|0|0|0||0|0|\n", legacy) &&
+              legacy.cheats.size() == 1 && legacy.cheats[0].kind == 0 && legacy.cheats[0].pointer.offsets.empty(),
+              "legacy eleven-field trainer documents remain readable");
+        root = nullptr;
+    }
+
+    // asm_block assembles plain lines
+    {
+        std::vector<uint8_t> bytes;
+        hx::AsmResult r;
+        bool ok = hx::asm_block("nop\nret\n", 0x140001000ULL, bytes, r);
+        check(ok && bytes.size() == 2 && bytes[0] == 0x90 && bytes[1] == 0xC3, "asm_block: nop+ret");
+        check(!hx::asm_block("mov eax, [0x100000000]", 0x140001000ULL, bytes, r),
+              "asm_block propagates a rejected memory encoding");
+        check(!hx::asm_block("jmp 0x240001005", 0x140001000ULL, bytes, r),
+              "asm_block propagates an out-of-range branch");
+    }
+    {
+        hx::ActiveScript owner;
+        owner.name = "cave owner";
+        owner.restore.push_back({0x10000, std::vector<uint8_t>(8, 0x90)});
+        std::vector<hx::ActiveScript> busy = { owner };
+        check(!hx::patch_conflict(0x10004, 1, busy).empty(), "NOP overlap guard refuses bytes owned by a cave");
+        check(hx::patch_conflict(0x10008, 1, busy).empty(), "adjacent code patches do not falsely overlap");
+        for (const char* value : { "0", "-1", "17", "999", "garbage", "5trailing" }) {
+            hx::Cheat nop;
+            nop.kind = 1;
+            snprintf(nop.value, sizeof(nop.value), "%s", value);
+            std::string error;
+            check(!hx::apply_patch_cheat(t, nop, true, &error) && !nop.rtApplied &&
+                  error.find("NOP length") != std::string::npos,
+                  "invalid NOP length is refused before scanning or writing");
+        }
+        volatile uint8_t site = 0xCC;
+        hx::Cheat applied;
+        applied.kind = 1;
+        applied.rtAddr = (uintptr_t)&site;
+        applied.rtOrigLen = 1;
+        applied.rtOrig[0] = 0x90;
+        applied.rtApplied = true;
+        snprintf(applied.value, sizeof(applied.value), "999");
+        check(hx::apply_patch_cheat(t, applied, false) && site == 0x90 && !applied.rtApplied,
+              "NOP Disable uses captured length even if the edited count is invalid");
+    }
+
+    // ── cave relocation safety ──
+    // A relative branch copied byte-for-byte into a cave would jump to the
+    // wrong place. It must be re-emitted with an absolute target.
+    {
+        const uint8_t code[] = { 0xE8, 0x00, 0x10, 0x00, 0x00,   // call rel32 +0x1000
+                                 0x48, 0x89, 0xC8 };             // mov rax, rcx
+        const uintptr_t at = 0x140001000ULL;
+        int reloc = 0, unsafe = 0;
+        std::string body = relocate_block(at, code, (int)sizeof(code), reloc, unsafe);
+        check(reloc == 1 && unsafe == 0, "relocate_block: relative branch rewritten, nothing flagged");
+        check(body.find("call 0x140002005") != std::string::npos,
+              "relocate_block: branch re-emitted with its absolute target");
+        check(body.find("db 48 89 C8") != std::string::npos,
+              "relocate_block: position-independent bytes kept as db");
+        std::vector<hx::ModuleEntry> modules = { { L"game.exe", 0x140000000ULL, 0x10000 } };
+        std::string portable = relocate_block(at, code, (int)sizeof(code), reloc, unsafe, &modules);
+        check(portable.find("call \"game.exe\"+0x2005") != std::string::npos,
+              "generated branch targets stay module-relative for exported trainers");
+
+        // the rewritten line must still reach the SAME target from a new address
+        std::vector<uint8_t> enc;
+        hx::AsmResult r;
+        if (hx::asm_block("call 0x140002005", 0x140100000ULL, enc, r) && enc.size() == 5) {
+            int32_t rel = 0;
+            memcpy(&rel, enc.data() + 1, 4);
+            uintptr_t landed = (uintptr_t)(0x140100000ULL + 5 + (int64_t)rel);
+            check(enc[0] == 0xE8 && landed == 0x140002005ULL,
+                  "relocated branch still reaches the original target from the cave");
+        } else {
+            check(false, "relocated branch re-assembles");
+        }
+    }
+    // RIP-relative operands cannot be moved by re-encoding: they must be flagged.
+    {
+        const uint8_t code[] = { 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00 };  // mov rax,[rip+0]
+        int reloc = 0, unsafe = 0;
+        std::string body = relocate_block(0x140001000ULL, code, (int)sizeof(code), reloc, unsafe);
+        check(unsafe == 1, "relocate_block: RIP-relative operand flagged as unsafe to move");
+        check(body.find("UNSAFE TO MOVE") != std::string::npos,
+              "relocate_block: RIP-relative warning is written into the script");
+        std::vector<uint8_t> bytes;
+        hx::AsmResult res;
+        check(!hx::asm_block(body, 0x140100000ULL, bytes, res),
+              "RIP-relative template is blocked until explicitly rewritten");
+    }
+    // A branch that targets inside the patched region is called out. (A branch to
+    // exactly addr+len is the normal "jump past the patch" and stays silent.)
+    {
+        const uint8_t code[] = { 0xEB, 0x02, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };  // jmp +2
+        int reloc = 0, unsafe = 0;
+        std::string body = relocate_block(0x140001000ULL, code, (int)sizeof(code), reloc, unsafe);
+        check(unsafe == 1 && body.find("inside the patched region") != std::string::npos,
+              "relocate_block: branch into the patched region is called out");
+        std::vector<uint8_t> bytes;
+        hx::AsmResult res;
+        check(!hx::asm_block(body, 0x140100000ULL, bytes, res),
+              "branch into overwritten code cannot silently enable");
+    }
+    {
+        const uint8_t code[] = { 0xEB, 0x06, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };  // jmp to addr+8
+        int reloc = 0, unsafe = 0;
+        relocate_block(0x140001000ULL, code, (int)sizeof(code), reloc, unsafe);
+        check(unsafe == 0, "relocate_block: a branch to the return point is not flagged");
+    }
+
+    // Failed restoration must retain the undo records and every cave. Use a
+    // decommitted trailing page so restoration fails without relying on timing.
+    {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        size_t page = si.dwPageSize;
+        uintptr_t site = t.alloc_exec(0, page * 2);
+        uintptr_t cave = t.alloc_exec(site, page);
+        check(site && cave, "restore-failure test allocates its scratch pages");
+        if (site && cave) {
+            hx::ActiveScript act;
+            act.pid = t.pid();
+            act.allocs = { cave };
+            act.restore.push_back({ site, std::vector<uint8_t>(page + 5, 0x90) });
+            const uint8_t detour[] = { 0xE9, 0, 0, 0, 0 };
+            t.write(site, detour, sizeof(detour));
+            check(VirtualFree((void*)(site + page), page, MEM_DECOMMIT) != FALSE,
+                  "restore-failure test decommits a trailing page");
+            std::string error;
+            check(!hx::asm_disable(t, act, &error) && !error.empty() && !act.restore.empty(),
+                  "failed Disable retains restoration state and reports the failure");
+            MEMORY_BASIC_INFORMATION mbi{};
+            VirtualQuery((void*)cave, &mbi, sizeof(mbi));
+            check(act.allocs.size() == 1 && mbi.State == MEM_COMMIT,
+                  "failed Disable never frees a potentially reachable cave");
+            bool recommitted = VirtualAlloc((void*)(site + page), page, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr;
+            check(recommitted && hx::asm_disable(t, act, &error) && act.restore.empty() && act.allocs.empty(),
+                  "Disable can be retried after restoration becomes possible");
+            if (!act.allocs.empty()) t.free_exec(cave);
+        } else if (cave) t.free_exec(cave);
+        if (site) t.free_exec(site);
+    }
+
+    // ── pointer map (.ptrmap) round trip ──
+    // The cross-session workflow depends on this: scan -> save -> restart the
+    // game -> load -> revalidate. A negative hop is included because writing it
+    // as hex and reading it back is easy to get wrong.
+    {
+        App tmp;
+        hx::PtrChain c1;
+        c1.module = L"re3.exe";
+        c1.module_offset = 0x1FC2204;
+        c1.offsets = { 0x18, -0x40, 0x14 };
+        hx::PtrChain c2;
+        c2.module = L"some.dll";
+        c2.module_offset = 0xABCD;
+        c2.offsets = { 0x8 };
+        tmp.ptrChains = { c1, c2 };
+        tmp.ptrScanTarget = 0x7FF712345678ULL;
+
+        std::string path = w2u(exe_dir()) + "hexforge-selftest.ptrmap";
+        bool saved = save_ptrmap(tmp, path);
+        check(saved, "ptrmap saves");
+
+        App back;
+        bool loaded = saved && load_ptrmap(back, path);
+        check(loaded && back.ptrChains.size() == 2, "ptrmap loads every chain");
+        if (loaded && back.ptrChains.size() == 2) {
+            check(back.ptrChains[0].module == L"re3.exe" &&
+                      back.ptrChains[0].module_offset == 0x1FC2204 &&
+                      back.ptrChains[0].offsets == std::vector<int64_t>({0x18, -0x40, 0x14}),
+                  "ptrmap round-trips module, offset and a negative hop");
+            check(back.ptrScanTarget == 0x7FF712345678ULL, "ptrmap round-trips the target address");
+        }
+        DeleteFileA(path.c_str());
+    }
+
+    // ── SIMD scanner equivalence ──
+    // The AVX2 fast path must never change a scan outcome. Prove it against the
+    // scalar reference on every build rather than trusting the intrinsics.
+    {
+        std::string detail;
+        bool agree = hx::scan_paths_agree(detail);
+        check(agree, "SIMD scan path matches the scalar path exactly" +
+                         (detail.empty() ? std::string() : "  [" + detail + "]"));
+    }
+
+    // ── struct dissector ──
+    // Analyze must recognise the two field kinds that matter most (a real
+    // pointer and a float), and a saved layout must come back intact.
+    {
+        static struct SynthObj { void* p; float f; int32_t i; } obj;
+        obj.p = &obj;
+        obj.f = 1.5f;
+        obj.i = 42;
+
+        App tmp;
+        std::string e;
+        if (tmp.target.attach(GetCurrentProcessId(), e)) {
+            tmp.modules = tmp.target.modules();
+            tmp.structRows = 2;
+            struct_analyze(tmp, (uintptr_t)&obj);
+
+            bool okPtr = !tmp.structFields.empty() && tmp.structFields[0].offset == 0 &&
+                         strcmp(kFieldTypes[tmp.structFields[0].type].name, "pointer") == 0;
+            check(okPtr, "struct analyze: a real pointer is typed as pointer");
+
+            bool okFloat = false, okInt = false;
+            for (const auto& f : tmp.structFields) {
+                if (f.offset == 8) okFloat = strcmp(kFieldTypes[f.type].name, "float") == 0;
+                if (f.offset == 12) okInt = strcmp(kFieldTypes[f.type].name, "int32") == 0;
+            }
+            check(okFloat, "struct analyze: a float is typed as float");
+            check(okInt, "struct analyze: a small integer stays int32");
+
+            // live value read-back through the field formatter
+            size_t fi = 0;
+            for (size_t k = 0; k < tmp.structFields.size(); ++k)
+                if (tmp.structFields[k].offset == 8) fi = k;
+            std::string shown = struct_field_text(tmp, (uintptr_t)&obj + 8, tmp.structFields[fi].type);
+            check(shown.rfind("1.5", 0) == 0, "struct field formatter reads the live float");
+
+            // write-back
+            struct_write_field(tmp, (uintptr_t)&obj + 12, field_type_by_name("int32"), "777");
+            check(obj.i == 777, "struct field write pokes the target value");
+        } else {
+            check(false, "struct test: attach to self");
+        }
+
+        // layout save/load round trip
+        App lay;
+        StructField a{};
+        a.offset = 0x14;
+        a.type = field_type_by_name("float");
+        snprintf(a.name, sizeof(a.name), "health");
+        StructField b{};
+        b.offset = 0x20;
+        b.type = field_type_by_name("pointer");
+        snprintf(b.name, sizeof(b.name), "owner");
+        lay.structFields = { a, b };
+        lay.structClass = "Player";
+
+        std::string path = w2u(exe_dir()) + "hexforge-selftest.hxs";
+        bool saved = save_struct_layout(lay, path);
+        check(saved, "struct layout saves");
+        App back2;
+        bool loaded = saved && load_struct_layout(back2, path);
+        check(loaded && back2.structFields.size() == 2, "struct layout loads every field");
+        if (loaded && back2.structFields.size() == 2) {
+            check(back2.structFields[0].offset == 0x14 &&
+                      strcmp(kFieldTypes[back2.structFields[0].type].name, "float") == 0 &&
+                      strcmp(back2.structFields[0].name, "health") == 0,
+                  "struct layout round-trips offset, type name and field name");
+            check(back2.structClass == "Player", "struct layout round-trips the class name");
+        }
+        DeleteFileA(path.c_str());
+    }
+
+    char tail[128];
+    snprintf(tail, sizeof(tail), "\n%d failed\n", fails);
+    rep += tail;
+
+    std::wstring path = exe_dir() + L"hexforge-selftest.txt";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+        fwrite(rep.data(), 1, rep.size(), f);
+        fclose(f);
+    }
+    return fails;
+}
+
 // ── entry point ──────────────────────────────────────────────────────────────
 int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     install_logging();
+
+    if (wcsstr(GetCommandLineW(), L"--selftest")) return run_selftest();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -2422,6 +4237,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     app.scanCancel = true;
     if (app.scanThread.joinable()) app.scanThread.join();
+    app.ptrCancel = true;
+    if (app.ptrThread.joinable()) app.ptrThread.join();
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
 
     ImGui_ImplDX11_Shutdown();

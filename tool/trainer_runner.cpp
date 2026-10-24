@@ -220,34 +220,19 @@ static std::string lower(std::string s) {
 static void fire_set_once(Runner& r, int idx) {
     if (!r.attached || idx < 0 || idx >= (int)r.doc.cheats.size()) return;
     hx::Cheat& c = r.doc.cheats[idx];
-    hx::write_typed(r.target, c.addr, hx::scan_type_of(c.type), strtod(c.value, nullptr));
+    hx::apply_value_cheat(r.target, c);
 }
 
 // Freeze honoring the freeze mode: locked / floor / cap.
 static void apply_freeze(Runner& r, hx::Cheat& c) {
-    hx::ScanType ty = hx::scan_type_of(c.type);
-    double target = strtod(c.value, nullptr);
-    if (c.freezeMode == 0) { hx::write_typed(r.target, c.addr, ty, target); return; }
-    uint8_t b[8] = {};
-    if (!r.target.read(c.addr, b, hx::type_size(ty))) return;
-    double cur = 0;
-    switch (ty) {
-        case hx::ScanType::I8: cur = *(int8_t*)b; break;
-        case hx::ScanType::I16: cur = *(int16_t*)b; break;
-        case hx::ScanType::I32: cur = *(int32_t*)b; break;
-        case hx::ScanType::I64: cur = (double)*(int64_t*)b; break;
-        case hx::ScanType::F32: cur = *(float*)b; break;
-        case hx::ScanType::F64: cur = *(double*)b; break;
-    }
-    if (c.freezeMode == 1 && cur < target) hx::write_typed(r.target, c.addr, ty, target);
-    else if (c.freezeMode == 2 && cur > target) hx::write_typed(r.target, c.addr, ty, target);
+    hx::apply_value_cheat(r.target, c, true);
 }
 
 static void on_hotkey(WPARAM id) {
     int idx = (int)id - HK_BASE;
     if (!g_run || idx < 0 || idx >= (int)g_run->doc.cheats.size()) return;
     hx::Cheat& c = g_run->doc.cheats[idx];
-    if (c.mode == 1) fire_set_once(*g_run, idx);   // Set once
+    if (c.mode == 1 && hx::is_value_cheat(c)) fire_set_once(*g_run, idx);
     else c.freeze = !c.freeze;                      // Toggle freeze
 }
 
@@ -274,7 +259,13 @@ static void maintain_attach(Runner& r, double now) {
 
     uint32_t pid = find_pid_by_name(r.doc.target);
     if (!pid) {
-        if (r.attached) { r.target.detach(); r.attached = false; }
+        if (r.attached) {
+            r.target.detach();
+            r.attached = false;
+            // The patches died with the process; drop the stale undo state so
+            // ticked cheats re-arm cleanly when the game starts again.
+            hx::reset_code_cheat_state(r.doc.cheats);
+        }
         r.status = "waiting for " + r.doc.target + " to start...";
         return;
     }
@@ -285,6 +276,7 @@ static void maintain_attach(Runner& r, double now) {
     std::string err;
     if (r.target.attach(pid, err)) {
         r.attached = true;
+        hx::reset_code_cheat_state(r.doc.cheats);   // fresh process, fresh patches
         r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) + ")";
     } else {
         r.attached = false;
@@ -377,11 +369,21 @@ static void draw(Runner& r) {
     // Keep every frozen Toggle cheat locked; arm/revert AOB patches on change.
     if (r.attached) {
         for (auto& c : r.doc.cheats) {
-            if (c.kind == 1) {
-                if (c.freeze && !c.rtApplied) hx::apply_patch_cheat(r.target, c, true);
-                else if (!c.freeze && c.rtApplied) hx::apply_patch_cheat(r.target, c, false);
-            } else if (c.mode == 0 && c.freeze) {
+            if (hx::is_code_cheat(c)) {
+                if (c.freeze && !c.rtApplied) {
+                    // A refused cheat un-ticks itself so it can't retry every
+                    // frame or look armed when it didn't resolve. The busy list
+                    // stops two cheats patching the same bytes.
+                    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(r.doc.cheats);
+                    if (!hx::apply_patch_cheat(r.target, c, true, nullptr, &busy)) c.freeze = false;
+                }
+                else if (!c.freeze && c.rtApplied) {
+                    if (!hx::apply_patch_cheat(r.target, c, false, &c.rtError)) c.freeze = true;
+                }
+            } else if (hx::is_value_cheat(c) && c.mode == 0 && c.freeze) {
                 apply_freeze(r, c);
+            } else if (c.kind == 3) {
+                hx::resolve_value_address(r.target, c);
             }
         }
     }
@@ -531,6 +533,8 @@ static void draw(Runner& r) {
                         ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "* %s", c.label);
                     else
                         ImGui::TextUnformatted(c.label);
+                    if (c.kind == 3 && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Pointer: %s", hx::format_pointer_chain(c.pointer).c_str());
                     if (c.note[0]) {
                         ImGui::SameLine(0, 4);
                         ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "(i)");
@@ -541,20 +545,27 @@ static void draw(Runner& r) {
                     ImGui::TextUnformatted(c.hotkey ? hx::hk_name(c.hotkey) : "-");
 
                     ImGui::TableSetColumnIndex(2);
-                    if (c.kind == 1)
+                    if (hx::is_code_cheat(c))
                         ImGui::TextColored(c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
                                            c.rtApplied ? "ON" : "off");
                     else
-                        ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.addr, hx::scan_type_of(c.type)).c_str() : "-");
+                        ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.kind == 3 ? c.rtAddr : c.addr,
+                                                                    hx::scan_type_of(c.type)).c_str() : "-");
+                    if (ok && c.kind == 3 && !c.rtAddr) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "paused");
+                    }
+                    if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
 
                     // Editable amount: change ammo/money here without recreating anything.
                     ImGui::TableSetColumnIndex(3);
                     ImGui::SetNextItemWidth(-1);
-                    ImGui::InputText("##v", c.value, sizeof(c.value));
+                    if (c.kind == 2) ImGui::TextDisabled("script");
+                    else ImGui::InputText("##v", c.value, sizeof(c.value));
 
                     ImGui::TableSetColumnIndex(4);
                     if (!ok) ImGui::BeginDisabled();
-                    if (c.mode == 0) {
+                    if (c.mode == 0 || hx::is_code_cheat(c)) {
                         ImGui::Checkbox("freeze", &c.freeze);
                     } else {
                         if (ImGui::SmallButton("Activate")) fire_set_once(r, (int)i);

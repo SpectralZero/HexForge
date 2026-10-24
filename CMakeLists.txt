@@ -67,6 +67,7 @@ add_library(umf_runtime SHARED
     src/mem/umf_mem.c
     src/mem/umf_scan.c
     src/mem/umf_ct.c
+    src/mem/umf_asm.c
 
     # IPC (Studio transport)
     src/ipc/umf_ipc.c
@@ -146,6 +147,8 @@ add_executable(umf_test
     tests/test_lua_reload.c
     tests/test_profiler.c
     tests/test_arch.c
+    tests/test_asm.c
+    src/mem/umf_asm.c
 )
 
 target_include_directories(umf_test PRIVATE
@@ -154,7 +157,7 @@ target_include_directories(umf_test PRIVATE
     ${LUA_INCLUDE_DIR}
 )
 
-target_link_libraries(umf_test PRIVATE umf_runtime ${LUA_LIBRARIES} d3d11 dxgi)
+target_link_libraries(umf_test PRIVATE umf_runtime ${LUA_LIBRARIES} d3d11 dxgi Zydis::Zydis)
 
 # ── Test plugin DLL (loaded + unloaded by the watchdog test) ──
 add_library(umf_test_plugin SHARED tests/plugin/test_plugin.c)
@@ -188,6 +191,8 @@ add_executable(hexforge_tool WIN32
     tool/backend.cpp
     tool/trainer.cpp
     tool/ipc.cpp
+    tool/autoasm.cpp
+    src/mem/umf_asm.c
     tool/hexforge.rc
 )
 target_include_directories(hexforge_tool PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -209,6 +214,8 @@ add_executable(hexforge_trainer WIN32
     tool/trainer_runner.cpp
     tool/backend.cpp
     tool/trainer.cpp
+    tool/autoasm.cpp
+    src/mem/umf_asm.c
     tool/hexforge.rc
 )
 target_include_directories(hexforge_trainer PRIVATE ${CMAKE_SOURCE_DIR}/include)

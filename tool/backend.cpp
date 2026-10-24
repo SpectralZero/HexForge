@@ -9,6 +9,8 @@
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
+#include <immintrin.h>
+#include <intrin.h>
 
 namespace hx {
 
@@ -299,12 +301,94 @@ bool Target::read(uintptr_t addr, void* out, size_t n) const {
 bool Target::write(uintptr_t addr, const void* in, size_t n) const {
     if (!h_) return false;
     DWORD oldp = 0;
-    VirtualProtectEx(h_, (LPVOID)addr, n, PAGE_EXECUTE_READWRITE, &oldp);
+    bool changed = VirtualProtectEx(h_, (LPVOID)addr, n, PAGE_EXECUTE_READWRITE, &oldp) != FALSE;
     SIZE_T put = 0;
     bool ok = WriteProcessMemory(h_, (LPVOID)addr, in, n, &put) && put == n;
     DWORD tmp;
-    VirtualProtectEx(h_, (LPVOID)addr, n, oldp, &tmp);
+    if (changed && !VirtualProtectEx(h_, (LPVOID)addr, n, oldp, &tmp)) ok = false;
+    if (ok) ok = FlushInstructionCache(h_, (LPCVOID)addr, n) != FALSE;
     return ok;
+}
+
+bool Target::alive() const {
+    DWORD code = 0;
+    return h_ && GetExitCodeProcess(h_, &code) && code == STILL_ACTIVE;
+}
+
+bool Target::is_32bit() const {
+    if (!h_) return false;
+    BOOL wow = FALSE;
+    if (!IsWow64Process(h_, &wow)) return false;
+    return wow != FALSE;          // on x64 Windows, WOW64 == a 32-bit process
+}
+
+// Allocate RWX memory in the target, preferring a block within +-2GB of
+// `prefer` so a 5-byte E9 detour can reach it. Probes free regions outward from
+// `prefer` (up first, then down) on the 64 KB allocation granularity, then falls
+// back to letting the OS pick any address.
+uintptr_t Target::alloc_exec(uintptr_t prefer, size_t size) {
+    if (!h_ || !size) return 0;
+    const uintptr_t GRAN = 0x10000;                 // VirtualAlloc granularity
+    const uintptr_t SPAN = 0x7FFF0000ULL;           // stay inside +-2GB
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t minA = (uintptr_t)si.lpMinimumApplicationAddress;
+    uintptr_t maxA = (uintptr_t)si.lpMaximumApplicationAddress;
+
+    if (prefer) {
+        uintptr_t lo = (prefer > SPAN) ? prefer - SPAN : minA;
+        uintptr_t hi = (prefer + SPAN < maxA) ? prefer + SPAN : maxA;
+        if (lo < minA) lo = minA;
+
+        // Walk up from `prefer`, then down, taking the first free hole that fits.
+        for (int dir = 0; dir < 2; ++dir) {
+            uintptr_t probe = (prefer + GRAN - 1) & ~(GRAN - 1);
+            while (probe >= lo && probe <= hi) {
+                MEMORY_BASIC_INFORMATION mbi;
+                if (VirtualQueryEx(h_, (LPCVOID)probe, &mbi, sizeof(mbi)) == 0) break;
+                uintptr_t rbase = (uintptr_t)mbi.BaseAddress;
+                if (mbi.State == MEM_FREE) {
+                    // align the candidate up to granularity inside this hole
+                    uintptr_t cand = (rbase + GRAN - 1) & ~(GRAN - 1);
+                    uintptr_t rend = rbase + mbi.RegionSize;
+                    if (cand + size <= rend && cand >= lo && cand <= hi) {
+                        void* p = VirtualAllocEx(h_, (LPVOID)cand, size,
+                                                 MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                        if (p) return (uintptr_t)p;
+                    }
+                }
+                if (dir == 0) {
+                    uintptr_t next = rbase + mbi.RegionSize;
+                    if (next <= probe) break;
+                    probe = (next + GRAN - 1) & ~(GRAN - 1);
+                } else {
+                    if (rbase < GRAN) break;
+                    uintptr_t prev = rbase - GRAN;
+                    if (prev >= probe) break;
+                    probe = prev & ~(GRAN - 1);
+                }
+            }
+        }
+    }
+    // Fallback: anywhere (a far cave still works via the 14-byte FF/25 jump).
+    void* p = VirtualAllocEx(h_, nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    return (uintptr_t)p;
+}
+
+bool Target::free_exec(uintptr_t addr) {
+    if (!h_ || !addr) return false;
+    return VirtualFreeEx(h_, (LPVOID)addr, 0, MEM_RELEASE) != 0;
+}
+
+uintptr_t Target::module_base(const std::wstring& name) const {
+    std::wstring want = name;
+    for (auto& c : want) c = (wchar_t)towlower(c);
+    for (const auto& m : modules()) {
+        std::wstring n = m.name;
+        for (auto& c : n) c = (wchar_t)towlower(c);
+        if (n == want) return m.base;
+    }
+    return 0;
 }
 
 void Target::clear_scan() {
@@ -322,6 +406,14 @@ std::vector<uintptr_t> Target::results_snapshot(size_t max) const {
     std::lock_guard<std::mutex> lk(mtx_);
     size_t n = results_.size() < max ? results_.size() : max;
     return std::vector<uintptr_t>(results_.begin(), results_.begin() + n);
+}
+
+std::vector<uintptr_t> Target::results_page(size_t offset, size_t count) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (offset >= results_.size()) return {};
+    size_t end = offset + count;
+    if (end > results_.size()) end = results_.size();
+    return std::vector<uintptr_t>(results_.begin() + offset, results_.begin() + end);
 }
 
 static double read_as_double(const uint8_t* p, ScanType t) {
@@ -424,21 +516,185 @@ static void run_parallel(HANDLE h, const std::vector<RegionEntry>& regs, bool wr
     }
 }
 
+// ── Exact-value chunk scanning (scalar + AVX2) ───────────────────────────────
+
+// The reference implementation. Everything else must agree with this exactly.
+static void scan_chunk_scalar(const uint8_t* buf, size_t len, uintptr_t base,
+                              ScanType t, double value, LocalOut& out) {
+    const size_t ts = type_size(t);
+    for (size_t o = 0; o + ts <= len; o += ts) {
+        double dv = read_as_double(buf + o, t);
+        if (approx(dv, value, t)) { out.a.push_back(base + o); out.v.push_back(dv); }
+    }
+}
+
+// Runtime AVX2 detection (CPU bit + OS having enabled YMM state).
+static bool cpu_has_avx2() {
+    static const bool cached = [] {
+        bool ok = false;
+        int info[4] = { 0, 0, 0, 0 };
+        __cpuid(info, 0);
+        if (info[0] >= 7) {
+            int i1[4] = { 0, 0, 0, 0 };
+            __cpuid(i1, 1);
+            const bool osxsave = (i1[2] & (1 << 27)) != 0;
+            const bool avx = (i1[2] & (1 << 28)) != 0;
+            int i7[4] = { 0, 0, 0, 0 };
+            __cpuidex(i7, 7, 0);
+            const bool avx2 = (i7[1] & (1 << 5)) != 0;
+            if (osxsave && avx && avx2)
+                ok = (_xgetbv(0) & 0x6) == 0x6; // XMM + YMM state enabled by the OS
+        }
+        return ok;
+    }();
+    return cached;
+}
+
+// AVX2-accelerated exact scan for the two types that dominate real use (int32
+// and float): 8 elements are tested per instruction.
+//
+// The vector compare is only ever used as a *prefilter* - every lane it accepts
+// is re-checked with `approx()`, the same predicate the scalar path uses. That
+// makes the output identical to the scalar path by construction (float rounding
+// in the band maths can only ever admit extra candidates, never drop a real
+// match), while rejecting the overwhelming majority of memory ~8x faster.
+// `scan_paths_agree()` proves the equivalence on every build.
+static void scan_chunk_exact(const uint8_t* buf, size_t len, uintptr_t base,
+                             ScanType t, double value, LocalOut& out) {
+    const size_t ts = type_size(t);
+
+    if (cpu_has_avx2() && t == ScanType::I32 && len >= 32) {
+        // An int32 can only equal `value` when it is an exact integer in range;
+        // otherwise there is nothing to find (the scalar path agrees).
+        if (value != std::floor(value) || value < -2147483648.0 || value > 2147483647.0) return;
+        const __m256i want = _mm256_set1_epi32((int32_t)value);
+        size_t o = 0;
+        for (; o + 32 <= len; o += 32) {
+            __m256i v = _mm256_loadu_si256((const __m256i*)(buf + o));
+            unsigned m = (unsigned)_mm256_movemask_ps(
+                _mm256_castsi256_ps(_mm256_cmpeq_epi32(v, want)));
+            while (m) {
+                unsigned long i = 0;
+                _BitScanForward(&i, m);
+                m &= m - 1;
+                size_t off = o + (size_t)i * 4;
+                double dv = read_as_double(buf + off, t);
+                if (approx(dv, value, t)) { out.a.push_back(base + off); out.v.push_back(dv); }
+            }
+        }
+        for (; o + ts <= len; o += ts) {
+            double dv = read_as_double(buf + o, t);
+            if (approx(dv, value, t)) { out.a.push_back(base + o); out.v.push_back(dv); }
+        }
+        return;
+    }
+
+    if (cpu_has_avx2() && t == ScanType::F32 && len >= 32) {
+        // approx() accepts a relative band around `value`; widen it a touch so
+        // float rounding can never exclude something the scalar path accepts.
+        const double tol = 0.01 * (std::fabs(value) > 1.0 ? std::fabs(value) : 1.0);
+        const float lo = (float)(value - tol * 1.001 - 1e-6);
+        const float hi = (float)(value + tol * 1.001 + 1e-6);
+        const __m256 vlo = _mm256_set1_ps(lo), vhi = _mm256_set1_ps(hi);
+        size_t o = 0;
+        for (; o + 32 <= len; o += 32) {
+            __m256 v = _mm256_loadu_ps((const float*)(buf + o));
+            unsigned m = (unsigned)_mm256_movemask_ps(
+                _mm256_and_ps(_mm256_cmp_ps(v, vlo, _CMP_GE_OQ),
+                              _mm256_cmp_ps(v, vhi, _CMP_LE_OQ)));
+            while (m) {
+                unsigned long i = 0;
+                _BitScanForward(&i, m);
+                m &= m - 1;
+                size_t off = o + (size_t)i * 4;
+                double dv = read_as_double(buf + off, t);
+                if (approx(dv, value, t)) { out.a.push_back(base + off); out.v.push_back(dv); }
+            }
+        }
+        for (; o + ts <= len; o += ts) {
+            double dv = read_as_double(buf + o, t);
+            if (approx(dv, value, t)) { out.a.push_back(base + o); out.v.push_back(dv); }
+        }
+        return;
+    }
+
+    scan_chunk_scalar(buf, len, base, t, value, out);
+}
+
+// Differential self-test: run both paths over the same synthetic memory and
+// require byte-identical results. This is what makes shipping a hand-written
+// SIMD fast path safe - a divergence fails the build's self-test instead of
+// silently losing scan hits.
+bool scan_paths_agree(std::string& detail) {
+    detail.clear();
+    std::vector<uint8_t> buf(64 * 1024);
+    uint32_t s = 12345;
+    auto rnd = [&]() { s = s * 1664525u + 1013904223u; return s; };
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = (uint8_t)(rnd() >> 16);
+
+    // plant exact hits (aligned and deliberately misaligned-by-stride)
+    for (int k = 0; k < 64; ++k) {
+        size_t off = (size_t)(rnd() % (unsigned)(buf.size() - 8)) & ~(size_t)3;
+        int32_t iv = 999;
+        memcpy(buf.data() + off, &iv, 4);
+    }
+    for (int k = 0; k < 64; ++k) {
+        size_t off = (size_t)(rnd() % (unsigned)(buf.size() - 8)) & ~(size_t)3;
+        float fv = 100.0f;
+        memcpy(buf.data() + off, &fv, 4);
+    }
+    for (int k = 0; k < 16; ++k) {
+        size_t off = (size_t)(rnd() % (unsigned)(buf.size() - 8)) & ~(size_t)3;
+        float fv = 100.4f;                 // inside the 1% band of 100
+        memcpy(buf.data() + off, &fv, 4);
+    }
+
+    struct Case { ScanType t; double v; };
+    static const Case cases[] = {
+        { ScanType::I32, 0.0 }, { ScanType::I32, 1.0 }, { ScanType::I32, -1.0 },
+        { ScanType::I32, 999.0 }, { ScanType::I32, 999.5 }, { ScanType::I32, 4e9 },
+        { ScanType::F32, 0.0 }, { ScanType::F32, 1.0 }, { ScanType::F32, 100.0 },
+        { ScanType::F32, -2.5 }, { ScanType::F32, 1e10 },
+        { ScanType::I8, 7.0 }, { ScanType::I16, 1234.0 },
+        { ScanType::I64, 999.0 }, { ScanType::F64, 100.0 },
+    };
+
+    size_t totalHits = 0;
+    for (const auto& c : cases) {
+        // vary the length so the SIMD tail path is exercised too
+        for (size_t len : { buf.size(), buf.size() - 1, buf.size() - 13, (size_t)31 }) {
+            LocalOut fast, ref;
+            scan_chunk_exact(buf.data(), len, 0x10000, c.t, c.v, fast);
+            scan_chunk_scalar(buf.data(), len, 0x10000, c.t, c.v, ref);
+            if (fast.a != ref.a || fast.v != ref.v) {
+                char m[220];
+                snprintf(m, sizeof(m),
+                         "mismatch: type=%d value=%g len=%zu -> fast %zu hits, scalar %zu hits",
+                         (int)c.t, c.v, len, fast.a.size(), ref.a.size());
+                detail = m;
+                return false;
+            }
+            totalHits += ref.a.size();
+        }
+    }
+    char m[160];
+    snprintf(m, sizeof(m), "avx2=%s, %zu cases x 4 lengths identical (%zu hits compared)",
+             cpu_has_avx2() ? "yes" : "no", sizeof(cases) / sizeof(cases[0]), totalHits);
+    detail = m;
+    return true;
+}
+
 size_t Target::first_scan(ScanType t, double value, bool writable_only,
                           std::atomic<bool>* cancel, std::atomic<float>* progress) {
     clear_scan();
     stype_ = t;
     if (!h_) return 0;
-    size_t ts = type_size(t);
     auto regs = regions();
     std::vector<uintptr_t> rr;
     std::vector<double> ll;
     run_parallel(h_, regs, writable_only, 0, kScanCap, cancel, progress,
-        [ts, t, value](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
-            for (size_t o = 0; o + ts <= len; o += ts) {
-                double v = read_as_double(buf + o, t);
-                if (approx(v, value, t)) { out.a.push_back(base + o); out.v.push_back(v); }
-            }
+        [t, value](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
+            scan_chunk_exact(buf, len, base, t, value, out);
         }, rr, ll);
     std::lock_guard<std::mutex> lk(mtx_);
     results_.swap(rr);
@@ -697,12 +953,90 @@ uintptr_t Target::aob_find_first(const std::vector<uint8_t>& pattern, const std:
     return 0;
 }
 
+// Locate a unique code-patch site in executable memory. A code patch must be
+// unambiguous: if a signature matches twice (or matches only in data), patching
+// the "first hit" would corrupt something unrelated, so this refuses instead.
+uintptr_t Target::aob_find_code_site(const std::vector<uint8_t>& pattern,
+                                     const std::vector<bool>& mask, std::string& err) const {
+    err.clear();
+    if (!h_ || pattern.empty()) { err = "no pattern"; return 0; }
+
+    size_t fixed = 0;
+    for (size_t i = 0; i < mask.size(); ++i) if (mask[i]) ++fixed;
+    if (fixed < 4) {
+        err = "signature has only " + std::to_string(fixed) +
+              " fixed byte(s) - too generic for a code patch (use at least 4)";
+        return 0;
+    }
+
+    size_t plen = pattern.size();
+    int firstFixed = -1;
+    for (size_t k = 0; k < plen; ++k) if (mask[k]) { firstFixed = (int)k; break; }
+
+    uintptr_t hit = 0;
+    size_t hits = 0;
+    std::vector<uint8_t> buf;
+    const size_t CHUNK = 4u << 20;
+    for (const auto& r : regions()) {
+        // executable pages only: that is where code patches belong
+        uint32_t b = r.protect & 0xFF;
+        bool exec = !(r.protect & PAGE_GUARD) &&
+                    (b == PAGE_EXECUTE || b == PAGE_EXECUTE_READ ||
+                     b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY);
+        if (!exec) continue;
+        size_t step = (plen - 1 < CHUNK) ? (CHUNK - (plen - 1)) : CHUNK;
+        for (size_t off = 0; off < r.size; off += step) {
+            size_t len = r.size - off;
+            if (len > CHUNK) len = CHUNK;
+            if (len < plen) break;
+            buf.resize(len);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(h_, (LPCVOID)(r.base + off), buf.data(), len, &got) && got >= plen) {
+                size_t n = (size_t)got, limit = n - plen;
+                auto full = [&](size_t s) {
+                    for (size_t k = 0; k < plen; ++k)
+                        if (mask[k] && buf[s + k] != pattern[k]) return false;
+                    return true;
+                };
+                uint8_t fb = pattern[firstFixed];
+                size_t from = (size_t)firstFixed;
+                while (from < n) {
+                    const uint8_t* f = (const uint8_t*)memchr(buf.data() + from, fb, n - from);
+                    if (!f) break;
+                    size_t j = (size_t)(f - buf.data());
+                    size_t start = j - (size_t)firstFixed;
+                    if (j >= (size_t)firstFixed && start <= limit && full(start)) {
+                        if (!hits) hit = r.base + off + start;
+                        if (++hits > 1) {
+                            err = "signature is ambiguous - it matches more than one place in "
+                                  "executable memory; add more bytes to make it unique";
+                            return 0;
+                        }
+                    }
+                    from = j + 1;
+                }
+            }
+            if (len < CHUNK) break;
+        }
+    }
+    if (!hits) {
+        err = "signature not found in executable memory (if you pasted an address, "
+              "this field wants a byte pattern from Find Writes -> Make AOB)";
+        return 0;
+    }
+    return hit;
+}
+
 std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
-                                           int64_t max_offset, int max_results) {
+                                           int64_t max_offset, int max_results,
+                                           std::atomic<bool>* cancel,
+                                           std::atomic<float>* progress) {
     std::vector<PtrChain> chains;
     if (!h_) return chains;
     if (max_level < 1) max_level = 1;
     if (max_level > 6) max_level = 6;
+    auto cancelled = [&] { return cancel && cancel->load(); };
+    auto report = [&](float f) { if (progress) progress->store(f); };
 
     // 1. Build an index of real pointer slots: (value -> slot addr). We only
     //    keep values that actually point into a committed region, so the index
@@ -728,17 +1062,27 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
     idx.reserve(1 << 20);
 
     std::vector<uint8_t> buf;
+    // Building the pointer index is the long part of the scan: report 0..70%
+    // across it so the UI can show real progress instead of freezing.
+    size_t regTotal = 0, regDone = 0;
+    for (const auto& r : regs_all) if (is_readable(r.protect)) regTotal += r.size;
+    if (!regTotal) regTotal = 1;
+
     for (const auto& r : regs_all) {
         if (!is_readable(r.protect)) continue;
+        if (cancelled()) return chains;
         const size_t CHUNK = 4u << 20;
         for (size_t off = 0; off < r.size; off += CHUNK) {
+            if (cancelled()) return chains;
             size_t len = r.size - off;
             if (len > CHUNK) len = CHUNK;
             if (len < 8) break;
             buf.resize(len);
             SIZE_T got = 0;
-            if (!ReadProcessMemory(h_, (LPCVOID)(r.base + off), buf.data(), len, &got) || got < 8)
+            if (!ReadProcessMemory(h_, (LPCVOID)(r.base + off), buf.data(), len, &got) || got < 8) {
+                regDone += len;
                 continue;
+            }
             size_t n = (size_t)got;
             for (size_t o = 0; o + 8 <= n; o += 8) {
                 uintptr_t v = *(uintptr_t*)(buf.data() + o);
@@ -746,12 +1090,17 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
                     idx.push_back({v, r.base + off + o});
                 if (idx.size() >= kIdxCap) break;
             }
+            regDone += len;
+            report(0.70f * (float)((double)regDone / (double)regTotal));
             if (idx.size() >= kIdxCap) break;
         }
         if (idx.size() >= kIdxCap) break;
     }
+    if (cancelled()) return chains;
+    report(0.75f);
     std::sort(idx.begin(), idx.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
+    report(0.80f);
 
     auto modules_now = modules();
     auto in_module = [&](uintptr_t addr, std::wstring& name, size_t& moff) -> bool {
@@ -772,8 +1121,11 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
     std::vector<uintptr_t> frontier{target};
 
     for (int depth = 1; depth <= max_level && chains.size() < (size_t)max_results; ++depth) {
+        if (cancelled()) break;
+        report(0.80f + 0.20f * ((float)depth / (float)max_level));
         std::vector<uintptr_t> next;
         for (uintptr_t node : frontier) {
+            if (cancelled()) break;
             uintptr_t lo = (node > (uintptr_t)max_offset) ? node - (uintptr_t)max_offset : kLo;
             auto it = std::lower_bound(
                 idx.begin(), idx.end(), std::make_pair((uintptr_t)lo, (uintptr_t)0),
@@ -810,23 +1162,39 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
         frontier.swap(next);
         if (frontier.empty()) break;
     }
+    report(1.0f);
     return chains;
 }
 
 uintptr_t Target::resolve_chain(const PtrChain& c) const {
-    if (!h_ || c.offsets.empty()) return 0;
+    if (!h_ || c.module.empty() || c.offsets.empty() || c.offsets.size() > 16) return 0;
+    BOOL wow64 = FALSE;
+    if (!IsWow64Process(h_, &wow64)) return 0;
+    const size_t width = wow64 ? 4 : 8;
     uintptr_t base = 0;
-    for (const auto& m : modules())
-        if (m.name == c.module) { base = m.base; break; }
-    if (!base) return 0;
-    uintptr_t p = 0;
-    if (!read(base + c.module_offset, &p, 8)) return 0;
-    p += (uintptr_t)c.offsets[0];
-    for (size_t i = 1; i < c.offsets.size(); ++i) {
-        if (!read(p, &p, 8)) return 0;
-        p += (uintptr_t)c.offsets[i];
+    for (const auto& m : modules()) {
+        if (_wcsicmp(m.name.c_str(), c.module.c_str()) != 0) continue;
+        if (m.size < width || c.module_offset > m.size - width) return 0;
+        base = m.base;
+        break;
     }
-    return p;
+    if (!base) return 0;
+    if (c.module_offset > UINTPTR_MAX - base) return 0;
+    uintptr_t cursor = base + c.module_offset;
+    for (int64_t off : c.offsets) {
+        uint64_t p = 0;
+        if (!read(cursor, &p, width) || !p || p > UINTPTR_MAX) return 0;
+        uint64_t magnitude = off < 0 ? 0ull - (uint64_t)off : (uint64_t)off;
+        if (off < 0) {
+            if (magnitude >= p) return 0;
+            cursor = (uintptr_t)(p - magnitude);
+        } else {
+            if (magnitude > UINTPTR_MAX - p) return 0;
+            cursor = (uintptr_t)(p + magnitude);
+        }
+    }
+    uint8_t probe;
+    return read(cursor, &probe, 1) ? cursor : 0;
 }
 
 // ── DebugWatch: find what writes/accesses an address ────────────────────────────────────────────────

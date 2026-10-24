@@ -51,6 +51,7 @@ int main(void) {
     if (want("lua_reload"))      { printf("\n[lua_reload]\n");     run_lua_reload_tests(); }
     if (want("profiler"))        { printf("\n[profiler]\n");       run_profiler_tests(); }
     if (want("arch"))            { printf("\n[arch]\n");           run_arch_tests(); }
+    if (want("asm"))             { printf("\n[asm]\n");            run_asm_tests(); }
 
     printf("\n------------------------------------\n");
     printf(" %d checks, %d failed\n", g_checks_run, g_checks_failed);

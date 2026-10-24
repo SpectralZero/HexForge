@@ -52,6 +52,7 @@ void run_crash_tests(void);
 void run_lua_reload_tests(void);
 void run_profiler_tests(void);
 void run_arch_tests(void);
+void run_asm_tests(void);
 
 #ifdef __cplusplus
 }

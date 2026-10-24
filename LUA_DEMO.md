@@ -66,6 +66,19 @@ umf.nop(addr, len)            -> fill len bytes with 0x90 (NOP)
 umf.hook(addr, function(a,b,c,d) ... end)   -- intercept a function
 umf.call_original(a,b,c,d)                  -- call the original from inside a hook
 
+-- code caves / assembling / detours  (NEW)
+umf.alloc(size [, nearAddr])  -> address of a fresh RWX, NOP-filled block.
+                                 Pass nearAddr to keep it within +-2GB of a
+                                 patch site so a 5-byte jmp can reach it.
+umf.free(addr)                -> release a block from umf.alloc
+umf.assemble(text [, atAddr]) -> machine-code string for one or more
+                                 newline-separated instructions, or nil+error.
+                                 Pass atAddr: jmp/call are address-relative.
+umf.detour(at, dest)          -> write a jump at `at` to `dest`; returns the
+                                 ORIGINAL bytes (keep them to undo). Uses a
+                                 5-byte E9, or a 14-byte FF/25 if dest is far.
+umf.protect(addr, size)       -> make a range RWX; returns the old flags
+
 -- misc
 umf.log(text)                 -- prints to the Runtime log stream
 ```
@@ -198,11 +211,70 @@ what a game function does and tweak it without breaking it.
 Scanner (find value)
    └─ Find Writes (catch the instruction)
          └─ Disasm (read bytes, make an AOB signature, test NOP + Revert)
-               └─ Runtime/Lua (umf.aob + umf.nop / umf.hook to script it for keeps)
+               ├─ Auto Asm tab  (right-click -> "Create code cave here")  ← no code
+               └─ Runtime/Lua   (umf.aob + umf.alloc/assemble/detour)     ← scripted
 ```
 
 Prototype in the tabs, then "graduate" the finding into a Lua script that is
 reload-safe and shareable as a mod.
+
+---
+
+## 10a. Demo 7 — Code cave (the auto-assembler, in Lua) ⭐⭐
+
+NOP-ing an instruction *removes* game logic. A **code cave** *replaces* it: you
+allocate your own memory, run whatever you want there, then jump back. That is
+how professional trainers do "all weapons", "unlimited X" and "one-hit kill".
+
+> Prefer the **Auto Asm tab** for this (it does the same thing with no code, and
+> its Disable restores everything). Use Lua when you want it inside a mod script.
+
+```lua
+-- 1. find the instruction that writes the value (Find Writes -> "Make AOB")
+local site = umf.aob("29 41 ?? 48 8B")
+if not site then umf.log("pattern not found"); return end
+
+-- 2. len MUST cover WHOLE instructions and be >= 5 (the jmp needs 5 bytes).
+--    Read it off the Disasm tab. Too small = you split an instruction and the
+--    game crashes. The Auto Asm tab computes this for you.
+local len  = 8
+local orig = umf.read_bytes(site, len)   -- the REAL bytes, never retyped by hand
+if not orig then umf.log("cannot read the site"); return end
+
+-- 3. a cave close enough for a 5-byte jmp
+local cave = umf.alloc(256, site)
+if not cave then umf.log("alloc failed"); return end
+if cave - (site + 5) > 0x7FFFFFFF or (site + 5) - cave > 0x7FFFFFFF then
+  umf.log("cave too far for a 5-byte jmp"); umf.free(cave); return
+end
+
+-- 4. cave = [your logic][original instructions][jmp back to site+len]
+local body, err = umf.assemble("mov dword ptr [rcx+14], 999", cave)
+if not body then umf.log("asm error: " .. err); return end
+local tail = cave + #body + #orig
+local back = umf.assemble(string.format("jmp 0x%X", site + len), tail)
+umf.write_bytes(cave, body .. orig)
+umf.write_bytes(tail, back)
+
+-- 5. redirect the game, then pad the remainder of the overwritten instruction
+umf.detour(site, cave)
+if len > 5 then umf.nop(site + 5, len - 5) end
+
+umf.log(string.format("cave %X at %X (%d bytes)", cave, site, len))
+-- to undo:  umf.write_bytes(site, orig); umf.free(cave)
+```
+
+Three rules that make caves reliable:
+1. **Keep the original instructions** (the copied `orig` bytes) unless you deliberately
+   want to remove them — otherwise you break whatever else that code did.
+2. **Patch whole instructions, at least 5 bytes.** The jump needs 5. If the
+   instruction is shorter, include the next one(s); if it is longer, `nop` the
+   remainder and return to `site + len`. Getting this wrong is the #1 cause of a
+   crash-on-trigger. (Auto Asm's "Create code cave here" does the arithmetic.)
+3. **Don't copy a relative `jmp`/`call`/`jcc` into the cave.** Its `rel32` is
+   relative to its original address, so it will point somewhere wrong once moved.
+   Pick a patch site made of non-relative instructions, or re-write the branch
+   with an absolute target inside the cave.
 
 ---
 
@@ -235,7 +307,21 @@ simple offline game or app to attach to (e.g. a single-player game). Run Hexforg
 
 ### A. Engine self-test (automatic, no game needed)
 1. Build, then run `build\Debug\umf_test.exe`.
-   - **Expect:** the last line says `399 checks, 0 failed`.
+   - **Expect:** the last line says `546 checks, 0 failed` (current checkpoint).
+   - This now includes an **x64 assembler suite**: every encoding is decoded back
+     with Zydis and compared, and several snippets are *executed* in RWX memory
+     to prove the bytes are real, working code — including `shl`/`imul`/`idiv`/
+     `cmov` and a `pushad`/`popad` register-preservation test.
+1b. Run the tool's own self-test (no game needed, writes a report file):
+   ```
+   build\Debug\hexforge_tool.exe --selftest
+   type build\Debug\hexforge-selftest.txt
+   ```
+   - **Expect:** 101 lines all `[ ok ]` and `0 failed`. It allocates a scratch page,
+     detours it into a code cave, checks the emitted bytes, then Disables and
+     verifies the original bytes came back and the cave was freed. It also covers
+     relocation safety and the full `kind=2` trainer-export path
+     (serialize → parse → arm → disarm).
 
 ### B. Attach + value cheat (Scanner)
 2. Left panel → type the game name → click it → **Attach**.
@@ -273,6 +359,64 @@ simple offline game or app to attach to (e.g. a single-player game). Run Hexforg
 14. Click **Disasm** on a hit row → right-click the highlighted instruction → **NOP this instruction**.
     - **Expect:** it appears under **Patches**; ammo stops going down for **all** weapons. Click **Revert** to undo.
 
+### F2. Auto Assembler — code cave (the new pro feature)
+14a. Still in **Disasm** on that instruction: right-click → **Create code cave here**.
+    - **Expect:** the view jumps to the new **Auto Asm** tab, pre-filled with a
+      complete script: `alloc(newmem, 256, "game.exe"+OFFSET)`, a `newmem:` block
+      containing your original instruction, the `jmp newmem` at the patch site,
+      and `returnhere:`. Any leftover bytes are already `nop`-padded.
+    - If the region held a relative `jmp`/`call`, it is re-emitted as
+      `call 0x<absolute>  // was ... (relocated)` — copying those bytes verbatim
+      would have jumped to the wrong place. A RIP-relative operand is flagged
+      `// UNSAFE TO MOVE` instead; don't enable that one blindly.
+14b. Click **Check (no writes)**.
+    - **Expect:** green `check passed - script assembles cleanly (nothing written)`
+      and a list of what it *would* do. The game is untouched at this point.
+14c. Edit the `newmem:` block to do something, e.g. force the value instead of
+     decrementing it — replace the original-instruction line with
+     `mov [rcx+14], 999` (use the register/offset your instruction actually used),
+     then **Enable (apply)**.
+    - **Expect:** `enabled: cave ...`, a toast, and the script listed under
+      **Active scripts** with its cave/patch counts. In-game the behaviour changes
+      for **every** weapon/entity that runs that code.
+    - For anything more than a single store, wrap your logic in `pushad` / `popad`
+      so you can't clobber a register the game still needs.
+14d. Click **Disable** on that row.
+    - **Expect:** the row disappears and the game behaves normally again (original
+      bytes restored, cave freed). Nothing should crash.
+14e. Try a deliberately broken line (e.g. `mov qqq, 1`) and **Check**.
+    - **Expect:** a red error naming the problem **and the source line number** —
+      and nothing written to the game.
+
+### F3. Ship the cave as a trainer (the full pipeline)
+14f. With a working script in **Auto Asm**, click **Add to Trainer**.
+    - **Expect:** jumps to the **Trainer** tab with a new row tagged `script`
+      (purple) and state `off`.
+14g. Tick **Freeze** on that row, then assign a hotkey (F1–F12).
+    - **Expect:** state flips to `ON`, the cheat takes effect, and the hotkey
+      toggles it while you're in-game.
+14h. **Save** the table, then **Export Trainer (.exe)** and run the exported file
+     on its own (no Hexforge).
+    - **Expect:** the standalone trainer attaches, and ticking the cheat applies
+      the whole code cave by itself. This is the end of the pipeline:
+      **Find Writes → Disasm → Auto Asm → Trainer → Export.**
+14i. Close the game and restart it while the exported trainer stays open.
+    - **Expect:** it shows `waiting for ... to start`, re-attaches, and a ticked
+      cheat **re-applies** itself to the new process.
+
+### F4. Ship a pointer-chain value cheat
+14j. In **Pointer Scan**, choose the value type and click **Add to Trainer** on a
+     resolving path. Set its value, freeze mode and hotkey in the Trainer tab.
+     The `i` popup shows the saved module/root/hops; the address is resolved live.
+14k. Save/export the table, then restart the same game version with the
+     standalone trainer open. A valid path re-resolves; an unavailable path shows
+     `paused` and does not write to its old address. A ticked freeze resumes when
+     the path becomes valid again.
+
+Green means readable memory, not proof of the intended object. Validate paths
+against a fresh known value after restarting. See `TEST_REPORT.md` Phases 29-30
+for the full new checkpoint matrix.
+
 ### G. Trainer + export
 15. Right-click a result → **Add to Trainer** → **Trainer** tab. Set **Value**, **Mode** (Toggle), tick **Freeze** or assign a **Hotkey (F1)**.
     - **Expect:** Freeze/hotkey changes the value live in-game.
@@ -300,6 +444,9 @@ simple offline game or app to attach to (e.g. a single-player game). Run Hexforg
     - **Expect:** ammo changes (Lua wrote it from inside the game).
 25. **Quick hook**: paste a function address, set **returns = 0**, **Install hook** (or run the god-mode snippet).
     - **Expect:** "hook installed" in the response; the hooked behaviour changes (e.g. no damage). Click **Hooks** to list it.
+26. Snippet **"Code cave (alloc + assemble + detour)"** → **Load snippet** → replace the
+    AOB with your real signature from **Find Writes → Make AOB** → **Run Lua**.
+    - **Expect:** the Runtime log prints `cave XXXX installed at YYYY`, and the
+      cheat takes effect. This is the scripted twin of the Auto Asm tab.
 
-If every step behaves as described, the whole tool — scanner, trainer, exported trainer, debugger features, and the Lua engine — is working end to end.
-
+If every step behaves as described, the whole tool — scanner, trainer, exported trainer, debugger features, the auto assembler, and the Lua engine — is working end to end.

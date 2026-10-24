@@ -48,6 +48,11 @@ bool is_elevated();
 std::wstring runtime_dll_path();                 // umf_runtime.dll next to this exe
 bool inject_dll(uint32_t pid, const std::wstring& dll, std::string& err);
 
+// Self-test hook: runs the AVX2 scan fast path and the scalar reference over the
+// same synthetic memory and requires identical results. Exposed so the tool's
+// --selftest can prove the hand-written SIMD path never changes an outcome.
+bool scan_paths_agree(std::string& detail);
+
 // A static pointer path: module+module_offset -> +off0 -> +off1 ... -> target.
 // Resolving: p = *(module_base + module_offset); p += off[0]; p = *p; ...
 struct PtrChain {
@@ -64,6 +69,7 @@ public:
     bool attach(uint32_t pid, std::string& err);
     void detach();
     bool attached() const { return h_ != nullptr; }
+    bool alive() const;
     uint32_t pid() const { return pid_; }
 
     std::vector<ModuleEntry> modules() const;
@@ -71,6 +77,17 @@ public:
 
     bool read(uintptr_t addr, void* out, size_t n) const;
     bool write(uintptr_t addr, const void* in, size_t n) const;
+
+    // True when the target is a 32-bit (WOW64) process. Code-writing features
+    // (auto assembler) emit x64 and must refuse these targets.
+    bool is_32bit() const;
+
+    // Allocate memory in the target. `alloc_exec` prefers a block within +-2GB
+    // of `prefer` so a 5-byte E9 detour can reach it (prefer=0 = anywhere); the
+    // pages are RWX for code caves. Returns 0 on failure. `free_exec` releases it.
+    uintptr_t alloc_exec(uintptr_t prefer, size_t size);
+    bool free_exec(uintptr_t addr);
+    uintptr_t module_base(const std::wstring& name) const;
 
     // Scanner
     // Scanner. `cancel`/`progress` are optional: a worker thread sets *cancel
@@ -102,6 +119,14 @@ public:
     uintptr_t aob_find_first(const std::vector<uint8_t>& pattern, const std::vector<bool>& mask,
                              bool writable_only) const;
 
+    // Locate a *code* patch site. Unlike aob_find_first this only searches
+    // executable memory and requires the pattern to match exactly once, so a
+    // wrong or too-generic signature can't silently resolve to some unrelated
+    // address and get NOP'd (which crashes the target). Returns 0 and fills
+    // `err` with the reason on failure.
+    uintptr_t aob_find_code_site(const std::vector<uint8_t>& pattern,
+                                 const std::vector<bool>& mask, std::string& err) const;
+
     // Parsed export of a loaded module (for the Modules tab / hook targets).
     struct ExportEntry { std::string name; uintptr_t addr; uint32_t rva; };
     std::vector<ExportEntry> module_exports(uintptr_t module_base) const;
@@ -112,12 +137,18 @@ public:
     // Thread-safe result access (scans run on a worker thread).
     size_t result_count() const;
     std::vector<uintptr_t> results_snapshot(size_t max) const;
+    // A window into the result set, so the UI can page through a big scan
+    // instead of silently showing only the first few hundred hits.
+    std::vector<uintptr_t> results_page(size_t offset, size_t count) const;
 
     // Static pointer scan: find chains of pointers (with small offsets) that
     // resolve to `target`. Depth `max_level`, per-hop offset limit
     // `max_offset`. Returns up to `max_results` chains rooted in a module.
+    // Runs on a worker thread: pass `cancel`/`progress` to keep the UI alive.
     std::vector<PtrChain> pointer_scan(uintptr_t target, int max_level,
-                                       int64_t max_offset, int max_results);
+                                       int64_t max_offset, int max_results,
+                                       std::atomic<bool>* cancel = nullptr,
+                                       std::atomic<float>* progress = nullptr);
 
     // Resolve a static pointer chain to its final address (0 if it breaks).
     uintptr_t resolve_chain(const PtrChain& c) const;
