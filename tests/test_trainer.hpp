@@ -11,3 +11,6 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
 // Phase E struct header generator gate (tests/test_struct_codegen.cpp).
 void test_struct_codegen(const std::wstring& directory,
                          const std::function<void(bool, const std::string&)>& check);
+
+// Phase E module+RVA annotation store (tests/test_xref_index.cpp).
+void test_xref_index(const std::function<void(bool, const std::string&)>& check);

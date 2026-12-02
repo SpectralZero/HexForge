@@ -315,6 +315,7 @@ int main() {
         else {
             test_trainer(target, directory.substr(0, slash + 1), check);
             test_struct_codegen(directory.substr(0, slash + 1), check);
+            test_xref_index(check);
             test_backend(check);
             test_debug_controller(check);
             test_debugger_native(check);

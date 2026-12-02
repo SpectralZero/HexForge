@@ -206,11 +206,13 @@ add_executable(hexforge_tool WIN32
     tool/debug_controller.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
+    tool/xref_index.cpp
     tests/test_trainer.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
     tests/test_struct_codegen.cpp
+    tests/test_xref_index.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
     tool/patch_admission.cpp
@@ -238,6 +240,7 @@ add_executable(hexforge_trainer WIN32
     tool/debug_controller.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
+    tool/xref_index.cpp
     tool/autoasm.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
@@ -263,8 +266,10 @@ add_executable(hexforge_data_test
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
     tests/test_struct_codegen.cpp
+    tests/test_xref_index.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
+    tool/xref_index.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
@@ -314,6 +319,7 @@ add_executable(hexforge_injection_test
     tool/autoasm.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
+    tool/xref_index.cpp
     src/mem/umf_asm.c
 )
 target_include_directories(hexforge_injection_test PRIVATE include)

@@ -10,6 +10,7 @@
 #include "trainer.hpp"
 #include "autoasm.hpp"
 #include "struct_codegen.hpp"
+#include "xref_index.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -483,6 +484,14 @@ struct App {
     int structEditType = -1;
     uint32_t structEditPid = 0;
     char structEditBuf[128] = "";
+
+    // Module+RVA annotations (labels/comments). Persisted per target executable
+    // name so a layout of one game does not leak into another.
+    hx::XrefStore xrefs;
+    std::vector<std::wstring> xrefStale;   // modules whose recorded build differs
+    bool xrefLoaded = false;
+    bool xrefAutoLoad = false;   // attach happened; load on next Disasm frame
+    char xrefText[hx::XrefStore::kMaxText + 1] = "";
 
 
     // modules: selected module + its exports
@@ -1094,6 +1103,11 @@ static void drawTargets(App& app) {
             app.attachedName = app.selectedName;
             app.modules = app.target.modules();
             app.regions = app.target.regions();
+            // Annotations are per-target and keyed by module+RVA. Loading needs
+            // the module list, and the helper is defined below, so mark it for
+            // the Disasm tab to load on its next frame.
+            app.xrefLoaded = false;
+            app.xrefAutoLoad = true;
             // Any code patch from a previous process is gone with it: drop the
             // stale undo state so ticked cheats re-arm against this process.
             hx::reset_code_cheat_state(app.cheats);
@@ -2099,6 +2113,103 @@ static void disassemble_at(App& app, uintptr_t a) {
 
 static std::string addr_to_module(App& app, uintptr_t a);   // defined below
 
+// ── module+RVA annotations ───────────────────────────────────────────────────
+// Keyed by module name and RVA so they survive ASLR. Each module's build stamp is
+// recorded so a different build of the same module is reported as stale instead
+// of silently pointing at whichever code now lives at that offset.
+static std::wstring xref_file(const App& app) {
+    std::string name = "hexforge_xrefs";
+    if (!app.attachedName.empty()) {
+        for (char c : app.attachedName) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            name.push_back(ok ? c : '_');
+        }
+    }
+    return exe_dir() + widen(name + ".hxx");
+}
+
+// Read the PE headers of a loaded module to identify its build. Best effort:
+// an unreadable header yields an unknown stamp, which is never claimed stale.
+static hx::XrefBuildStamp module_stamp(const hx::Target& target, const hx::ModuleEntry& m) {
+    hx::XrefBuildStamp stamp;
+    uint8_t dos[64] = {};
+    if (!target.read(m.base, dos, sizeof(dos))) return stamp;
+    uint32_t lfanew = 0;
+    memcpy(&lfanew, dos + 0x3C, 4);
+    if (lfanew < 0x40 || lfanew > 0x1000) return stamp;
+    uint8_t nt[264] = {};
+    if (!target.read(m.base + lfanew, nt, sizeof(nt))) return stamp;
+    if (memcmp(nt, "PE\0\0", 4) != 0) return stamp;
+    // TimeDateStamp is at nt+8; OptionalHeader starts at nt+24, CheckSum at
+    // optional+64, SizeOfImage at optional+56.
+    memcpy(&stamp.timestamp, nt + 8, 4);
+    memcpy(&stamp.checksum, nt + 24 + 64, 4);
+    memcpy(&stamp.imageSize, nt + 24 + 56, 4);
+    stamp.known = true;
+    return stamp;
+}
+
+// Returns the module containing `address`, its current stamp, and the RVA.
+static const hx::ModuleEntry* module_of(const App& app, uintptr_t address, uint32_t& rva) {
+    for (const auto& m : app.modules) {
+        if (address >= m.base && address - m.base < m.size) {
+            rva = static_cast<uint32_t>(address - m.base);
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+static void xref_load(App& app) {
+    std::string bytes;
+    const std::wstring path = xref_file(app);
+    if (!hx::read_file(path, hx::XrefStore::kMaxFileBytes, bytes, nullptr)) {
+        app.xrefs.clear();
+        app.xrefStale.clear();
+        app.xrefLoaded = true;
+        return;
+    }
+    hx::XrefStore loaded;
+    std::string error;
+    if (!hx::XrefStore::parse(bytes, loaded, &error)) {
+        app.addlog("annotations not loaded (" + error + "); file left untouched");
+        app.xrefs.clear();
+        app.xrefStale.clear();
+        app.xrefLoaded = true;
+        return;
+    }
+    app.xrefs = std::move(loaded);
+    // Record the live build stamps so a later save keeps them, then report any
+    // module whose recorded build differs from what is loaded now.
+    std::map<std::wstring, hx::XrefBuildStamp> live;
+    for (const auto& m : app.modules) {
+        std::wstring key = m.name;
+        for (wchar_t& c : key) c = (wchar_t)towlower(c);
+        live[key] = module_stamp(app.target, m);
+    }
+    app.xrefStale = app.xrefs.stale_modules(live);
+    app.xrefLoaded = true;
+    app.addlog("annotations loaded: " + std::to_string(app.xrefs.entry_count()) + " entries" +
+               (app.xrefStale.empty() ? std::string() : ", " +
+                std::to_string(app.xrefStale.size()) + " module(s) are a different build"));
+}
+
+static void xref_save(App& app) {
+    // Refresh the stamp of every module we have annotations for, using the live
+    // image, so a save always describes the build the annotations were made on.
+    for (const auto& m : app.modules) {
+        if (app.xrefs.entries_for(m.name).empty()) continue;
+        app.xrefs.set_module(m.name, module_stamp(app.target, m), nullptr);
+    }
+    std::string error;
+    if (!hx::save_file(xref_file(app), app.xrefs.serialize(), &error)) {
+        app.addlog("annotations not saved: " + error);
+        return;
+    }
+    app.addlog("annotations saved: " + std::to_string(app.xrefs.entry_count()) + " entries");
+}
+
 // Re-express the instructions in [addr, addr+len) as lines that are safe to
 // execute from a code cave.
 //
@@ -2211,6 +2322,10 @@ static std::string relocate_block(uintptr_t addr, const uint8_t* code, int len,
 
 static void drawDisasm(App& app) {
     bool attached = app.target.attached();
+    if (attached && app.xrefAutoLoad && !app.xrefLoaded) {
+        app.xrefAutoLoad = false;
+        xref_load(app);
+    }
     ImGui::SetNextItemWidth(200);
     ImGui::InputText("##daddr", app.disasmAddr, sizeof(app.disasmAddr));
     bool addrActive = ImGui::IsItemActive();
@@ -2229,6 +2344,67 @@ static void drawDisasm(App& app) {
     if (!attached) ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("click a jump/call target to follow; right-click to NOP / copy");
+
+    // ── annotations for the current address (module + RVA, survives ASLR) ──
+    if (attached) {
+        const uintptr_t here = (uintptr_t)strtoull(app.disasmAddr, nullptr, 16);
+        uint32_t rva = 0;
+        const hx::ModuleEntry* mod = here ? module_of(app, here, rva) : nullptr;
+        ImGui::SetNextItemWidth(260);
+        ImGui::InputTextWithHint("##xrtext", "label / note for this address", app.xrefText,
+                                 sizeof(app.xrefText));
+        ImGui::SameLine();
+        if (!mod) ImGui::BeginDisabled();
+        if (ImGui::Button("Set label")) {
+            std::string error;
+            const auto why = app.xrefs.set(mod->name, rva, hx::XrefKind::Label, app.xrefText, &error);
+            if (why == hx::XrefRefusal::None) {
+                app.xrefs.set_module(mod->name, module_stamp(app.target, *mod), nullptr);
+                xref_save(app);
+            } else {
+                app.addlog(std::string("label refused: ") + error);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Set note")) {
+            std::string error;
+            const auto why = app.xrefs.set(mod->name, rva, hx::XrefKind::Comment, app.xrefText, &error);
+            if (why == hx::XrefRefusal::None) {
+                app.xrefs.set_module(mod->name, module_stamp(app.target, *mod), nullptr);
+                xref_save(app);
+            } else {
+                app.addlog(std::string("note refused: ") + error);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) {
+            if (app.xrefs.erase(mod->name, rva, hx::XrefKind::Label) |
+                app.xrefs.erase(mod->name, rva, hx::XrefKind::Comment))
+                xref_save(app);
+        }
+        if (!mod) ImGui::EndDisabled();
+        if (ImGui::IsItemHovered() && !mod)
+            ImGui::SetTooltip("The address is not inside a loaded module, so it cannot be\n"
+                              "keyed by module+RVA and would not survive ASLR.");
+        if (mod) {
+            const hx::XrefEntry* label = app.xrefs.find(mod->name, rva, hx::XrefKind::Label);
+            const hx::XrefEntry* note = app.xrefs.find(mod->name, rva, hx::XrefKind::Comment);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s+%X  %s%s%s", w2u(mod->name).c_str(), rva,
+                                label ? label->text.c_str() : "",
+                                label && note ? "  // " : "", note ? note->text.c_str() : "");
+        }
+        if (!app.xrefStale.empty()) {
+            std::string names;
+            for (size_t i = 0; i < app.xrefStale.size() && i < 4; ++i) {
+                if (i) names += ", ";
+                names += w2u(app.xrefStale[i]);
+            }
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+                               "annotations for %s were made on a different build of that module",
+                               names.c_str());
+        }
+    }
 
     // Auto-disassemble when the address was set elsewhere (navigation), but not
     // while the user is typing in the box.
@@ -2266,6 +2442,19 @@ static void drawDisasm(App& app) {
         uintptr_t tgt = app.disasmTarget[i];
         if (ImGui::Selectable(app.disasmLines[i].c_str(), false, ImGuiSelectableFlags_AllowDoubleClick))
             if (tgt && ImGui::IsMouseDoubleClicked(0)) follow = tgt;
+        // Inline annotation for this instruction, if one is recorded for its
+        // module+RVA. Cheap: a single map lookup per visible row.
+        uint32_t rowRva = 0;
+        if (const hx::ModuleEntry* rowMod = module_of(app, ia, rowRva)) {
+            if (const hx::XrefEntry* label = app.xrefs.find(rowMod->name, rowRva, hx::XrefKind::Label)) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.55f, 1), "%s", label->text.c_str());
+            }
+            if (const hx::XrefEntry* note = app.xrefs.find(rowMod->name, rowRva, hx::XrefKind::Comment)) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("// %s", note->text.c_str());
+            }
+        }
         if (tgt) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "-> %llX", (unsigned long long)tgt);

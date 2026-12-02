@@ -1890,3 +1890,70 @@ Data suite **2158/0** (was 2135; +23 runnable + the compiled asserts), controlle
 
 XREFs persisted by module+RVA, and wider verified relocation forms. The struct
 codegen half of the gate is met.
+
+---
+
+## C.36 Phase E (second slice): XREFs persist by module+RVA with build isolation
+
+Completes the other half of E's gate: "XREFs persist by module+RVA across
+restarts" plus the "ASLR/build isolation" requirement.
+
+### Store (`tool/xref_index.{hpp,cpp}`)
+
+Pure, like the codegen: no target handle, no I/O, so persistence and refusal are
+testable without a live process.
+
+- **Key is `(module name, RVA)`**, never an absolute address. The same annotation
+  therefore resolves after ASLR moves the module. Names are normalised
+  case-insensitively.
+- One **label** and one **comment** per address; setting the same kind again is an
+  edit, not a duplicate.
+- **Build stamp per module** (`TimeDateStamp`, `CheckSum`, `SizeOfImage`).
+  `stale_modules(live)` returns modules whose recorded stamp differs from the
+  loaded image — a rebuilt module is reported, an identical one is not, a module
+  that is not loaded is *absent* (not claimed stale), and an unknown stamp is
+  never claimed stale because a difference cannot be proven.
+- Refusals: empty/invalid module name (including the `|` separator or control
+  characters), empty text, text over 512 bytes, text containing a newline,
+  invalid RVA. A refused write changes nothing.
+- File format `HEXXREF1` with `@|name|known|timestamp|checksum|size` module
+  headers and `L|rva|text` / `C|rva|text` rows. Text is the remainder of the line
+  so it may itself contain `|`. Serialisation is byte-stable (modules are a
+  `std::map` on the normalised name, entries on RVA), which is what makes the
+  golden-style round-trip assertion meaningful.
+- `parse` stages into a fresh store and only commits on full success, so a
+  malformed file imports nothing.
+
+### UI
+
+- The Disasm tab gains a label/note field: **Set label**, **Set note**, **Clear**
+  for the current address, showing `module+RVA  label  // note`. Disabled when
+  the address is not inside a loaded module, with a tooltip explaining that an
+  address outside any module cannot be keyed by RVA and would not survive ASLR.
+- Labels and notes are rendered inline on every disassembly row (green label,
+  dimmed `// note`), one map lookup per visible row.
+- Annotations load on the first Disasm frame after attach and save on every edit
+  to `hexforge_xrefs_<exe>.hxx` beside the executable, so a layout for one game
+  does not leak into another.
+- If a module's recorded build differs from the loaded one, the tab shows an
+  amber "annotations for X were made on a different build" line instead of
+  presenting the labels as current.
+
+### Tests (24 checks in the data suite)
+
+ASLR independence, case-insensitive lookup, per-module separation, replace vs
+duplicate, independent label/comment, erase-one-kind, every refusal, refused
+writes change nothing, exact round trip, byte-stable re-serialisation, text
+containing `|`, stale detection (rebuilt yes / unchanged no / absent no / unknown
+no), every malformed file refused with nothing imported, ascending-RVA order.
+
+### Gates
+
+Data suite **2182/0** on clean runs (2182 → two clean runs, one 4-failure run from
+the documented detach-window flake: `exit=0x80000004`, unrelated to this change),
+controller 402/0, injection 151/0, engine 588/0, full Debug build clean.
+
+### E remaining
+
+Wider verified relocation forms (admission matrix extension). Both codegen and
+XREF gates are now met.
