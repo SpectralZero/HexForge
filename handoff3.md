@@ -28,7 +28,7 @@ What works (FRESH, 2026-12-02): the whole Debug build compiles (14 targets,
 exit 0); the synthetic debugger-controller suite passes 402/0; the read-only patch
 admission suite passes 432/0; the model-only injection suite passes 151/0; the
 engine suite passes 569/0 and the encoder suite passes 168/0. The data suite's
-**model** checks are green (2158/0 on runs where the native cycles pass), and A3
+**model** checks are green (2182/0 on runs where the native cycles pass), and A3
 publication is covered on both a sealed-PE model and the owned native fixture.
 
 What does **not** work reliably (FRESH): one narrow class, reachable only through
@@ -49,7 +49,7 @@ under contention, because its native cycles include Find Writes. See appendix C
 §C.20–C.24; §C.24 states the load range explicitly.
 
 Not verified at all on 2026-12-01 (STALE): the encoder suite (168) and the
-elevated GUI `--selftest` (1,245). The engine (569) and full data (2158/0) numbers
+elevated GUI `--selftest` (1,245). The engine (569) and full data (2182/0) numbers
 are now FRESH. Treat the GUI number as historical.
 
 The single most important thing to know before touching anything: **the debugger
@@ -998,11 +998,11 @@ These were STALE/UNKNOWN in §8.3; they were run on the current tree.
 | Injection (fake ops) | `build\Debug\hexforge_injection_test.exe` | 0 | **151 checks, 0 failed** | 2026-12-02 |
 | Data, controller slice | `$env:HX_DATA_TEST_ONLY='controller'` | 0 | **402 checks, 0 failed** | 2026-12-02 |
 | Native debugger + admitted publication | `build\Debug\hexforge_debugger_native_test.exe` | 0 on clean runs | **872 checks, 0 failed** on clean runs; **intermittent** failures below | 2026-12-02 |
-| Full headless data/backend | `build\Debug\hexforge_data_test.exe` | 0 on clean runs | **2158 checks, 0 failed**; intermittently aborts with the native flake | 2026-12-02 |
+| Full headless data/backend | `build\Debug\hexforge_data_test.exe` | 0 on clean runs | **2182 checks, 0 failed**; intermittently aborts with the native flake | 2026-12-02 |
 
 | Scan benchmark (B4) | `build\Debug\hexforge_scan_bench.exe` | 0 | equivalence PASS; see §10 B4 table | 2026-12-02 |
 The full data suite is **no longer 716 checks**. Its *model* checks are green
-(2158/0 when the native cycles pass), and it required two new pieces of test
+(2182/0 when the native cycles pass), and it required two new pieces of test
 infrastructure, not a weakening of admission:
 
 - `tests/test_completing_debugger.hpp` — a deterministic `DebugOps` model that
@@ -1206,7 +1206,7 @@ A full day of measurement on 2026-12-02 changed the diagnosis. The deep log is
     and rejected: it turns mid-termination churn into release failures and once
     detached with an active DR0. **Do not claim the ≤1/40 bar** — one idle sample
     met it, a loaded sample did not.
-  Controller model **402/0**; native clean run 872/0; data **2158/0** on a clean
+  Controller model **402/0**; native clean run 872/0; data **2182/0** on a clean
   run (A4 identity checks added); injection 151/0; admission 432/0; engine 569/0;
   encoder 168/0. **A3 is closed by feature-scoped certification (§9.8):** every
   non-watchpoint operation is certified; the detach rate applies only to Find
@@ -1313,7 +1313,7 @@ source, and every numeric status is FRESH or STALE per §8.
     sealed two-section image in `test_backend.cpp` now cover apply/publish,
     refused cave init with retained debt, independent backend debt blocking
     Disable, trainer cross-session refusal, NOP refusal, and legacy-grammar
-    refusal. Full headless data suite **2158/0** on a clean run. See §8.4 and
+    refusal. Full headless data suite **2182/0** on a clean run. See §8.4 and
     appendix C §C.17–C.24.
 - **Blocking.** Nothing in A3 blocks the data gate. Phase C (four DR slots) stays
   blocked because it multiplies an unmitigated class. **Not blocked:** A4,
@@ -1353,7 +1353,7 @@ source, and every numeric status is FRESH or STALE per §8.
   post-allocation re-layout that refuses if any span changed. Remaining: manual
   rows. Status: **substantially complete, manual rows open**.
 - **Blocking.** Manual rows need a live environment. The code-level gate is green
-  (data suite 2158/0).
+  (data suite 2182/0).
 - **Done looks like.** A dedicated A4 gate proving each refusal with zero
   mutation, plus closed manual rows.
 
@@ -1467,13 +1467,17 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   unaligned/out-of-order/duplicate layouts with a named reason, and the emitted
   header is compiled into the test binary as the proof
   (`tests/generated/player_sample_golden.h`, byte-compared each run). The Struct
-  tab's **Export C++** writes `hexforge_struct_<Name>.h`. Still absent: XREF
-  persistence by module+RVA and wider verified relocation forms. Status:
-  **partial (codegen half of the gate met)**.
-- **Blocking.** XREF work needs a persistent annotation store; ISA forms need the
-  admission matrix extended.
+  tab's **Export C++** writes `hexforge_struct_<Name>.h`. **XREFs: DONE
+  2026-12-02** — `tool/xref_index.{hpp,cpp}` keys labels/notes by module name +
+  RVA (so they survive ASLR), records each module's build stamp, and reports a
+  rebuilt module as stale rather than trusting it; the Disasm tab sets/clears them
+  for the current address, renders them inline, and saves to
+  `hexforge_xrefs_<exe>.hxx` beside the executable. Both gate clauses are met.
+  Still absent: wider verified relocation forms. Status: **partial (codegen and
+  XREF gates met)**.
+- **Blocking.** Wider ISA forms need the admission matrix extended.
 - **Done looks like.** Emitted C++ compiles and asserts offsets (**done**); XREFs
-  persist by module+RVA across restarts.
+  persist by module+RVA across restarts (**done**).
 
 ### F — Lua workbench and local packaging
 
@@ -1605,7 +1609,7 @@ Non-negotiable, in order:
    mutation, stale-undo cross-owner refusal, and the manual rows.
 4. Re-run the engine suite, encoder suite, full data suite, and GUI `--selftest`
    and replace every STALE number in this document with FRESH evidence. Engine
-   569/0, encoder 168/0, data 2158/0 are FRESH; **GUI `--selftest` is still not
+   569/0, encoder 168/0, data 2182/0 are FRESH; **GUI `--selftest` is still not
    run** (needs an elevated real environment).
 5. Close the manual rows in §17, or explicitly re-label them as still open.
 6. No commit, no phase skip, and no "complete" statement before 2–5.
@@ -1879,7 +1883,7 @@ $pass = 0; 1..20 | ForEach-Object { .\build\Debug\hexforge_debugger_native_test.
    **MOSTLY RESOLVED 2026-12-02 (§8.4).** Engine 569/0, encoder 168/0, patch
    admission 432/0, injection 151/0, data controller slice 402/0, and the model
    slices of the full data suite all pass. Full headless data/backend is
-   **2158/0 on clean runs**, but it also runs the native debugger cycles and
+   **2182/0 on clean runs**, but it also runs the native debugger cycles and
    therefore inherits their intermittency; native plus admitted publication is
    **872/0 on clean runs**, not reliably 20×. Reaching the green model gate
    required a completing `DebugOps` model and a sealed-PE fixture, not weaker
