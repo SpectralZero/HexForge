@@ -258,12 +258,26 @@ bool umf_trampoline_finalize(UmfTrampolineSlot* slot, size_t used_size,
  * ════════════════════════════════════════════════════════════════ */
 
 void umf_trampoline_gc(UmfTrampolinePool* pool) {
-    UmfThreadFreezer freezer;
-    umf_freeze_all_threads(&freezer);
-
     uint64_t now = GetTickCount64();
 
+    /* Order matters: take the pool lock BEFORE freezing any thread.
+     *
+     * The old order froze every thread and then acquired pool->lock. If a
+     * frozen thread already held that lock (for example while allocating a
+     * trampoline), it could never run again to release it, and this function
+     * would block forever with the whole process frozen. Acquiring the lock
+     * first means no suspended thread can be holding it, and it is taken
+     * before the freeze window rather than inside it. */
     AcquireSRWLockExclusive(&pool->lock);
+
+    UmfThreadFreezer freezer;
+    if (!umf_freeze_all_threads(&freezer)) {
+        /* Without a complete freeze we cannot prove no thread is executing in
+         * a slot we are about to wipe. Reclaim nothing this pass. */
+        umf_resume_all_threads(&freezer);
+        ReleaseSRWLockExclusive(&pool->lock);
+        return;
+    }
 
     for (UmfTrampolineBlock* blk = pool->head; blk; blk = blk->next) {
         for (size_t s = 0; s < blk->total_slots; s++) {

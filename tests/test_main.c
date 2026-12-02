@@ -27,7 +27,7 @@ int main(void) {
     if (want("log"))             { printf("\n[log]\n");             run_log_tests(); }
     if (want("mitigations"))     { printf("\n[mitigations]\n");     run_mitigation_tests(); }
     if (want("trampoline_pool")) { printf("\n[trampoline_pool]\n"); run_trampoline_pool_tests(); }
-    if (want("hook_inline"))     { printf("\n[hook_inline]\n");     run_hook_inline_tests(); }
+    if (want("hook_inline"))     { printf("\n[hook_inline]\n");     run_hook_inline_tests(); }    if (want("hook_races"))      { printf("\n[hook_races]\n");      run_hook_race_tests(); }
     if (want("dll_watchdog"))    { printf("\n[dll_watchdog]\n");    run_dll_watchdog_tests(); }
     if (want("iat"))             { printf("\n[iat]\n");             run_iat_tests(); }
     if (want("vtable"))          { printf("\n[vtable]\n");          run_vtable_tests(); }

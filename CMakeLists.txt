@@ -130,6 +130,7 @@ add_executable(umf_test
     tests/test_trampoline_pool.c
     tests/test_log.c
     tests/test_hook_inline.c
+    tests/test_hook_races.c
     tests/test_dll_watchdog.c
     tests/test_iat.c
     tests/test_vtable.c

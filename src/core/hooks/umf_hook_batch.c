@@ -116,30 +116,62 @@ static void apply_unhook_noalloc(UmfHookTarget* target) {
 
 /* If a frozen thread sits inside the bytes we are about to overwrite,
  * relocate its RIP to the equivalent point in the trampoline. Only
- * Get/SetThreadContext — safe inside the freeze window. */
-static void relocate_threads_in_prologue(UmfThreadFreezer* fz, PreparedHook* p) {
+ * Get/SetThreadContext — safe inside the freeze window.
+ *
+ * A thread's RIP can land anywhere in [t0,t1), including in the middle of an
+ * instruction that we are about to overwrite. Middle-of-instruction cannot be
+ * relocated by moving the instruction pointer (the CPU state at that byte does
+ * not exist in the trampoline), so it is a hard refusal: the caller must not
+ * patch this hook. Silently skipping it would resume the thread into the jump
+ * patch and execute garbage.
+ *
+ * Returns false when a frozen thread cannot be made safe. A RIP exactly at t0
+ * is left alone: after install it lands on our jump, which is the intended
+ * dispatch.
+ */
+static bool relocate_threads_in_prologue(UmfThreadFreezer* fz, PreparedHook* p) {
     uintptr_t t0 = (uintptr_t)p->target->resolved_address;
     uintptr_t t1 = t0 + p->jump_patch_size;
     const UmfRelocMap* map = &p->target->reloc_map;
 
     for (int i = 0; i < fz->count; i++) {
         CONTEXT ctx;
+        memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_CONTROL;
         if (!GetThreadContext(fz->thread_handles[i], &ctx)) continue;
 
         uintptr_t rip = (uintptr_t)ctx.Rip;
-        if (rip <= t0 || rip >= t1) continue;   /* ==t0 is fine (hits our jmp) */
+        if (rip <= t0 || rip >= t1) continue;   /* ==t0 hits our jump */
 
         uintptr_t off = rip - t0;
+        bool relocated = false;
         for (int k = 0; k < map->count; k++) {
             if (map->src_off[k] == off) {
                 ctx.Rip = (DWORD64)(uintptr_t)(p->trampoline->code +
                                                map->dst_off[k]);
-                SetThreadContext(fz->thread_handles[i], &ctx);
+                relocated = true;
                 break;
             }
         }
+        if (!relocated) {
+            /* Inside the stolen bytes but not at a recorded instruction start:
+             * mid-instruction. There is no safe relocation for this thread. */
+            UMF_WARN("Thread %lu is mid-instruction inside the hook prologue "
+                     "at %p; refusing to patch %s",
+                     (unsigned long)fz->thread_ids[i], (void*)rip,
+                     p->target->canonical_name);
+            return false;
+        }
+        /* A failed context write would leave the thread about to execute the
+         * jump patch. Treat it as fatal, not as a best-effort miss. */
+        if (!SetThreadContext(fz->thread_handles[i], &ctx)) {
+            UMF_WARN("Could not relocate thread %lu out of the hook prologue "
+                     "for %s",
+                     (unsigned long)fz->thread_ids[i], p->target->canonical_name);
+            return false;
+        }
     }
+    return true;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -300,34 +332,45 @@ bool umf_apply_pending_batch(void) {
 
     /* ═══ PHASE 2: FREEZE AND APPLY (no alloc, no log) ═══ */
     UmfThreadFreezer freezer;
-    umf_freeze_all_threads(&freezer);
-
-    /* Defer unhooks whose trampoline currently has a thread executing in it. */
-    for (int i = 0; i < unhook_count; i++) {
-        UmfHookTarget* t = to_unhook[i];
-        if (t && t->trampoline &&
-            umf_any_thread_in_range(&freezer,
-                                     (uintptr_t)t->trampoline->code,
-                                     (uintptr_t)t->trampoline->code +
-                                         UMF_TRAMPOLINE_SLOT_SIZE)) {
-            t->deferred_unhook = true;
-            to_unhook[i] = NULL;
+    if (!umf_freeze_all_threads(&freezer)) {
+        /* An incomplete freeze means some live thread may execute the bytes we
+         * are about to overwrite. Patch nothing; roll back any freshly built
+         * trampolines through the normal phase-3 path. */
+        for (int i = 0; i < prepared_count; i++) prepared[i].apply = false;
+        for (int i = 0; i < unhook_count; i++) to_unhook[i] = NULL;
+        UMF_ERROR("Batch refused: incomplete thread freeze (%d unsuspendable, "
+                  "truncated=%d)", freezer.failed, (int)freezer.truncated);
+        umf_resume_all_threads(&freezer);
+    } else {
+        /* Defer unhooks whose trampoline currently has a thread executing in it. */
+        for (int i = 0; i < unhook_count; i++) {
+            UmfHookTarget* t = to_unhook[i];
+            if (t && t->trampoline &&
+                umf_any_thread_in_range(&freezer,
+                                         (uintptr_t)t->trampoline->code,
+                                         (uintptr_t)t->trampoline->code +
+                                             UMF_TRAMPOLINE_SLOT_SIZE)) {
+                t->deferred_unhook = true;
+                to_unhook[i] = NULL;
+            }
         }
+
+        /* Rescue threads sitting inside bytes we are about to overwrite. A
+         * hook whose rescue fails is not applied; phase 3 rolls it back. */
+        for (int i = 0; i < prepared_count; i++)
+            if (prepared[i].apply &&
+                !relocate_threads_in_prologue(&freezer, &prepared[i]))
+                prepared[i].apply = false;
+
+        for (int i = 0; i < prepared_count; i++)
+            if (prepared[i].apply)
+                apply_hook_noalloc(&prepared[i]);
+
+        for (int i = 0; i < unhook_count; i++)
+            if (to_unhook[i]) apply_unhook_noalloc(to_unhook[i]);
+
+        umf_resume_all_threads(&freezer);
     }
-
-    /* Rescue threads sitting inside bytes we are about to overwrite. */
-    for (int i = 0; i < prepared_count; i++)
-        if (prepared[i].apply)
-            relocate_threads_in_prologue(&freezer, &prepared[i]);
-
-    for (int i = 0; i < prepared_count; i++)
-        if (prepared[i].apply)
-            apply_hook_noalloc(&prepared[i]);
-
-    for (int i = 0; i < unhook_count; i++)
-        if (to_unhook[i]) apply_unhook_noalloc(to_unhook[i]);
-
-    umf_resume_all_threads(&freezer);
 
     /* ═══ PHASE 3: POST-RESUME CLEANUP (alloc OK) ═══ */
     for (int i = 0; i < prepared_count; i++) {

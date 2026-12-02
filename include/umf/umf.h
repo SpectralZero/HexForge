@@ -305,8 +305,27 @@ typedef struct {
     HANDLE thread_handles[UMF_MAX_THREADS];
     int    count;
     DWORD  owner_thread_id;   /* Thread that called freeze (excluded) */
+
+    /* Freeze accounting. A freeze is only safe for code patching when every
+     * OTHER live thread is suspended. A thread that exited while we were
+     * enumerating is benign (it cannot execute anything); a live thread we
+     * could not suspend is fatal, because it may run through bytes we are
+     * about to overwrite. `truncated` means the snapshot exceeded capacity and
+     * some live thread was never even attempted. */
+    int    failed;            /* live threads that could not be frozen        */
+    bool   truncated;         /* thread list exceeded UMF_MAX_THREADS         */
 } UmfThreadFreezer;
 
+/* Freeze every OTHER live thread in this process.
+ *
+ * Returns true only when the freeze is complete: every live thread that could
+ * still execute code is suspended. Returns false if a live thread could not be
+ * suspended or the thread list overflowed capacity; on false the caller MUST
+ * NOT patch code, and must still call umf_resume_all_threads to release the
+ * increments that were taken (the structure records exactly those).
+ *
+ * A thread that exits mid-enumeration is not a failure: it can no longer run.
+ * The distinction is verified with the thread exit code, not assumed. */
 UMF_API bool umf_freeze_all_threads(UmfThreadFreezer* freezer);
 UMF_API void umf_resume_all_threads(UmfThreadFreezer* freezer);
 UMF_API bool umf_any_thread_in_range(const UmfThreadFreezer* freezer,
