@@ -1,0 +1,325 @@
+#include "test_trainer.hpp"
+#include "test_backend.hpp"
+#include "test_debug_controller.hpp"
+#include "test_debugger_native.hpp"
+#include "../tool/trainer.hpp"
+
+#include <array>
+#include <cstring>
+#include <limits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <tuple>
+
+void test_trainer(hx::Target& target, const std::wstring& directory,
+                  const std::function<void(bool, const std::string&)>& check) {
+    using hx::ScanType;
+    const std::wstring stem = directory + L"hexforge-data-selftest-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring file = stem + L".bin", runner = stem + L"-runner.bin", output = stem + L"-export.bin";
+    std::string error;
+
+    uint64_t u = 19;
+    int64_t i = 19;
+    check(hx::parse_uint64("FFFFFFFFFFFFFFFF", 16, u) && u == UINT64_MAX,
+          "data: unsigned hex preserves all 64 bits");
+    check(hx::parse_int64("-0x8000000000000000", 16, i) && i == INT64_MIN,
+          "data: signed hexadecimal minimum is exact");
+    check(hx::parse_int64(" +00019 ", 10, i) && i == 19, "data: signed decimal tokens retain legacy whitespace/plus");
+    for (const auto* text : {"", "-1", "18446744073709551616", "12junk", "+ 1", "++1"}) {
+        u = 19;
+        check(!hx::parse_uint64(text, 10, u) && u == 19, "data: invalid unsigned token leaves output unchanged");
+    }
+    for (const auto* text : {"", "9223372036854775808", "-9223372036854775809", "--1", "+ 1", "1.0"}) {
+        i = 19;
+        check(!hx::parse_int64(text, 10, i) && i == 19, "data: invalid signed token leaves output unchanged");
+    }
+
+    auto scalar = [&](ScanType type, const std::string& text, auto expected) {
+        std::array<uint8_t, 16> bytes;
+        bytes.fill(0xA5);
+        size_t size = hx::type_size(type);
+        bool ok = hx::parse_typed_value(type, text, bytes.data(), &error);
+        bool tail = true;
+        for (size_t k = size; k < bytes.size(); ++k) tail = tail && bytes[k] == 0xA5;
+        check(ok && memcmp(bytes.data(), &expected, sizeof(expected)) == 0 && tail && error.empty(),
+              "data: exact scalar parse " + text);
+    };
+    scalar(ScanType::I8, "127", int8_t{127});
+    scalar(ScanType::I8, "-128", int8_t{-128});
+    scalar(ScanType::I16, "32767", int16_t{32767});
+    scalar(ScanType::I16, "-32768", int16_t{-32768});
+    scalar(ScanType::I32, "2147483647", INT32_MAX);
+    scalar(ScanType::I32, "-2147483648", INT32_MIN);
+    scalar(ScanType::I64, "9223372036854775806", INT64_MAX - 1);
+    scalar(ScanType::I64, "-9223372036854775808", INT64_MIN);
+    scalar(ScanType::I64, "-0x8000000000000000", INT64_MIN);
+    scalar(ScanType::I32, "00019", int32_t{19});
+    scalar(ScanType::F32, "1.5", 1.5f);
+    scalar(ScanType::F32, "-0", -0.0f);
+    scalar(ScanType::F64, "-2.5", -2.5);
+    scalar(ScanType::F64, "+0x1.8p+1", 3.0);
+    const std::pair<ScanType, const char*> badScalars[] = {
+        {ScanType::I8, "128"}, {ScanType::I8, "-129"}, {ScanType::I16, "32768"},
+        {ScanType::I16, "-32769"}, {ScanType::I32, "2147483648"}, {ScanType::I32, "-2147483649"},
+        {ScanType::I64, "9223372036854775808"}, {ScanType::I64, "-9223372036854775809"},
+        {ScanType::I64, "10junk"}, {ScanType::I64, "1.5"}, {ScanType::I64, "--1"},
+        {ScanType::F32, "nan"}, {ScanType::F32, "inf"}, {ScanType::F32, "1e100"},
+        {ScanType::F64, "-infinity"}, {ScanType::F64, "1e5000"}, {ScanType::F64, "1e-5000"},
+        {ScanType::F64, "1.5junk"}, {ScanType::F64, "1,5"}, {ScanType::F64, ""},
+        {ScanType::F32, "0x-1"}, {ScanType::F32, "-0x-1"},
+        {ScanType::F64, "0x-1"}, {ScanType::F64, "-0x-1"},
+        {static_cast<ScanType>(99), "1"}
+    };
+    for (const auto& [type, text] : badScalars) {
+        std::array<uint8_t, 8> bytes;
+        bytes.fill(0xA5);
+        auto before = bytes;
+        check(!hx::parse_typed_value(type, text, bytes.data(), &error) && bytes == before && !error.empty(),
+              "data: invalid scalar refuses partial output");
+    }
+    alignas(16) int64_t exact = 19;
+    check(hx::write_typed(target, (uintptr_t)&exact, ScanType::I64, "9223372036854775806", &error) && exact == INT64_MAX - 1,
+          "data: direct typed Set writes exact int64, never double");
+    check(!hx::write_typed(target, (uintptr_t)&exact, ScanType::I64, "9223372036854775808", &error) && exact == INT64_MAX - 1,
+          "data: invalid direct typed Set leaves target bytes unchanged");
+    check(!hx::write_typed(target, UINTPTR_MAX - 1, ScanType::I64, "1", &error), "data: typed write span cannot wrap");
+    alignas(16) float f = std::nextafter(1.0f, 2.0f), fcopy = 0;
+    alignas(16) double d = std::nextafter(1.0, 2.0), dcopy = 0;
+    auto ft = hx::fmt_value_at(target, (uintptr_t)&f, ScanType::F32);
+    auto dt = hx::fmt_value_at(target, (uintptr_t)&d, ScanType::F64);
+    check(hx::parse_typed_value(ScanType::F32, ft, &fcopy) && memcmp(&f, &fcopy, sizeof(f)) == 0,
+          "data: float formatter round-trips exact editable bits");
+    check(hx::parse_typed_value(ScanType::F64, dt, &dcopy) && memcmp(&d, &dcopy, sizeof(d)) == 0,
+          "data: double formatter round-trips exact editable bits");
+
+    hx::TrainerDoc sentinel;
+    sentinel.title = "keep title"; sentinel.target = "keep.exe"; sentinel.author = "keep author";
+    sentinel.image = {0, 1, 0xFF};
+    hx::Cheat owned;
+    owned.kind = 2; owned.script = "[ENABLE]\n"; owned.rtApplied = true;
+    owned.rtScript.pid = target.pid(); owned.rtScript.allocs = {{0x10000, 1, 4096}};
+    sentinel.cheats.push_back(owned);
+    auto same = [&](const hx::TrainerDoc& actual) {
+        return actual.title == sentinel.title && actual.target == sentinel.target && actual.author == sentinel.author &&
+               actual.image == sentinel.image && actual.cheats.size() == 1 && actual.cheats[0].rtApplied &&
+               actual.cheats[0].rtScript.pid == sentinel.cheats[0].rtScript.pid &&
+               actual.cheats[0].rtScript.allocs.size() == 1 && actual.cheats[0].rtScript.allocs[0].addr == 0x10000;
+    };
+    const std::string row = "good|10000|2|7|0|0|0||0|0|\n";
+    auto rejected = [&](const std::string& text, const std::string& what) {
+        auto result = sentinel;
+        check(!hx::parse_trainer(text, result, &error) && !error.empty() && same(result), what);
+    };
+    const char* malformed[] = {
+        "bad", "bad|10junk|2|7|0|0", "bad|10000|6|7|0|0", "bad|10000|junk|7|0|0",
+        "bad|10000|2|7|2|0", "bad|10000|2|7|0|256", "bad|10000|2|7|0|0|2",
+        "bad|10000|2|7|0|0|0||3", "bad|10000|2|7|0|0|0||0|4",
+        "bad|10000|2|7|0|0|0||0|0||\nHEXFORGE1",
+        "bad|10000|2|7|0|0|0||0|0||unused|0|0", "bad|10000|2|7|0|0|0||0|0||||||"
+    };
+    for (const auto* bad : malformed) rejected("HEXFORGE1\n#TITLE=changed\n" + row + bad + "\n",
+                                              "data: malformed trailing row preserves the whole prior document");
+    rejected("", "data: empty trainer text does not replace prior state");
+    rejected("HEXFORGE1\nHEXFORGE1\n", "data: repeated trainer header is refused");
+    rejected("HEXFORGE1\n#TITLE=" + std::string(hx::kMaxTrainerMetadata + 1, 'x'), "data: metadata budget is enforced");
+    rejected("HEXFORGE1\n" + std::string(48, 'x') + "|10000|2|7|0|0\n", "data: trainer label cannot truncate");
+    rejected("HEXFORGE1\ngood|10000|2|" + std::string(32, '1') + "|0|0\n", "data: trainer value cannot truncate");
+    std::string nul = "HEXFORGE1\n" + row;
+    nul.push_back('\0'); nul += "bad\n";
+    rejected(nul, "data: embedded trainer NUL cannot hide trailing text");
+
+    hx::TrainerDoc parsed;
+    check(hx::parse_trainer("legacy|10000|2|7|0|0\r\n", parsed) && parsed.cheats.size() == 1 &&
+          parsed.cheats[0].mode == 0 && parsed.cheats[0].freezeMode == 0 && parsed.cheats[0].kind == 0,
+          "data: headerless six-field legacy rows retain trailing defaults");
+    check(hx::parse_trainer("HEXFORGE1\nlegacy|10000|2|7|0|0|||\n", parsed) && parsed.cheats.size() == 1 &&
+          parsed.cheats[0].mode == 0 && parsed.cheats[0].freezeMode == 0,
+          "data: empty optional legacy fields retain defaults");
+    check(hx::parse_trainer("HEXFORGE1\n", parsed) && parsed.cheats.empty(), "data: header-only trainer is an explicit empty document");
+    check(hx::parse_trainer("HEXFORGE1\n#TITLE=" + std::string(hx::kMaxTrainerMetadata, 'x'), parsed) &&
+          parsed.title.size() == hx::kMaxTrainerMetadata, "data: shared metadata boundary is not narrowed to GUI buffers");
+    std::string many = "HEXFORGE1\n";
+    for (size_t n = 0; n < hx::kMaxTrainerEntries; ++n) many += row;
+    check(hx::parse_trainer(many, parsed) && parsed.cheats.size() == hx::kMaxTrainerEntries,
+          "data: exact trainer-entry budget succeeds");
+    rejected(many + row, "data: entry budget plus one never publishes a prefix");
+    many.clear(); parsed = {};
+    std::string boundary = "HEXFORGE1\n#";
+    boundary.resize(hx::kMaxTrainerText, 'x');
+    check(hx::parse_trainer(boundary, parsed) && parsed.cheats.empty(), "data: exact trainer text budget succeeds");
+    rejected(boundary + 'x', "data: trainer text budget plus one preserves prior state");
+    boundary.clear();
+
+    hx::TrainerDoc roundtrip;
+    roundtrip.title = "round trip"; roundtrip.target = "game.exe";
+    hx::Cheat script;
+    script.kind = 2; script.freeze = true; script.script = "[ENABLE]\r\n// pipes | and \\unknown\n";
+    memset(script.label, 'x', sizeof(script.label) - 1); script.label[sizeof(script.label) - 1] = 0;
+    memset(script.note, 'x', sizeof(script.note) - 1); script.note[sizeof(script.note) - 1] = 0;
+    roundtrip.cheats.push_back(script);
+    auto text = hx::serialize_trainer(roundtrip);
+    check(!text.empty() && hx::parse_trainer(text, parsed) && parsed.cheats.size() == 1 && !parsed.cheats[0].freeze &&
+          std::string(parsed.cheats[0].label).size() == 47 && std::string(parsed.cheats[0].note).size() == 127 &&
+          parsed.cheats[0].script == "[ENABLE]\n// pipes | and \\unknown\n",
+          "data: script escapes, CRLF normalization, exact fixed fields and disarmed load remain compatible");
+    roundtrip.cheats[0].script.assign(hx::kMaxAsmSource, 'x');
+    text = hx::serialize_trainer(roundtrip);
+    check(!text.empty() && hx::parse_trainer(text, parsed) && parsed.cheats.size() == 1 &&
+          parsed.cheats[0].script.size() == hx::kMaxAsmSource, "data: shared one-MiB scripts remain lossless in trainer data");
+    roundtrip.cheats[0].script += 'x';
+    check(hx::serialize_trainer(roundtrip).empty(), "data: oversized script cannot be serialized as a shorter prefix");
+    roundtrip.cheats[0].script = "valid";
+
+    hx::TrainerDoc wideRow;
+    hx::Cheat pointer;
+    pointer.kind = 3;
+    pointer.pointer.module.assign(hx::kMaxTrainerMetadata, L'M');
+    pointer.pointer.offsets = {0};
+    pointer.script.assign(hx::kMaxAsmSource, '\\');
+    wideRow.cheats.push_back(pointer);
+    std::string wideText = hx::serialize_trainer(wideRow);
+    check(!wideText.empty() && hx::parse_trainer(wideText, parsed) && parsed.cheats.size() == 1 &&
+          parsed.cheats[0].pointer.module == pointer.pointer.module && parsed.cheats[0].script == pointer.script,
+          "data: maximum escaped script plus pointer metadata remains a loadable serialized row");
+
+    check(hx::save_file(file, "old contents", &error), "data: atomic save creates a complete new file");
+    std::string bytes = "sentinel";
+    check(hx::read_file(file, 12, bytes, &error) && bytes == "old contents", "data: bounded read accepts exact byte limit");
+    bytes = "sentinel";
+    check(!hx::read_file(file, 11, bytes, &error) && bytes == "sentinel", "data: oversized file read preserves prior buffer");
+    HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "data: saver refusal fixture holds the destination against replacement");
+    if (held != INVALID_HANDLE_VALUE) {
+        bool saved = hx::save_file(file, "new contents", &error);
+        std::string original;
+        check(!saved && hx::read_file(file, 64, original) && original == "old contents",
+              "data: refused atomic replacement retains the previous file");
+        CloseHandle(held);
+    }
+    check(hx::save_file(file, "new contents", &error) && hx::read_file(file, 64, bytes) && bytes == "new contents",
+          "data: atomic save can be retried after replacement is permitted");
+    check(hx::save_file(file, "", &error) && hx::read_file(file, 0, bytes) && bytes.empty(),
+          "data: empty file is distinct from a failed read");
+    check(hx::save_file(file, "read-only original", &error) &&
+          SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY) && !hx::save_file(file, "bad replacement", &error) &&
+          hx::read_file(file, 64, bytes) && bytes == "read-only original",
+          "data: read-only destination is never weakened or replaced");
+    SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL);
+    std::wstring badPath = file; badPath.push_back(L'\0'); badPath += L"suffix";
+    bytes = "sentinel";
+    check(!hx::read_file(badPath, 64, bytes, &error) && bytes == "sentinel" && !hx::save_file(badPath, "bad", &error),
+          "data: embedded path NUL never opens or overwrites a prefix path");
+
+    check(hx::save_file(runner, "runner prefix", &error), "data: overlay fixture creates its runner prefix");
+    roundtrip.cheats[0].script = "[ENABLE]\n";
+    check(hx::export_trainer(output, runner, roundtrip, &error) && hx::read_embedded_trainer(parsed, output, &error) &&
+          parsed.title == roundtrip.title && parsed.cheats.size() == 1 && parsed.cheats[0].script == roundtrip.cheats[0].script &&
+          parsed.image.empty(), "data: HXFTRN1 export round-trips through checked footer extraction");
+    roundtrip.imageName = "cover.bin"; roundtrip.image = {0, 0xFF, 1, 0, 2, 3};
+    check(hx::export_trainer(output, runner, roundtrip, &error) && hx::read_embedded_trainer(parsed, output, &error) &&
+          parsed.image == roundtrip.image && parsed.imageName == roundtrip.imageName,
+          "data: HXFTRN2 retains complete binary image bytes including NUL");
+    std::string savedOutput;
+    hx::read_file(output, 4u << 20, savedOutput);
+    roundtrip.cheats[0].kind = 99;
+    check(!hx::export_trainer(output, runner, roundtrip, &error) && hx::read_file(output, 4u << 20, bytes) && bytes == savedOutput,
+          "data: invalid export does not overwrite the previous trainer executable");
+    roundtrip.cheats[0].kind = 2;
+
+    const auto footer = [](uint64_t textLen, uint64_t imageLen, bool v2) {
+        std::string payload = "stubHEXFORGE1\n";
+        payload.append((const char*)&textLen, 8);
+        if (v2) payload.append((const char*)&imageLen, 8);
+        payload.append(v2 ? hx::kTrainerMagic2 : hx::kTrainerMagic, 8);
+        return payload;
+    };
+    const std::tuple<uint64_t, uint64_t, bool> lengths[] = {
+        {UINT64_MAX, 0, false}, {1ull << 63, 0, false}, {hx::kMaxTrainerText + 1, 0, false},
+        {UINT64_MAX, 2, true}, {1ull << 63, 1ull << 63, true}, {10, UINT64_MAX, true},
+        {0, 0, true}, {10, hx::kMaxTrainerImage + 1, true}, {10, 100, true}
+    };
+    size_t caseNo = 0;
+    for (const auto& [textLen, imageLen, v2] : lengths) {
+        // Payload rejection must not depend on a preceding fixture's sharing or
+        // metadata state. Replacement refusal is exercised separately above.
+        std::wstring caseFile = stem + L"-footer-" + std::to_wstring(caseNo++) + L".bin";
+        bool written = hx::save_file(caseFile, footer(textLen, imageLen, v2), &error);
+        auto unchanged = sentinel;
+        bool read = written && hx::read_embedded_trainer(unchanged, caseFile, &error);
+        check(written && !read && same(unchanged) && error == "invalid trainer payload lengths",
+              "data: corrupt footer text=" + std::to_string(textLen) +
+              " image=" + std::to_string(imageLen) + " v=" + (v2 ? "2" : "1") +
+              " stays transactional (saved=" + (written ? "yes" : "no") + ", " + error + ")");
+        DeleteFileW(caseFile.c_str());
+    }
+    for (const auto& corrupt : {std::string("short"), std::string(8, 'x') + std::string(hx::kTrainerMagic2, 8)}) {
+        auto unchanged = sentinel;
+        check(hx::save_file(file, corrupt) && !hx::read_embedded_trainer(unchanged, file, &error) && same(unchanged),
+              "data: truncated/unknown footer leaves previous trainer intact");
+    }
+    DeleteFileW(file.c_str()); DeleteFileW(runner.c_str()); DeleteFileW(output.c_str());
+    // Hotkey binding conflicts must be nameable, not silently dropped.
+    {
+        const std::vector<int> free{0, VK_F1, VK_F2};
+        check(hx::hotkey_owner(free, 0) == -1 && hx::hotkey_owner(free, 1) == -1 &&
+              hx::hotkey_owner(free, 2) == -1,
+              "trainer: distinct or unset hotkeys report no owner");
+        const std::vector<int> clash{0, VK_F3, VK_F3, VK_F4, VK_F3};
+        check(hx::hotkey_owner(clash, 2) == 1 && hx::hotkey_owner(clash, 4) == 1,
+              "trainer: a duplicate hotkey names the first owner");
+        const auto conflicts = hx::hotkey_conflicts(clash);
+        check(conflicts == std::vector<int>({2, 4}),
+              "trainer: conflict summary lists exactly the later duplicates");
+        check(hx::hotkey_conflicts(std::vector<int>{0, 0, VK_F1}) == std::vector<int>({}) &&
+              hx::hotkey_conflicts(std::vector<int>{}) == std::vector<int>({}),
+              "trainer: unset hotkeys and an empty list never conflict");
+    }
+}
+
+#ifdef HX_DATA_TEST_MAIN
+int main() {
+    int checks = 0, failed = 0;
+    const char* quietSetting = std::getenv("HX_DATA_TEST_QUIET");
+    bool quiet = quietSetting && strcmp(quietSetting, "1") == 0;
+    auto check = [&](bool ok, const std::string& text) {
+        ++checks;
+        if (!ok) ++failed;
+        if (!quiet || !ok) printf("%s %s\n", ok ? "[ ok ]" : "[FAIL]", text.c_str());
+    };
+    const char* selected = std::getenv("HX_DATA_TEST_ONLY");
+    if (selected && strcmp(selected, "controller") == 0) {
+        test_debug_controller(check);
+        printf("\n%d controller checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
+    if (selected && strcmp(selected, "native") == 0) {
+        test_debugger_native(check);
+        printf("\n%d native checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
+    if (selected && *selected && strcmp(selected, "all") != 0) {
+        printf("Unknown HX_DATA_TEST_ONLY selection: %s\n", selected);
+        return 2;
+    }
+    hx::Target target;
+    std::string error;
+    if (!target.attach(GetCurrentProcessId(), error)) {
+        check(false, "could not attach data tests to their own process: " + error);
+    } else {
+        wchar_t path[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring directory(path, n < MAX_PATH ? n : 0);
+        size_t slash = directory.find_last_of(L"\\/");
+        if (!n || n == MAX_PATH || slash == directory.npos) check(false, "could not obtain complete test directory");
+        else {
+            test_trainer(target, directory.substr(0, slash + 1), check);
+            test_backend(check);
+            test_debug_controller(check);
+            test_debugger_native(check);
+        }
+    }
+    printf("\n%d checks, %d failed\n", checks, failed);
+    return failed ? 1 : 0;
+}
+#endif
