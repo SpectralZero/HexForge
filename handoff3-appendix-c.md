@@ -2044,3 +2044,117 @@ improvise.
 
 Encoder 202/0, engine 622/0, data 2186/0, controller 402/0, injection 151/0,
 admission 432/0, full Debug build clean.
+
+---
+
+## C.38 E scope answered, execution regressions added, and the 19.18 dry-run found a script defect
+
+### Is Phase E closed? Answer with evidence, not opinion
+
+The plan (`IMPLEMENTATION_PLAN.md` Phase E) says: "Implement wider verified
+relocation/ISA forms without removing fail-closed behavior for unsupported
+semantics" and the acceptance is "new encodings have decode **and execution**
+regressions".
+
+Read literally against the tool, that is three separate things:
+
+1. **Encoder ISA forms** - done (C.37) and now execution-tested (below).
+2. **Cave publication ("relocation")** - deliberately *not* widened, and it
+   should not be: the admitted body is `B8 imm32 E9 return`, which changes
+   neither stack nor flags. Widening it means modelling flag/stack effects a
+   concurrent thread can observe, which is a different and larger safety case.
+   The plan's "do not remove fail-closed behaviour for unsupported semantics"
+   is exactly the rule that keeps this narrow.
+3. **Trampoline relocation** (`umf_trampoline_builder.c`) is an *engine* concern
+   (appendix A §A.3), not a tool/publisher concern, and is unrelated to cave
+   admission.
+
+So: E's encoder and XREF and codegen gates are met; cave publication was never
+in scope to widen, and the narrow body is a deliberate safety property rather
+than an unfinished item. Recorded here so "E partial" does not get repeated by
+someone reading only the encoder commit message.
+
+### Execution regressions (the real gap the acceptance named)
+
+C.37 added decode (Zydis) coverage but not *execution*. E's acceptance explicitly
+requires both, so this was a genuine gap, now closed: nine new execute-and-call
+regressions assemble into RWX memory and run:
+
+| Form | Function | Assertion |
+|---|---|---|
+| `adc` | `adc rcx,3; mov rax,rcx; ret` | `fn(10)==13`, `fn(-1)==2` |
+| `sbb` | `sbb rcx,3; ...` | `fn(10)==7`, `fn(0)==-3` |
+| `setcc` + `movzx` | `test; sete al; movzx eax,al` | `fn(0)==1`, `fn(5)==0` |
+| REX byte reg | `test; setne sil; movzx eax,sil` | `fn(0)==0`, `fn(5)==1` |
+| `bsf` | `bsf rax,rcx` | `fn(0x10)==4`, `fn(1)==0` |
+| `bsr` | `bsr rax,rcx` | `fn(0x11)==4`, `fn(0x8000)==15` |
+| `bt` group (imm8) | `bts rcx,5; btr rcx,0; btc rcx,1` | `fn(0x3)==0x20` |
+| `xchg` | `mov rax,0x99; xchg rax,rcx` | `fn(0x1234)==0x1234` |
+
+Encoder suite **202 -> 211** checks, 3/3 runs.
+
+Three of these initially failed, and **all three were test bugs, not encoder
+bugs** - which is the whole point of execution tests:
+
+1. `setne spl` crashed with `0xC0000005`. **SPL is the low byte of RSP**, so
+   writing it corrupts the stack pointer and the following `ret` faults. The
+   encoding `40 0F 95 C4` is correct. The test now executes `setne sil` (RSI,
+   harmless) and keeps the SPL form as an encoding-only assertion with a comment
+   explaining why it must never be executed in a leaf.
+2. `bts/btr/btc` expected `0x22`; the arithmetic is `0x3 -> bts bit5 0x23 ->
+   btr bit0 0x22 -> btc bit1 clears it -> 0x20`. Expectation fixed.
+3. `xchg rax,rcx` returns the *incoming* rcx, not the old rax. Expectation fixed.
+
+Each would have shipped as a false "encoder bug" if only decode had been checked.
+
+### 19.18 dry-run: the script had a wrong prerequisite
+
+The suggestion was to run 19.18 first because it needs no game. Done - and it
+found a real script defect before 4.5 hours were spent.
+
+`C:\Windows\SysWOW64\notepad.exe` is **not** a 32-bit process on current Windows.
+It is a launcher that starts the packaged 64-bit Notepad:
+
+```
+requested : C:\WINDOWS\SysWOW64\notepad.exe
+actual    : C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_..._x64__...\Notepad\Notepad.exe
+IsWow64Process -> FALSE  (64-bit)
+```
+
+A tester following the old 19.18 would attach to a 64-bit process, see no red
+warning, and record a **false FAIL**. Fixed: 19.18 now names
+`C:\Windows\SysWOW64\attrib.exe` (a genuine x86 image, machine type 0x014C),
+tells the tester how to keep it open, and warns explicitly not to use
+SysWOW64\notepad.exe.
+
+The product code path is correct, now proven without a GUI by
+`tests/probe_32bit.cpp` -> target `hexforge_32bit_probe`:
+
+```
+launched         : C:\WINDOWS\SysWOW64\attrib.exe (32-bit image)
+attach           : ok
+architecture     : X86 (32-bit)
+script Check     : refused (expected)
+refusal message  : script patches require a confirmed x64 target
+caves reserved   : 0
+undo recorded    : 0
+19.18 code-path verdict: PASS
+```
+
+So 19.18's *expectations* were right; only its *prerequisite* was wrong. The UI
+half (red banner, greyed buttons) still needs a human, which is what the test is
+for.
+
+### Answer to "could another step be wrong like 24b?"
+
+Yes - 19.18 was. Two of 21 rows examined closely have now had wrong expectations
+or prerequisites (24b, 19.18), both found by running the code rather than reading
+it. That is the argument for the dry run: cheap tests first, correct the script,
+then spend the 4.5 hours. No further script defect has been found, but the rate
+so far (2 rows needed correction) means the full pass should still be treated as
+possibly uncovering more.
+
+### Gates
+
+Encoder 211/0 (3/3 runs), engine 631/0, data 2186/0, controller 402/0,
+`hexforge_32bit_probe` PASS, full Debug build clean.

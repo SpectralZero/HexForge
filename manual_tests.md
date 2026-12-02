@@ -272,35 +272,48 @@ Notes: ___
 generation rather than writing wrong code.
 
 **Prerequisites:**
-- A 32-bit program is available and running. A 32-bit build of Notepad, or any
-  older 32-bit program, is enough. You do not need a game for this test.
+- A **genuine** 32-bit program is available. Use this one, which is 32-bit on
+  every 64-bit Windows:
+  `C:\Windows\SysWOW64\attrib.exe`
+  Do **not** use `C:\Windows\SysWOW64\notepad.exe`. On current Windows that file
+  is a launcher that starts the 64-bit Notepad app, so the tool would correctly
+  say 64-bit and the test would look like a failure when it is not.
 - HexForge is open but not attached to anything.
+- To start it: open Windows Explorer, go to `C:\Windows\SysWOW64`, and
+  double-click **attrib.exe**. It may open a black window that closes quickly;
+  if it does, launch it from a Command Prompt with `attrib.exe /?` so it stays
+  open long enough to attach. You do not need a game.
 
 **Expected duration:** 5 minutes
 
 **Steps:**
 
-1. Click the process list on the left, find your 32-bit program, click it once.
+1. Click the process list on the left and type `attrib` in the search box.
+   Expected: a process named **attrib.exe** appears.
+
+2. Click **attrib.exe** once.
    Expected: the row is highlighted.
 
-2. Click **Attach**.
-   Expected: the top of the window shows that program's name.
+3. Click **Attach**.
+   Expected: the top of the window shows **attrib.exe**.
 
-3. Click the **Auto Asm** tab.
+4. Click the **Auto Asm** tab.
    Expected: a red message appears that starts "This target is a 32-bit (x86)
    process." and says Check/Enable are disabled.
 
-4. Look at the **Enable (apply)** and **Check (no writes)** buttons.
+5. Look at the **Enable (apply)** and **Check (no writes)** buttons.
    Expected: both buttons are greyed out and do not respond when you click them.
 
-5. Click the **Modules** tab and click **Refresh**.
-   Expected: a list of modules appears with Base and Size numbers.
+6. Click the **Modules** tab and click **Refresh**.
+   Expected: a list of modules appears with Base and Size numbers, and
+   **attrib.exe** is one of them.
 
-6. Click **Attach** again on the same program in the left list.
+7. Click **Attach** again on **attrib.exe** in the left list.
    Expected: the log says "already attached to this process" and the red warning
    is still on the Auto Asm tab.
 
-**PASS if:** the red 32-bit message is shown and both buttons stay greyed out.
+**PASS if:** the red 32-bit message is shown, both buttons stay greyed out, and
+**attrib.exe** is listed in Modules.
 
 **FAIL if:** the message is missing, a button works, or the tool offers to build
 code anyway.
@@ -313,6 +326,7 @@ Step 3 observed: ___
 Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
+Step 7 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

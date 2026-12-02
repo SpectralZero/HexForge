@@ -528,6 +528,114 @@ void run_asm_tests(void) {
             CHECK(n == 10 && ret == 1 && ((int64_t (*)(void))f15)() == INT64_MIN,
                   "executes: exact negative int64 boundary survives parsing");
 
+            /* Widened ISA forms, executed. Each function is assembled from the
+             * new mnemonics and called; a wrong opcode or ModRM would return a
+             * wrong value or fault, which the decode test alone cannot catch. */
+
+            /* adc: long long adc3(long long rcx) { adc rcx, 3; mov rax, rcx; ret } */
+            at = 0;
+            at += umf_asm_encode("adc rcx, 3", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("mov rax, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                long long (*fn)(long long) = (long long (*)(long long))page;
+                /* CF is undefined on entry; with CF=0 adc adds 3 exactly. */
+                CHECK(at > 0 && fn(10) == 13 && fn(-1) == 2,
+                      "executes: adc rcx,3 adds the immediate");
+            }
+
+            /* sbb: long long sbb3(long long rcx) { sbb rcx, 3; mov rax, rcx; ret } */
+            at = 0;
+            at += umf_asm_encode("sbb rcx, 3", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("mov rax, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                long long (*fn)(long long) = (long long (*)(long long))page;
+                CHECK(at > 0 && fn(10) == 7 && fn(0) == -3,
+                      "executes: sbb rcx,3 subtracts the immediate");
+            }
+
+            /* setcc: int iszero(long long rcx) { test rcx,rcx; sete al; movzx eax,al; ret } */
+            at = 0;
+            at += umf_asm_encode("test rcx, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("sete al", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("movzx eax, al", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                int (*fn)(long long) = (int (*)(long long))page;
+                CHECK(at > 0 && fn(0) == 1 && fn(5) == 0,
+                      "executes: sete sets AL from the zero flag");
+            }
+
+            /* setcc with a high-numbered byte register needs REX. Use SIL, not
+             * SPL: SPL is the low byte of RSP, so a leaf that writes it and then
+             * returns faults on the corrupted stack pointer. That is correct CPU
+             * behaviour, not an encoder bug - the earlier draft of this test used
+             * SPL and crashed for exactly that reason. */
+            at = 0;
+            at += umf_asm_encode("test rcx, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("setne sil", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("movzx eax, sil", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                int (*fn)(long long) = (int (*)(long long))page;
+                CHECK(at > 0 && fn(0) == 0 && fn(5) == 1,
+                      "executes: setne sil needs and gets a REX prefix");
+            }
+
+            /* The SPL form is still verified as an encoding (it is legal), just
+             * never executed: writing SPL destroys RSP. */
+            CHECK(bytes_eq("setge spl", R, (const uint8_t[]){0x40,0x0F,0x9D,0xC4}, 4),
+                  "setge spl = 40 0F 9D C4 (legal, not executable in a ret leaf)");
+
+            /* bsf: int first_bit(long long rcx) { bsf rax, rcx; ret } (count from 1) */
+            at = 0;
+            at += umf_asm_encode("bsf rax, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                long long (*fn)(long long) = (long long (*)(long long))page;
+                CHECK(at > 0 && fn(0x10) == 4 && fn(1) == 0,
+                      "executes: bsf finds the lowest set bit of a 64-bit register");
+            }
+
+            /* bsr: int last_bit(long long rcx) { bsr rax, rcx; ret } */
+            at = 0;
+            at += umf_asm_encode("bsr rax, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                long long (*fn)(long long) = (long long (*)(long long))page;
+                CHECK(at > 0 && fn(0x11) == 4 && fn(0x8000) == 15,
+                      "executes: bsr finds the highest set bit");
+            }
+
+            /* bts/btr/btc with an immediate bit index, plus bt to read it back.
+             * long long bits(long long rcx) {
+             *     bts rcx, 5; btr rcx, 0; btc rcx, 1; mov rax, rcx; ret } */
+            at = 0;
+            at += umf_asm_encode("bts rcx, 5", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("btr rcx, 0", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("btc rcx, 1", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("mov rax, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                long long (*fn)(long long) = (long long (*)(long long))page;
+                /* 0b11 -> bts bit5 (0x23) -> btr bit0 (0x22) -> btc bit1 clears it (0x20) */
+                CHECK(at > 0 && fn(0x3) == 0x20,
+                      "executes: bts/btr/btc immediate forms change exactly the named bits");
+            }
+
+            /* xchg: long long swap(long long rcx) { mov rax, 0x99; xchg rax, rcx; ret }
+             * returns the old rax, and leaves rax holding the incoming rcx. */
+            at = 0;
+            at += umf_asm_encode("mov rax, 0x99", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("xchg rax, rcx", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            at += umf_asm_encode("ret", (uint64_t)(page + at), page + at, 32, err, sizeof(err));
+            {
+                long long (*fn)(long long) = (long long (*)(long long))page;
+                CHECK(at > 0 && fn(0x1234) == 0x1234,
+                      "executes: xchg rax,rcx swaps without corrupting either operand");
+            }
+
             VirtualFree(page, 0, MEM_RELEASE);
         }
     }

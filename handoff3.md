@@ -27,7 +27,7 @@ HexForge is two programs that share one C core:
 What works (FRESH, 2026-12-02): the whole Debug build compiles (14 targets,
 exit 0); the synthetic debugger-controller suite passes 402/0; the read-only patch
 admission suite passes 432/0; the model-only injection suite passes 151/0; the
-engine suite passes 622/0 and the encoder suite passes 202/0. The data suite's
+engine suite passes 631/0 and the encoder suite passes 211/0. The data suite's
 **model** checks are green (2186/0 on runs where the native cycles pass), and A3
 publication is covered on both a sealed-PE model and the owned native fixture.
 
@@ -1208,7 +1208,7 @@ A full day of measurement on 2026-12-02 changed the diagnosis. The deep log is
     met it, a loaded sample did not.
   Controller model **402/0**; native clean run 872/0; data **2186/0** on a clean
   run (A4 identity checks added); injection 151/0; admission 432/0; engine 569/0;
-  encoder 202/0. **A3 is closed by feature-scoped certification (§9.8):** every
+  encoder 211/0. **A3 is closed by feature-scoped certification (§9.8):** every
   non-watchpoint operation is certified; the detach rate applies only to Find
   Writes, which is opt-in behind an acknowledgement. Phase C stays blocked (four
   slots multiply the window); **A4 is unblocked and has started** (script-identity
@@ -1476,17 +1476,19 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   Still absent: nothing in E's code-level gate.
   **ISA forms: DONE 2026-12-02** — `src/mem/umf_asm.c` gained `adc`, `sbb`,
   `setcc`, `bsf`, `bsr`, `bt`/`bts`/`btr`/`btc` (register and imm8 forms) and
-  `xchg`, each checked as exact Intel bytes and decoded back through Zydis
-  (encoder suite 202/0). **Cave publication was deliberately NOT widened:** the
-  publisher admits only a 10-byte `B8 imm32 E9 return` body because any
-  arithmetic would clobber flags the original instruction did not, and a
-  concurrent thread could observe them. A test that assumed otherwise was
-  corrected to assert that refusal (§C.37). Status: **code gate met (manual rows
-  open)**.
+  `xchg`, each checked as exact Intel bytes, decoded back through Zydis, **and
+  executed** (assemble into RWX memory and call) — encoder suite 211/0.
+  **Scope question answered (§C.38):** the plan's "wider verified
+  relocation/ISA forms" splits into encoder forms (done), cave publication
+  (deliberately narrow: one `B8 imm32 E9 return` body, because it changes
+  neither stack nor flags) and engine trampoline relocation (appendix A, not a
+  tool/publisher concern). Publication was never in scope to widen, and its
+  narrowness is a safety property, not an unfinished item. Status: **code gate
+  met (manual rows open)**.
 - **Blocking.** Only the manual rows (§17), which `manual_tests.md` now scripts.
 - **Done looks like.** Emitted C++ compiles and asserts offsets (**done**); XREFs
   persist by module+RVA across restarts (**done**); admitted ISA forms are
-  decode-verified (**done**).
+  decode- **and execution**-verified (**done**).
 
 ### F — Lua workbench and local packaging
 
@@ -1618,7 +1620,7 @@ Non-negotiable, in order:
    mutation, stale-undo cross-owner refusal, and the manual rows.
 4. Re-run the engine suite, encoder suite, full data suite, and GUI `--selftest`
    and replace every STALE number in this document with FRESH evidence. Engine
-   622/0, encoder 202/0, data 2186/0 are FRESH; **GUI `--selftest` is still not
+   631/0, encoder 211/0, data 2186/0 are FRESH; **GUI `--selftest` is still not
    run** (needs an elevated real environment).
 5. Close the manual rows in §17, or explicitly re-label them as still open.
 6. No commit, no phase skip, and no "complete" statement before 2–5.
@@ -1734,6 +1736,10 @@ $env:UMF_TEST_ONLY = 'asm'; .\build\Debug\umf_test.exe   # encoder-only (STALE 1
 # Scan benchmark (B4): AVX2-vs-scalar equivalence plus the dated baseline.
 # Scans its own process (read-only); never reserves a debugger.
 .\build\Release\hexforge_scan_bench.exe
+
+# 32-bit target detection (manual test 19.18's code path). Spawns
+# SysWOW64\attrib.exe, attaches, and asserts x86 detection plus a refused script.
+.\build\Debug\hexforge_32bit_probe.exe
 
 # Full headless data/backend suite
 .\build\Debug\hexforge_data_test.exe
@@ -1894,7 +1900,7 @@ $pass = 0; 1..20 | ForEach-Object { .\build\Debug\hexforge_debugger_native_test.
    certified, Find Writes opt-in with a warning. Both candidate mitigations were
    measured and regressed.
 2. ~~**Do the engine/encoder/data/GUI suites still pass?**~~
-   **MOSTLY RESOLVED 2026-12-02 (§8.4).** Engine 622/0, encoder 202/0, patch
+   **MOSTLY RESOLVED 2026-12-02 (§8.4).** Engine 631/0, encoder 211/0, patch
    admission 432/0, injection 151/0, data controller slice 402/0, and the model
    slices of the full data suite all pass. Full headless data/backend is
    **2186/0 on clean runs**, but it also runs the native debugger cycles and

@@ -291,6 +291,21 @@ add_executable(hexforge_scan_bench
 target_include_directories(hexforge_scan_bench PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(hexforge_scan_bench PRIVATE Zydis::Zydis advapi32)
 
+# Phase E / manual test 19.18: verify a real 32-bit target is detected and
+# refuses script patching. Spawns SysWOW64\attrib.exe (a genuine x86 image;
+# SysWOW64\notepad.exe is a stub that redirects to the x64 packaged app).
+add_executable(hexforge_32bit_probe
+    tests/probe_32bit.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    tool/patch_admission.cpp
+    tool/leaf_cave.cpp
+    src/mem/umf_asm.c
+)
+target_include_directories(hexforge_32bit_probe PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(hexforge_32bit_probe PRIVATE Zydis::Zydis advapi32)
+
 # Deterministic ownership failures run independently of real process fixtures.
 add_executable(hexforge_controller_test
     tests/test_debug_controller.cpp
