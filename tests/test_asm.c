@@ -210,6 +210,60 @@ void run_asm_tests(void) {
     CHECK(rejects("mov xmm0, 1", R), "unsupported XMM immediate form cannot encode as a GPR move");
     CHECK(rejects("imul eax, 5", R), "unsupported immediate-as-rm operand is refused");
 
+    CHECK(rejects("mov rax, 18446744073709551616", R), "decimal immediate overflow is refused");
+    CHECK(rejects("mov rax, 0x10000000000000000", R), "hex immediate overflow is refused");
+    CHECK(rejects("mov rax, -9223372036854775809", R), "negative immediate overflow is refused");
+    CHECK(rejects("dq 10000000000000000", R), "data integer overflow is refused");
+    CHECK(rejects("mov eax, [rax+0x7FFFFFFFFFFFFFFF+1]", R), "displacement addition cannot overflow");
+    CHECK(rejects("mov eax, [rax-0x8000000000000000]", R), "displacement negation cannot overflow");
+    CHECK(rejects("mov eax, [rax]junk", R), "memory operand cannot discard trailing text");
+    CHECK(rejects("mov eax, 1,", R), "trailing empty operand is refused");
+    CHECK(rejects("mov eax,,1", R), "interior empty operand is refused");
+    CHECK(rejects("mov eax, [rcx+]", R), "trailing memory operator is refused");
+    CHECK(rejects("mov eax, [rcx-rdx]", R), "unencodable register subtraction is refused");
+    CHECK(bytes_eq("mov eax, [rcx--0x10]", R, (const uint8_t[]){0x8B,0x41,0x10}, 3),
+          "double minus in a memory displacement preserves its positive sign");
+    CHECK(bytes_eq("mov eax, [rcx+-0x10]", R, (const uint8_t[]){0x8B,0x41,0xF0}, 3),
+          "unary negative memory displacement preserves its negative sign");
+    CHECK(rt("mov rax, -9223372036854775808", R, "mov", "rax"), "INT64_MIN still round-trips");
+    CHECK(bytes_eq("dq FFFFFFFFFFFFFFFF", R,
+                   (const uint8_t[]){0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, 8),
+          "full unsigned qword bit patterns remain valid");
+    {
+        char line[640];
+        memset(line, ' ', sizeof(line));
+        memcpy(line, "mov eax, 1", 10);
+        memcpy(line + 620, "junk", 4);
+        line[639] = 0;
+        CHECK(rejects(line, R), "overlong instruction cannot assemble its valid prefix");
+
+        memset(line, ' ', sizeof(line));
+        memcpy(line, "mov eax, 1", 10);
+        memcpy(line + 230, "junk", 4);
+        line[234] = 0;
+        CHECK(rejects(line, R), "overlong operand cannot assemble its valid prefix");
+
+        memcpy(line, "db ", 3);
+        memset(line + 3, '0', 128);
+        memcpy(line + 131, "junk", 5);
+        CHECK(rejects(line, R), "overlong data token cannot assemble its valid prefix");
+
+        memcpy(line, "db ", 3);
+        memset(line + 3, '0', 126);
+        line[129] = '1'; line[130] = 0;
+        CHECK(bytes_eq(line, R, (const uint8_t[]){1}, 1), "exact data-token boundary is accepted");
+
+        memset(line, ' ', sizeof(line));
+        memcpy(line, "nop", 3); line[511] = 0;
+        CHECK(rt(line, R, "nop", NULL), "exact instruction-line boundary is accepted");
+        line[511] = ' '; line[512] = 0;
+        CHECK(rejects(line, R), "instruction-line boundary plus one is refused");
+
+        memcpy(line, "nop //", 6);
+        memset(line + 6, 'x', sizeof(line) - 7); line[639] = 0;
+        CHECK(rt(line, R, "nop", NULL), "long comments are stripped without truncating code");
+    }
+
     /* ── shifts / rotates ── */
     CHECK(bytes_eq("shl eax, 3", R, (const uint8_t[]){0xC1,0xE0,0x03}, 3), "shl eax,3 = C1 E0 03");
     CHECK(bytes_eq("shl eax, 1", R, (const uint8_t[]){0xD1,0xE0}, 2), "shl eax,1 uses the short form");
@@ -467,6 +521,12 @@ void run_asm_tests(void) {
                 CHECK(ok && fn(0xABCDEF) == 0xABCDEF,
                       "executes: pushad/popad restores a clobbered register");
             }
+
+            uint8_t* f15 = page + 2048;
+            size_t n = umf_asm_encode("mov rax, -9223372036854775808", (uint64_t)f15, f15, 32, err, sizeof(err));
+            size_t ret = umf_asm_encode("ret", (uint64_t)(f15 + n), f15 + n, 32, err, sizeof(err));
+            CHECK(n == 10 && ret == 1 && ((int64_t (*)(void))f15)() == INT64_MIN,
+                  "executes: exact negative int64 boundary survives parsing");
 
             VirtualFree(page, 0, MEM_RELEASE);
         }

@@ -105,17 +105,23 @@ static int parse_num(const char* s, int default_hex, int64_t* out) {
     else if (*s == '+') s++;
     if (!*s) return 0;
     int base = default_hex ? 16 : 10;
-    const char* digits = s;
     size_t len = strlen(s);
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; digits = s + 2; }
-    else if (len > 1 && (s[len - 1] == 'h' || s[len - 1] == 'H')) { base = 16; }
-    char* end = NULL;
-    unsigned long long v = _strtoui64(digits, &end, base);
-    if (end == digits) return 0;
-    /* allow a trailing 'h' marker */
-    if (*end == 'h' || *end == 'H') end++;
-    if (*end != 0) return 0;
-    *out = neg ? -(int64_t)v : (int64_t)v;
+    if (len > 1 && (s[len - 1] == 'h' || s[len - 1] == 'H')) { base = 16; len--; }
+    size_t start = 0;
+    if (len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; start = 2; }
+    if (start == len) return 0;
+    uint64_t v = 0;
+    for (size_t i = start; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int d = c >= '0' && c <= '9' ? c - '0'
+              : c >= 'a' && c <= 'f' ? c - 'a' + 10
+              : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0 || d >= base || v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) return 0;
+        v = v * (uint64_t)base + (uint64_t)d;
+    }
+    if (neg && v > (uint64_t)INT64_MAX + 1) return 0;
+    uint64_t bits = neg ? 0ull - v : v;
+    memcpy(out, &bits, sizeof(bits));
     return 1;
 }
 
@@ -168,21 +174,37 @@ static int parse_mem(const char* s, Operand* o, char* err, size_t ec) {
     while (*s && *s != ']' && bn < sizeof(body) - 1) body[bn++] = *s++;
     body[bn] = 0;
     if (*s != ']') return fail(err, ec, "missing ']' in memory operand");
+    if (*trim((char*)s + 1)) return fail(err, ec, "unexpected text after memory operand");
 
     /* split into +/- terms */
-    int sign = 1; size_t i = 0;
+    int sign = 1, need_term = 1, unary = 0, had_term = 0; size_t i = 0;
     while (body[i]) {
         while (body[i] == ' ' || body[i] == '\t') i++;
-        if (body[i] == '+') { sign = 1; i++; continue; }
-        if (body[i] == '-') { sign = -1; i++; continue; }
+        if (body[i] == '+' || body[i] == '-') {
+            int next = body[i] == '-' ? -1 : 1;
+            if (need_term) {
+                if (unary) return fail(err, ec, "empty memory term");
+                sign *= next;
+                unary = 1;
+            } else {
+                sign = next;
+                need_term = 1;
+                unary = 0;
+            }
+            i++; continue;
+        }
         if (!body[i]) break;
         char term[80]; size_t tn = 0;
         while (body[i] && body[i] != '+' && body[i] != '-' && tn < sizeof(term) - 1) term[tn++] = body[i++];
+        if (body[i] && body[i] != '+' && body[i] != '-') return fail(err, ec, "memory term too long");
         term[tn] = 0;
         char* t = trim(term);
         if (!*t) continue;
+        need_term = 0;
+        had_term = 1;
         char* star = strchr(t, '*');
         if (star) {
+            if (sign < 0) return fail(err, ec, "cannot subtract an index register");
             *star = 0; char* a = trim(t); char* bb = trim(star + 1);
             Operand rtmp; int64_t sc;
             char* regtok = a; char* sctok = bb;
@@ -197,6 +219,7 @@ static int parse_mem(const char* s, Operand* o, char* err, size_t ec) {
         }
         Operand rtmp;
         if (reg_lookup(t, &rtmp)) {
+            if (sign < 0) return fail(err, ec, "cannot subtract a base/index register");
             if (rtmp.reg_size != 8) return fail(err, ec, "memory base/index must be a 64-bit register");
             if (!o->mem.has_base) { o->mem.has_base = 1; o->mem.base = rtmp.reg_idx; }
             else if (!o->mem.has_index) { o->mem.has_index = 1; o->mem.index = rtmp.reg_idx; o->mem.scale = 1; }
@@ -204,15 +227,24 @@ static int parse_mem(const char* s, Operand* o, char* err, size_t ec) {
         } else {
             int64_t d;
             if (!parse_num(t, 1 /*hex default for addresses*/, &d)) return fail(err, ec, "bad term in memory operand");
-            o->mem.disp += sign * d;
+            if (sign < 0) {
+                if (d == INT64_MIN) return fail(err, ec, "displacement overflow");
+                d = -d;
+            }
+            if ((d > 0 && o->mem.disp > INT64_MAX - d) ||
+                (d < 0 && o->mem.disp < INT64_MIN - d)) return fail(err, ec, "displacement overflow");
+            o->mem.disp += d;
         }
     }
+    if (!had_term || need_term) return fail(err, ec, "empty memory term");
     if (o->mem.has_index && o->mem.index == 4) return fail(err, ec, "rsp cannot be an index register");
     return 1;
 }
 
 static int parse_operand(const char* raw, Operand* o, char* err, size_t ec) {
-    char buf[200]; strncpy_s(buf, sizeof(buf), raw, _TRUNCATE);
+    char buf[200];
+    if (strlen(raw) >= sizeof(buf)) return fail(err, ec, "operand too long");
+    strcpy_s(buf, sizeof(buf), raw);
     char* s = trim(buf);
     memset(o, 0, sizeof(*o));
     if (!*s) { o->kind = O_NONE; return 1; }
@@ -323,18 +355,19 @@ static int gpr_prefixes(int size, uint8_t* pre, int* npre, int* rexW, char* err,
 size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, char* err, size_t ec) {
     if (err && ec) err[0] = 0;
     char work[512];
-    strncpy_s(work, sizeof(work), line ? line : "", _TRUNCATE);
-    /* strip comments */
-    for (char* c = work; *c; c++) {
-        if (*c == ';') { *c = 0; break; }
-        if (c[0] == '/' && c[1] == '/') { *c = 0; break; }
-    }
+    if (!line) line = "";
+    size_t len = 0;
+    while (line[len] && line[len] != ';' && !(line[len] == '/' && line[len + 1] == '/')) len++;
+    if (len >= sizeof(work)) return fail(err, ec, "instruction line too long");
+    memcpy(work, line, len);
+    work[len] = 0;
     char* s = trim(work);
     if (!*s) return 0;                 /* blank/comment: 0 bytes, empty err */
 
     /* split mnemonic | operand string */
     char mn[16]; size_t mi = 0;
     while (*s && *s != ' ' && *s && *s != '\t' && mi < sizeof(mn) - 1) mn[mi++] = (char)tolower((unsigned char)*s++);
+    if (*s && *s != ' ' && *s != '\t') return fail(err, ec, "mnemonic too long");
     mn[mi] = 0;
     char* rest = trim(s);
 
@@ -352,7 +385,8 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
             size_t tn = 0; int depth = 0;
             while (*c && (depth || (*c != ',' && *c != ' ' && *c != '\t'))) {
                 if (*c == '(') depth++; else if (*c == ')' && depth) depth--;
-                if (tn < sizeof(tok) - 1) tok[tn++] = *c;
+                if (tn == sizeof(tok) - 1) return fail(err, ec, "data token too long");
+                tok[tn++] = *c;
                 c++;
             }
             tok[tn] = 0;
@@ -381,6 +415,7 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
             if ((*c == ',' && depth == 0) || *c == 0) {
                 tok[tn] = 0;
                 char* tt = trim(tok);
+                if (!*tt && (nop > 0 || *c == ',')) return fail(err, ec, "empty operand");
                 if (*tt || nop > 0 || *c == ',') {
                     if (*tt) {
                         if (nop >= 3) return fail(err, ec, "too many operands");
@@ -390,7 +425,8 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
                 }
                 tn = 0;
                 if (*c == 0) break;
-            } else if (tn < sizeof(tok) - 1) {
+            } else {
+                if (tn == sizeof(tok) - 1) return fail(err, ec, "operand too long");
                 tok[tn++] = *c;
             }
         }

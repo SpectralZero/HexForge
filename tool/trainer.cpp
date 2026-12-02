@@ -8,11 +8,244 @@
 #include <cctype>
 #include <limits>
 #include <type_traits>
+#include <charconv>
+#include <memory>
+#include <new>
+#include <atomic>
+#include <algorithm>
+#include <iterator>
 
 namespace hx {
 
 const char kTrainerMagic[8]  = "HXFTRN1";   // 7 chars + NUL = 8 bytes
 const char kTrainerMagic2[8] = "HXFTRN2";   // v2: text + embedded cover image
+
+static std::string_view trimmed(std::string_view s) {
+    while (!s.empty() && isspace((unsigned char)s.front())) s.remove_prefix(1);
+    while (!s.empty() && isspace((unsigned char)s.back())) s.remove_suffix(1);
+    return s;
+}
+
+bool parse_uint64(std::string_view text, int base, uint64_t& out) {
+    text = trimmed(text);
+    if (!text.empty() && text.front() == '+') text.remove_prefix(1);
+    if (base == 16 && text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        text.remove_prefix(2);
+    if (text.empty() || (base != 10 && base != 16)) return false;
+    uint64_t value = 0;
+    auto r = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    if (r.ec != std::errc{} || r.ptr != text.data() + text.size()) return false;
+    out = value;
+    return true;
+}
+
+bool parse_int64(std::string_view text, int base, int64_t& out) {
+    text = trimmed(text);
+    bool negative = !text.empty() && text.front() == '-';
+    if (negative || (!text.empty() && text.front() == '+')) text.remove_prefix(1);
+    if (text.empty() || text.front() == '+' || text.front() == '-' || isspace((unsigned char)text.front()))
+        return false;
+    uint64_t value = 0;
+    uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1 : 0);
+    if (!parse_uint64(text, base, value) || value > limit) return false;
+    out = negative ? (value == limit ? INT64_MIN : -(int64_t)value) : (int64_t)value;
+    return true;
+}
+
+bool parse_typed_value(ScanType type, std::string_view text, void* out, std::string* error) {
+    if (error) error->clear();
+    auto fail = [&] { if (error) *error = "invalid or out-of-range value"; return false; };
+    text = trimmed(text);
+    if (!out || text.empty()) return fail();
+    auto parse = [&](auto sample) {
+        using T = decltype(sample);
+        T value{};
+        if constexpr (std::is_integral_v<T>) {
+            size_t sign = text.front() == '+' || text.front() == '-' ? 1 : 0;
+            int base = text.size() >= sign + 2 && text[sign] == '0' &&
+                       (text[sign + 1] == 'x' || text[sign + 1] == 'X') ? 16 : 10;
+            int64_t parsed = 0;
+            if (!parse_int64(text, base, parsed) || parsed < std::numeric_limits<T>::min() ||
+                parsed > std::numeric_limits<T>::max()) return fail();
+            value = (T)parsed;
+        } else {
+            auto digits = text;
+            bool negative = digits.front() == '-';
+            if (negative || digits.front() == '+') digits.remove_prefix(1);
+            if (digits.empty() || digits.front() == '+' || digits.front() == '-') return fail();
+            auto format = std::chars_format::general;
+            if (digits.size() >= 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+                digits.remove_prefix(2);
+                format = std::chars_format::hex;
+            }
+            if (digits.empty() || digits.front() == '+' || digits.front() == '-') return fail();
+            auto r = std::from_chars(digits.data(), digits.data() + digits.size(), value, format);
+            if (r.ec != std::errc{} || r.ptr != digits.data() + digits.size() || !std::isfinite(value)) return fail();
+            if (negative) value = -value;
+        }
+        memcpy(out, &value, sizeof(value));
+        return true;
+    };
+    switch (type) {
+        case ScanType::I8: return parse(int8_t{});
+        case ScanType::I16: return parse(int16_t{});
+        case ScanType::I32: return parse(int32_t{});
+        case ScanType::I64: return parse(int64_t{});
+        case ScanType::F32: return parse(float{});
+        case ScanType::F64: return parse(double{});
+    }
+    return fail();
+}
+
+bool parse_scan_value(ScanType type, std::string_view text, ScanValue& out, std::string* error) {
+    uint8_t bytes[8] = {};
+    if (!parse_typed_value(type, text, bytes, error)) return false;
+    if (type == ScanType::F32 || type == ScanType::F64) {
+        double value = 0;
+        if (type == ScanType::F32) {
+            if (!parse_typed_value(ScanType::F64, text, &value, error)) return false;
+        } else {
+            memcpy(&value, bytes, sizeof(value));
+        }
+        ScanValue query{value};
+        if (!prepare_scan_value(type, query)) {
+            if (error) *error = "scan query is outside the native type range";
+            return false;
+        }
+        out = query;
+        return true;
+    }
+    int64_t value = 0;
+    switch (type) {
+        case ScanType::I8: { int8_t v; memcpy(&v, bytes, sizeof(v)); value = v; break; }
+        case ScanType::I16: { int16_t v; memcpy(&v, bytes, sizeof(v)); value = v; break; }
+        case ScanType::I32: { int32_t v; memcpy(&v, bytes, sizeof(v)); value = v; break; }
+        case ScanType::I64: memcpy(&value, bytes, sizeof(value)); break;
+        default: return false;
+    }
+    out = value;
+    return true;
+}
+
+bool write_typed(const Target& target, uintptr_t addr, ScanType type, std::string_view text, std::string* error) {
+    uint8_t bytes[8] = {};
+    if (!parse_typed_value(type, text, bytes, error)) return false;
+    size_t size = type_size(type);
+    if (!addr || size > UINTPTR_MAX - addr) {
+        if (error) *error = "invalid write span";
+        return false;
+    }
+    if (!target.write(addr, bytes, size)) {
+        if (error) *error = "value write failed";
+        return false;
+    }
+    return true;
+}
+
+static bool file_error(std::string* error, const char* operation, DWORD code) {
+    if (error) *error = std::string(operation) + " (Windows error " + std::to_string(code) + ")";
+    return false;
+}
+
+bool read_file(const std::wstring& path, size_t limit, std::string& out, std::string* error) {
+    if (error) error->clear();
+    if (path.empty() || path.find(L'\0') != path.npos) return file_error(error, "invalid file path", ERROR_INVALID_NAME);
+    HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return file_error(error, "could not open file", GetLastError());
+    std::unique_ptr<void, decltype(&CloseHandle)> file(raw, CloseHandle);
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(raw, &size)) return file_error(error, "could not measure file", GetLastError());
+    if (size.QuadPart < 0 || (uint64_t)size.QuadPart > limit) {
+        if (error) *error = "file exceeds its byte budget";
+        return false;
+    }
+    try {
+        std::string bytes((size_t)size.QuadPart, '\0');
+        size_t done = 0;
+        while (done < bytes.size()) {
+            DWORD n = (DWORD)std::min<size_t>(bytes.size() - done, 1u << 20), got = 0;
+            if (!ReadFile(raw, bytes.data() + done, n, &got, nullptr))
+                return file_error(error, "incomplete file read", GetLastError());
+            if (got != n) return file_error(error, "incomplete file read", ERROR_HANDLE_EOF);
+            done += got;
+        }
+        if (!CloseHandle(file.release())) return file_error(error, "could not close file", GetLastError());
+        out = std::move(bytes);
+        return true;
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "out of memory";
+        return false;
+    }
+}
+
+bool save_file(const std::wstring& path, std::string_view bytes, std::string* error) {
+    if (error) error->clear();
+    if (path.empty() || path.find(L'\0') != path.npos) return file_error(error, "invalid file path", ERROR_INVALID_NAME);
+    size_t slash = path.find_last_of(L"\\/");
+    std::wstring folder = slash == std::wstring::npos ? L"" : path.substr(0, slash + 1);
+    static std::atomic<uint64_t> sequence{0};
+    std::wstring temp;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    bool replacing = attributes != INVALID_FILE_ATTRIBUTES;
+    if (replacing && (attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)))
+        return file_error(error, "destination is read-only or a directory", ERROR_ACCESS_DENIED);
+    if (!replacing && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+        return file_error(error, "could not inspect destination", GetLastError());
+    for (int i = 0; i < 32; ++i) {
+        temp = folder + L".hexforge-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+               std::to_wstring(sequence.fetch_add(1)) + L".tmp";
+        if (replacing) {
+            // CopyFile preserves existing security/stream attributes, including
+            // EFS metadata, before we replace only the staged file's main data.
+            if (!CopyFileW(path.c_str(), temp.c_str(), TRUE)) {
+                DWORD code = GetLastError();
+                if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+                // A failed copy may leave a partial destination. Do not delete
+                // an uncertain path; the original is still intact.
+                return file_error(error, "could not stage destination; any partial temporary file was retained", code);
+            }
+            file = CreateFileW(temp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                DWORD code = GetLastError();
+                DeleteFileW(temp.c_str());
+                return file_error(error, "could not open staged destination", code);
+            }
+        } else {
+            file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        if (file != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS)
+            return file_error(error, "could not create temporary file", GetLastError());
+    }
+    if (file == INVALID_HANDLE_VALUE) return file_error(error, "temporary filename collisions", ERROR_FILE_EXISTS);
+    DWORD failure = ERROR_SUCCESS;
+    size_t done = 0;
+    while (done < bytes.size()) {
+        DWORD n = (DWORD)std::min<size_t>(bytes.size() - done, 1u << 20), put = 0;
+        if (!WriteFile(file, bytes.data() + done, n, &put, nullptr) || put != n) {
+            failure = GetLastError();
+            if (!failure) failure = ERROR_WRITE_FAULT;
+            break;
+        }
+        done += put;
+    }
+    if (!failure && !SetEndOfFile(file)) failure = GetLastError();
+    if (!failure && !FlushFileBuffers(file)) failure = GetLastError();
+    if (!CloseHandle(file) && !failure) failure = GetLastError();
+    if (!failure) {
+        // One same-directory rename, without COPY_ALLOWED: unlike ReplaceFile's
+        // multi-step failure states, there is no delete-then-move cleanup window.
+        DWORD flags = MOVEFILE_WRITE_THROUGH | (replacing ? MOVEFILE_REPLACE_EXISTING : 0);
+        if (!MoveFileExW(temp.c_str(), path.c_str(), flags)) failure = GetLastError();
+    }
+    if (failure) {
+        DeleteFileW(temp.c_str());
+        return file_error(error, "file save failed", failure);
+    }
+    return true;
+}
 
 static std::string sanitize(const std::string& in) {
     std::string o;
@@ -58,10 +291,10 @@ static std::string unesc_script(const std::string& in) {
 }
 
 static std::string module_utf8(const std::wstring& name) {
-    if (name.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, name.data(), (int)name.size(), nullptr, 0, nullptr, nullptr);
+    if (name.empty() || name.size() > kMaxTrainerMetadata) return {};
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), (int)name.size(), nullptr, 0, nullptr, nullptr);
     std::string s((size_t)n, 0);
-    if (n) WideCharToMultiByte(CP_UTF8, 0, name.data(), (int)name.size(), s.data(), n, nullptr, nullptr);
+    if (n) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), (int)name.size(), s.data(), n, nullptr, nullptr);
     return s;
 }
 
@@ -78,24 +311,13 @@ static std::string pointer_offsets(const PtrChain& chain) {
 }
 
 static bool parse_hex(const std::string& text, uint64_t& value) {
-    size_t start = text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0 ? 2 : 0;
-    if (start == text.size()) return false;
-    value = 0;
-    for (size_t i = start; i < text.size(); ++i) {
-        unsigned char ch = (unsigned char)text[i];
-        int d = ch >= '0' && ch <= '9' ? ch - '0'
-              : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
-              : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
-        if (d < 0 || value > (UINT64_MAX - (uint64_t)d) / 16) return false;
-        value = value * 16 + (uint64_t)d;
-    }
-    return true;
+    return parse_uint64(text, 16, value);
 }
 
 static bool parse_pointer(const std::string& module, const std::string& root,
                           const std::string& offsets, PtrChain& out) {
     std::string name = unesc_script(module);
-    if (name.empty() || name.find_first_of("\r\n\0", 0, 3) != std::string::npos) return false;
+    if (name.empty() || name.size() > kMaxTrainerMetadata || name.find_first_of("\r\n\0", 0, 3) != std::string::npos) return false;
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), (int)name.size(), nullptr, 0);
     if (!n) return false;
     out.module.resize((size_t)n);
@@ -107,12 +329,8 @@ static bool parse_pointer(const std::string& module, const std::string& root,
     do {
         size_t comma = offsets.find(',', start);
         std::string token = offsets.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        bool negative = !token.empty() && token[0] == '-';
-        if (negative || (!token.empty() && token[0] == '+')) token.erase(0, 1);
-        uint64_t magnitude = 0;
-        uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
-        if (!parse_hex(token, magnitude) || magnitude > limit || out.offsets.size() >= 16) return false;
-        int64_t off = negative ? (magnitude == limit ? INT64_MIN : -(int64_t)magnitude) : (int64_t)magnitude;
+        int64_t off = 0;
+        if (!parse_int64(token, 16, off) || out.offsets.size() >= 16) return false;
         out.offsets.push_back(off);
         if (comma == std::string::npos) break;
         start = comma + 1;
@@ -154,31 +372,19 @@ uintptr_t resolve_value_address(const Target& t, Cheat& c) {
 bool apply_value_cheat(const Target& t, Cheat& c, bool freezing) {
     uintptr_t a = resolve_value_address(t, c);
     if (!a) return false;
-    // Keep integers in integer form: routing int64 through double loses bits.
+    size_t length = strnlen_s(c.value, sizeof(c.value));
+    uint8_t parsed[8] = {};
+    if (length == sizeof(c.value) || c.freezeMode < 0 || c.freezeMode > 2 ||
+        !parse_typed_value(scan_type_of(c.type), std::string_view(c.value, length), parsed, &c.rtError)) {
+        if (c.rtError.empty()) c.rtError = "invalid value-cheat configuration";
+        return false;
+    }
     auto apply = [&](auto sample) {
         using T = decltype(sample);
         T current{};
         if (!t.read(a, &current, sizeof(current))) { c.rtError = "value read failed"; return false; }
-        char* end = nullptr;
-        errno = 0;
         T desired{};
-        bool valid = true;
-        if constexpr (std::is_integral_v<T>) {
-            const char* p = c.value;
-            while (isspace((unsigned char)*p)) ++p;
-            if (*p == '+' || *p == '-') ++p;
-            int base = p[0] == '0' && (p[1] == 'x' || p[1] == 'X') ? 16 : 10;
-            long long v = strtoll(c.value, &end, base);
-            valid = v >= std::numeric_limits<T>::min() && v <= std::numeric_limits<T>::max();
-            if (valid) desired = (T)v;
-        } else {
-            double v = strtod(c.value, &end);
-            valid = std::isfinite(v) && std::fabs(v) <= std::numeric_limits<T>::max();
-            if (valid) desired = (T)v;
-        }
-        valid = valid && errno != ERANGE && end != c.value;
-        if (end) while (isspace((unsigned char)*end)) ++end;
-        if (!valid || !end || *end) { c.rtError = "invalid or out-of-range value"; return false; }
+        memcpy(&desired, parsed, sizeof(desired));
         if (freezing && ((c.freezeMode == 1 && current >= desired) ||
                          (c.freezeMode == 2 && current <= desired))) return true;
         if (!t.write(a, &desired, sizeof(desired))) { c.rtError = "value write failed"; return false; }
@@ -196,6 +402,22 @@ bool apply_value_cheat(const Target& t, Cheat& c, bool freezing) {
 }
 
 std::string serialize_trainer(const TrainerDoc& doc) {
+    auto valid_text = [](std::string_view s, size_t limit) { return s.size() <= limit && s.find('\0') == s.npos; };
+    if (doc.cheats.size() > kMaxTrainerEntries || doc.image.size() > kMaxTrainerImage) return {};
+    for (const auto* s : {&doc.title, &doc.target, &doc.github, &doc.discord, &doc.author, &doc.version, &doc.imageName})
+        if (!valid_text(*s, kMaxTrainerMetadata)) return {};
+    for (const auto& c : doc.cheats) {
+        if (!memchr(c.label, 0, sizeof(c.label)) || !memchr(c.value, 0, sizeof(c.value)) ||
+            !memchr(c.note, 0, sizeof(c.note)) || !memchr(c.aob, 0, sizeof(c.aob)) ||
+            c.type < 0 || c.type > 5 || c.kind < 0 || c.kind > 3 || c.mode < 0 || c.mode > 1 ||
+            c.freezeMode < 0 || c.freezeMode > 2 || c.hotkey < 0 || c.hotkey > 255 ||
+            !valid_text(c.script, kMaxAsmSource)) return {};
+        if (c.kind == 3) {
+            std::string name = module_utf8(c.pointer.module);
+            if (name.empty() || !valid_text(name, kMaxTrainerMetadata) || name.find_first_of("\r\n") != name.npos ||
+                c.pointer.offsets.empty() || c.pointer.offsets.size() > 16) return {};
+        }
+    }
     std::string o = "HEXFORGE1\n";
     o += "#TITLE=" + sanitize(doc.title) + "\n";
     o += "#TARGET=" + sanitize(doc.target) + "\n";
@@ -221,153 +443,183 @@ std::string serialize_trainer(const TrainerDoc& doc) {
             o += '|' + esc_script(module_utf8(c.pointer.module)) + '|' + root + '|' + pointer_offsets(c.pointer);
         }
         o += '\n';
+        if (o.size() > kMaxTrainerText) return {};
     }
     return o;
 }
 
-bool parse_trainer(const std::string& text, TrainerDoc& out) {
-    out = TrainerDoc{};
-    out.cheats.clear();
-    size_t pos = 0;
-    bool sawHeader = false;
-    while (pos < text.size()) {
-        size_t nl = text.find('\n', pos);
-        std::string line = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-        pos = (nl == std::string::npos) ? text.size() : nl + 1;
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line.empty()) continue;
-
-        if (line == "HEXFORGE1") { sawHeader = true; continue; }
-        if (line[0] == '#') {
-            size_t eq = line.find('=');
-            if (eq != std::string::npos) {
-                std::string key = line.substr(1, eq - 1);
-                std::string val = line.substr(eq + 1);
-                if (key == "TITLE") out.title = val;
-                else if (key == "TARGET") out.target = val;
-                else if (key == "GITHUB") out.github = val;
-                else if (key == "DISCORD") out.discord = val;
-                else if (key == "AUTHOR") out.author = val;
-                else if (key == "VERSION") out.version = val;
-                else if (key == "IMAGE") out.imageName = val;
+bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error) {
+    if (error) error->clear();
+    size_t lineNo = 0;
+    auto fail = [&](const char* why) {
+        if (error) *error = "line " + std::to_string(lineNo) + ": " + why;
+        return false;
+    };
+    if (text.size() > kMaxTrainerText || text.find('\0') != text.npos) return fail("oversized text or embedded NUL");
+    try {
+        TrainerDoc parsed;
+        bool sawHeader = false;
+        std::string_view input(text);
+        while (!input.empty()) {
+            if (++lineNo > 65536) return fail("document exceeds its line budget");
+            size_t nl = input.find('\n');
+            std::string_view line = input.substr(0, nl);
+            input.remove_prefix(nl == input.npos ? input.size() : nl + 1);
+            while (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (trimmed(line).empty()) continue;
+            if (line == "HEXFORGE1") {
+                if (sawHeader || !parsed.cheats.empty()) return fail("misplaced or repeated header");
+                sawHeader = true;
+                continue;
             }
-            continue;
-        }
-
-        // Trailing pointer fields: module|rootOffsetHex|signedHexOffsets.
-        std::string f[15];
-        int nf = 0;
-        size_t start = 0;
-        for (size_t i = 0; i <= line.size() && nf < 15; ++i) {
-            if (i == line.size() || line[i] == '|') {
-                f[nf++] = line.substr(start, i - start);
-                start = i + 1;
-                if (i == line.size()) break;
-            }
-        }
-        if (nf >= 6) {
-            Cheat c;
-            snprintf(c.label, sizeof(c.label), "%s", f[0].c_str());
-            c.addr = (uintptr_t)strtoull(f[1].c_str(), nullptr, 16);
-            c.type = atoi(f[2].c_str());
-            snprintf(c.value, sizeof(c.value), "%s", f[3].c_str());
-            c.freeze = atoi(f[4].c_str()) != 0;
-            c.hotkey = atoi(f[5].c_str());
-            c.mode = (nf >= 7) ? atoi(f[6].c_str()) : 0;
-            if (nf >= 8) snprintf(c.note, sizeof(c.note), "%s", f[7].c_str());
-            c.freezeMode = (nf >= 9) ? atoi(f[8].c_str()) : 0;
-            c.kind = (nf >= 10) ? atoi(f[9].c_str()) : 0;
-            if (nf >= 11) snprintf(c.aob, sizeof(c.aob), "%s", f[10].c_str());
-            if (nf >= 12) c.script = unesc_script(f[11]);
-            if (c.kind == 3) {
-                if (nf < 15 || c.type < 0 || c.type > 5 || c.mode < 0 || c.mode > 1 ||
-                    c.freezeMode < 0 || c.freezeMode > 2 || !parse_pointer(f[12], f[13], f[14], c.pointer)) {
-                    out = TrainerDoc{};
-                    return false;
+            if (line.front() == '#') {
+                size_t eq = line.find('=');
+                if (eq == line.npos) continue;
+                auto key = line.substr(1, eq - 1), value = line.substr(eq + 1);
+                std::string* dest = key == "TITLE" ? &parsed.title : key == "TARGET" ? &parsed.target
+                    : key == "GITHUB" ? &parsed.github : key == "DISCORD" ? &parsed.discord
+                    : key == "AUTHOR" ? &parsed.author : key == "VERSION" ? &parsed.version
+                    : key == "IMAGE" ? &parsed.imageName : nullptr;
+                if (dest) {
+                    if (value.size() > kMaxTrainerMetadata || value.find('\r') != value.npos) return fail("invalid metadata");
+                    dest->assign(value);
                 }
-                c.addr = 0; // never trust a previous session's resolved address
+                continue;
             }
-            // A code cheat (NOP patch or script) always starts disarmed,
-            // regardless of the saved freeze bit.
+            if (parsed.cheats.size() == kMaxTrainerEntries || line.size() > kMaxTrainerRow)
+                return fail("entry or line exceeds its budget");
+            std::string_view f[15];
+            size_t nf = 0;
+            for (;;) {
+                if (nf == std::size(f)) return fail("too many fields");
+                size_t bar = line.find('|');
+                f[nf++] = line.substr(0, bar);
+                if (bar == line.npos) break;
+                line.remove_prefix(bar + 1);
+            }
+            if (nf < 6) return fail("incomplete cheat row");
+            Cheat c;
+            auto copy = [&](auto& dest, size_t index) {
+                if (index >= nf) return true;
+                if (f[index].size() >= sizeof(dest) || f[index].find('\r') != f[index].npos) return false;
+                memcpy(dest, f[index].data(), f[index].size());
+                dest[f[index].size()] = 0;
+                return true;
+            };
+            auto number = [&](size_t index, int min, int max, int& dest, bool optional = false) {
+                if (optional && (index >= nf || f[index].empty())) return true;
+                int64_t v = 0;
+                if (index >= nf || !parse_int64(f[index], 10, v) || v < min || v > max) return false;
+                dest = (int)v;
+                return true;
+            };
+            uint64_t address = 0;
+            int freeze = 0;
+            if (!copy(c.label, 0) || !copy(c.value, 3) || !copy(c.note, 7) || !copy(c.aob, 10) ||
+                !parse_uint64(f[1], 16, address) || address > UINTPTR_MAX ||
+                !number(2, 0, 5, c.type) || !number(4, 0, 1, freeze) || !number(5, 0, 255, c.hotkey) ||
+                !number(6, 0, 1, c.mode, true) || !number(8, 0, 2, c.freezeMode, true) ||
+                !number(9, 0, 3, c.kind, true)) return fail("invalid, overflowing or overlong field");
+            c.addr = (uintptr_t)address;
+            c.freeze = freeze != 0;
+            if (nf >= 12) c.script = unesc_script(std::string(f[11]));
+            if (c.script.size() > kMaxAsmSource || c.script.find('\0') != c.script.npos)
+                return fail("invalid script size or embedded NUL");
+            if (c.kind == 3) {
+                if (nf != 15 || !parse_pointer(std::string(f[12]), std::string(f[13]), std::string(f[14]), c.pointer))
+                    return fail("invalid pointer path");
+                c.addr = 0;
+            } else {
+                for (size_t i = 12; i < nf; ++i) if (!f[i].empty()) return fail("pointer fields on a non-pointer cheat");
+            }
             if (is_code_cheat(c)) c.freeze = false;
-            out.cheats.push_back(c);
+            parsed.cheats.push_back(std::move(c));
         }
+        if (!sawHeader && parsed.cheats.empty()) return fail("no trainer header or entries");
+        out = std::move(parsed);
+        return true;
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "out of memory";
+        return false;
     }
-    return sawHeader || !out.cheats.empty();
 }
 
-bool read_embedded_trainer(TrainerDoc& out, const std::wstring& exe_path) {
+bool read_embedded_trainer(TrainerDoc& out, const std::wstring& exe_path, std::string* error) {
+    if (error) error->clear();
+    auto fail = [&](const char* why) { if (error) *error = why; return false; };
     std::wstring path = exe_path;
     if (path.empty()) {
         wchar_t self[MAX_PATH];
-        if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return false;
+        DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+        if (!n || n == MAX_PATH) return fail("could not obtain a complete executable path");
         path = self;
     }
-    FILE* f = nullptr;
-    _wfopen_s(&f, path.c_str(), L"rb");
-    if (!f) return false;
-
-    _fseeki64(f, 0, SEEK_END);
-    long long sz = _ftelli64(f);
-    if (sz < 16) { fclose(f); return false; }
-
-    char magic[8] = {};
-    _fseeki64(f, sz - 8, SEEK_SET);
-    if (fread(magic, 1, 8, f) != 8) { fclose(f); return false; }
-
-    auto read_at = [&](long long off, void* dst, size_t n) -> bool {
-        _fseeki64(f, off, SEEK_SET);
-        return fread(dst, 1, n, f) == n;
+    if (path.find(L'\0') != path.npos) return fail("invalid executable path");
+    FILE* raw = nullptr;
+    _wfopen_s(&raw, path.c_str(), L"rb");
+    if (!raw) return fail("could not open executable");
+    std::unique_ptr<FILE, decltype(&fclose)> file(raw, fclose);
+    if (_fseeki64(raw, 0, SEEK_END) != 0) return fail("could not seek executable");
+    int64_t size = _ftelli64(raw);
+    if (size < 16) return fail("missing trainer footer");
+    auto read_at = [&](uint64_t offset, void* dest, size_t count) {
+        return offset <= (uint64_t)size && count <= (uint64_t)size - offset &&
+               _fseeki64(raw, (int64_t)offset, SEEK_SET) == 0 && fread(dest, 1, count, raw) == count;
     };
-
-    bool ok = false;
-    if (memcmp(magic, kTrainerMagic2, 8) == 0 && sz >= 24) {
-        uint64_t textLen = 0, imgLen = 0;
-        if (read_at(sz - 24, &textLen, 8) && read_at(sz - 16, &imgLen, 8) &&
-            textLen > 0 && (long long)(textLen + imgLen) <= sz - 24) {
-            std::string text(textLen, 0);
-            long long textOff = sz - 24 - (long long)imgLen - (long long)textLen;
-            if (read_at(textOff, text.data(), (size_t)textLen) && parse_trainer(text, out)) {
-                if (imgLen > 0) {
-                    out.image.resize((size_t)imgLen);
-                    read_at(sz - 24 - (long long)imgLen, out.image.data(), (size_t)imgLen);
-                }
-                ok = true;
-            }
-        }
-    } else if (memcmp(magic, kTrainerMagic, 8) == 0) {
-        uint64_t len = 0;
-        if (read_at(sz - 16, &len, 8) && len > 0 && (long long)len <= sz - 16) {
-            std::string text(len, 0);
-            if (read_at(sz - 16 - (long long)len, text.data(), (size_t)len))
-                ok = parse_trainer(text, out);
-        }
+    char magic[8] = {};
+    if (!read_at((uint64_t)size - 8, magic, 8)) return fail("incomplete trainer footer read");
+    uint64_t footer = memcmp(magic, kTrainerMagic2, 8) == 0 ? 24 : 16;
+    if (footer == 16 && memcmp(magic, kTrainerMagic, 8) != 0) return fail("unrecognized trainer footer");
+    if ((uint64_t)size < footer) return fail("truncated trainer footer");
+    uint64_t textLen = 0, imgLen = 0;
+    uint64_t body = (uint64_t)size - footer;
+    if (!read_at(body, &textLen, 8) || (footer == 24 && !read_at(body + 8, &imgLen, 8)))
+        return fail("incomplete trainer length read");
+    // Subtraction checks precede every cast/allocation; no signed casts or sum
+    // overflow can disguise a high-bit length as a small valid payload.
+    if (!textLen || textLen > kMaxTrainerText || imgLen > kMaxTrainerImage ||
+        textLen > body || imgLen > body - textLen) return fail("invalid trainer payload lengths");
+    try {
+        std::string text((size_t)textLen, '\0');
+        if (!read_at(body - imgLen - textLen, text.data(), text.size())) return fail("incomplete trainer text read");
+        TrainerDoc parsed;
+        if (!parse_trainer(text, parsed, error)) return false;
+        parsed.image.resize((size_t)imgLen);
+        if (imgLen && !read_at(body - imgLen, parsed.image.data(), parsed.image.size()))
+            return fail("incomplete trainer image read");
+        if (fclose(file.release()) != 0) return fail("could not close executable");
+        out = std::move(parsed);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return fail("out of memory");
     }
-    fclose(f);
-    return ok;
 }
 
-bool append_trainer_overlay(const std::wstring& exe_path, const TrainerDoc& doc) {
-    std::string payload = serialize_trainer(doc);
-    FILE* f = nullptr;
-    _wfopen_s(&f, exe_path.c_str(), L"ab");
-    if (!f) return false;
-    bool ok = fwrite(payload.data(), 1, payload.size(), f) == payload.size();
-    if (!doc.image.empty()) {
-        // v2: text + image
-        ok = ok && fwrite(doc.image.data(), 1, doc.image.size(), f) == doc.image.size();
+bool export_trainer(const std::wstring& output, const std::wstring& runner, const TrainerDoc& doc, std::string* error) {
+    if (error) error->clear();
+    try {
+        std::string payload = serialize_trainer(doc);
+        if (payload.empty()) { if (error) *error = "invalid or oversized trainer document"; return false; }
+        std::string bytes;
+        constexpr size_t maxExecutable = 256u << 20;
+        if (!read_file(runner, maxExecutable, bytes, error)) return false;
+        size_t extra = payload.size() + doc.image.size() + (doc.image.empty() ? 16 : 24);
+        if (extra > maxExecutable - bytes.size()) { if (error) *error = "export exceeds executable byte budget"; return false; }
+        bytes += payload;
         uint64_t textLen = payload.size(), imgLen = doc.image.size();
-        ok = ok && fwrite(&textLen, 1, 8, f) == 8;
-        ok = ok && fwrite(&imgLen, 1, 8, f) == 8;
-        ok = ok && fwrite(kTrainerMagic2, 1, 8, f) == 8;
-    } else {
-        // v1: text only
-        uint64_t len = payload.size();
-        ok = ok && fwrite(&len, 1, 8, f) == 8;
-        ok = ok && fwrite(kTrainerMagic, 1, 8, f) == 8;
+        if (imgLen) bytes.append((const char*)doc.image.data(), doc.image.size());
+        bytes.append((const char*)&textLen, sizeof(textLen));
+        if (imgLen) bytes.append((const char*)&imgLen, sizeof(imgLen));
+        bytes.append(imgLen ? kTrainerMagic2 : kTrainerMagic, 8);
+        return save_file(output, bytes, error);
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "out of memory";
+        return false;
     }
-    fclose(f);
-    return ok;
+}
+
+bool append_trainer_overlay(const std::wstring& exe_path, const TrainerDoc& doc, std::string* error) {
+    return export_trainer(exe_path, exe_path, doc, error);
 }
 
 } // namespace hx

@@ -204,6 +204,48 @@ static Runner* g_run = nullptr;
 static HWND    g_hwnd = nullptr;
 static const int HK_BASE = 0xC000;
 
+static bool prepare_runner_close() noexcept {
+    if (!g_run) return true;
+    try {
+        std::string error;
+        bool stopped = g_run->target.retry_debugger_cleanup(&error);
+        std::string debuggerError = stopped ? std::string() : error;
+        bool undone = hx::disable_code_cheats(g_run->target, g_run->doc.cheats, &error);
+        std::string undoError = undone ? std::string() : error;
+        bool recoveriesClean = true;
+        for (const auto& recovery : hx::process_activity_recoveries()) {
+            if (!hx::retry_process_activity(recovery.recoveryID, &error)) {
+                recoveriesClean = false;
+                g_run->status = "close delayed; remote execution recovery: " + error;
+            }
+        }
+        for (const auto& recovery : hx::orphaned_debugger_recoveries()) {
+            if (!hx::retry_orphaned_debugger_recovery(recovery.recoveryID, &error)) {
+                recoveriesClean = false;
+                g_run->status = "close delayed; retained debugger recovery: " + error;
+            }
+        }
+        for (const auto& recovery : hx::orphaned_target_recoveries()) {
+            if (!hx::retry_orphaned_target_recovery(recovery.recoveryID, &error)) {
+                recoveriesClean = false;
+                g_run->status = "close delayed; retained target recovery: " + error;
+            }
+        }
+        if (!stopped) { g_run->status = "close delayed; debugger recovery remains owned: " + debuggerError; return false; }
+        if (!undone) { g_run->status = "close delayed; code undo remains owned: " + undoError; return false; }
+        if (!recoveriesClean) return false;
+        if (!g_run->target.detach(&error)) {
+            g_run->status = "close delayed; target cleanup or executable lifetime remains owned: " + error;
+            return false;
+        }
+        g_run->attached = false;
+        return true;
+    } catch (...) {
+        // A failed message-boundary cleanup must keep the owner/window alive.
+        return false;
+    }
+}
+
 static std::string w2u(const std::wstring& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -251,35 +293,55 @@ static uint32_t find_pid_by_name(const std::string& name) {
     return 0;
 }
 
-// Attach when the game appears; drop the handle when it exits. Throttled.
+// The held process handle is authoritative. A missing name-enumeration entry
+// (or another matching PID) is not proof that this attachment has exited.
 static void maintain_attach(Runner& r, double now) {
     if (now < r.nextProbe) return;
     r.nextProbe = now + 1.0;
     if (r.doc.target.empty()) { r.status = "no target process set in this trainer"; return; }
 
+    std::string err;
+    hx::TargetLife life = r.target.liveness(&err);
+    r.attached = r.target.attached();
+    if (life == hx::TargetLife::QueryFailed) {
+        r.status = "process liveness is unknown; attachment and undo retained: " + err;
+        return;
+    }
+    if (life == hx::TargetLife::Running) {
+        for (const auto& activity : hx::process_activity_recoveries()) if (activity.pid == r.target.pid() && !activity.processExited) {
+            r.status = "remote execution retains this process; cleanup must finish before mutation";
+            return;
+        }
+        if (r.target.debugger_status().pending()) {
+            r.status = "debugger transaction/recovery owns the process; mutation paused";
+            return;
+        }
+        if (!r.target.retry_write_cleanup(&err)) {
+            r.status = "memory cleanup pending; attachment retained: " + err;
+            return;
+        }
+        r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) + ")";
+        return;
+    }
+    if (life == hx::TargetLife::Exited) {
+        if (!r.target.detach(&err)) {
+            r.status = "exited process cleanup pending: " + err;
+            return;
+        }
+        r.attached = false;
+        hx::reset_code_cheat_state(r.doc.cheats);
+    }
     uint32_t pid = find_pid_by_name(r.doc.target);
     if (!pid) {
-        if (r.attached) {
-            r.target.detach();
-            r.attached = false;
-            // The patches died with the process; drop the stale undo state so
-            // ticked cheats re-arm cleanly when the game starts again.
-            hx::reset_code_cheat_state(r.doc.cheats);
-        }
         r.status = "waiting for " + r.doc.target + " to start...";
         return;
     }
-    if (r.attached && r.target.pid() == pid) {
-        r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) + ")";
-        return;
-    }
-    std::string err;
     if (r.target.attach(pid, err)) {
         r.attached = true;
         hx::reset_code_cheat_state(r.doc.cheats);   // fresh process, fresh patches
         r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) + ")";
     } else {
-        r.attached = false;
+        r.attached = r.target.attached();
         r.status = "found " + r.doc.target + " but attach failed (run as admin): " + err;
     }
 }
@@ -366,19 +428,25 @@ static void StyleTrainer() {
 }
 
 static void draw(Runner& r) {
+    auto debugger = r.target.debugger_status();
+    const auto activities = hx::process_activity_recoveries();
+    bool activityPending = std::any_of(activities.begin(), activities.end(), [&](const auto& activity) {
+        return activity.pid == r.target.pid() && activity.pending() && !activity.processExited;
+    });
     // Keep every frozen Toggle cheat locked; arm/revert AOB patches on change.
-    if (r.attached) {
+    if (r.attached && !debugger.pending() && !activityPending) {
         for (auto& c : r.doc.cheats) {
             if (hx::is_code_cheat(c)) {
+                if (c.rtRecoveryPending) { c.freeze = false; continue; }
                 if (c.freeze && !c.rtApplied) {
                     // A refused cheat un-ticks itself so it can't retry every
                     // frame or look armed when it didn't resolve. The busy list
                     // stops two cheats patching the same bytes.
-                    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(r.doc.cheats);
+                    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(r.target, r.doc.cheats);
                     if (!hx::apply_patch_cheat(r.target, c, true, nullptr, &busy)) c.freeze = false;
                 }
-                else if (!c.freeze && c.rtApplied) {
-                    if (!hx::apply_patch_cheat(r.target, c, false, &c.rtError)) c.freeze = true;
+                else if (!c.freeze && hx::code_cheat_owns_memory(c)) {
+                    hx::apply_patch_cheat(r.target, c, false, &c.rtError);
                 }
             } else if (hx::is_value_cheat(c) && c.mode == 0 && c.freeze) {
                 apply_freeze(r, c);
@@ -445,10 +513,36 @@ static void draw(Runner& r) {
         ImGui::Dummy(titleSize);
         ImGui::SetWindowFontScale(1.0f);
     }
-    bool ok = r.attached;
+    bool ok = r.attached && !debugger.pending() && !activityPending;
     ImGui::TextColored(ok ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1.0f, 0.71f, 0.33f, 1),
                        "%s%s", ok ? "> " : "... ", r.status.c_str());
     ImGui::EndGroup();
+    for (const auto& activity : activities) {
+        ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Remote execution recovery %llu (pid %u)",
+                           (unsigned long long)activity.recoveryID, activity.pid);
+        ImGui::SameLine();
+        char key[48];
+        snprintf(key, sizeof(key), "activity-%llu", (unsigned long long)activity.recoveryID);
+        ImGui::PushID(key);
+        ImGui::BeginDisabled(activity.phase == hx::DebugPhase::Starting);
+        if (ImGui::SmallButton("Retry remote cleanup")) {
+            std::string error;
+            r.status = hx::retry_process_activity(activity.recoveryID, &error) ?
+                "remote ownership recovered; injection was not replayed" : "remote cleanup pending: " + error;
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+    if (debugger.phase == hx::DebugPhase::RecoveryPending || debugger.phase == hx::DebugPhase::Stopped) {
+        ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Debugger recovery %llu remains owned%s",
+                           (unsigned long long)debugger.recoveryID,
+                           debugger.byteRecoveryPending ? "; byte rollback pending" : "");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Retry debugger cleanup")) {
+            std::string error;
+            r.status = r.target.retry_debugger_cleanup(&error) ? "debugger ownership recovered" : "debugger retry pending: " + error;
+        }
+    }
     ImGui::Separator();
 
     // ── Main content: left panel (game image + links) | right panel (cheats) ─
@@ -546,8 +640,9 @@ static void draw(Runner& r) {
 
                     ImGui::TableSetColumnIndex(2);
                     if (hx::is_code_cheat(c))
-                        ImGui::TextColored(c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
-                                           c.rtApplied ? "ON" : "off");
+                        ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
+                                           c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
+                                           c.rtRecoveryPending ? "undo pending" : c.rtApplied ? "ON" : "off");
                     else
                         ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.kind == 3 ? c.rtAddr : c.addr,
                                                                     hx::scan_type_of(c.type)).c_str() : "-");
@@ -566,7 +661,9 @@ static void draw(Runner& r) {
                     ImGui::TableSetColumnIndex(4);
                     if (!ok) ImGui::BeginDisabled();
                     if (c.mode == 0 || hx::is_code_cheat(c)) {
-                        ImGui::Checkbox("freeze", &c.freeze);
+                        if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
+                            if (ImGui::SmallButton("Retry Undo")) hx::apply_patch_cheat(r.target, c, false, &c.rtError);
+                        } else ImGui::Checkbox("freeze", &c.freeze);
                     } else {
                         if (ImGui::SmallButton("Activate")) fire_set_once(r, (int)i);
                     }
@@ -581,6 +678,7 @@ static void draw(Runner& r) {
         ImGui::Separator();
         ImGui::TextDisabled("Edit the Value box to change the amount live (e.g. type a new ammo count) - no need to remake a cheat.");
         ImGui::TextDisabled("Toggle: freeze locks the value every frame (infinite). Set once: writes the value now. Hotkeys work in-game.");
+        ImGui::TextDisabled("Published code caves stay retained until game exit; closing may wait for that exact target to exit.");
         {
             std::string credit = "Made with Hexforge";
             if (!r.doc.author.empty()) credit += "  -  by " + r.doc.author;
@@ -600,6 +698,9 @@ static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp != SIZE_MINIMIZED) { g_resizeW = LOWORD(lp); g_resizeH = HIWORD(lp); }
             return 0;
         case WM_HOTKEY: on_hotkey(wp); return 0;
+        case WM_CLOSE:
+            if (prepare_runner_close()) DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -659,7 +760,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) running = false;
+            if (msg.message == WM_QUIT && prepare_runner_close()) running = false;
         }
         if (!running) break;
 
