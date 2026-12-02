@@ -11,6 +11,8 @@
 #include "autoasm.hpp"
 #include "struct_codegen.hpp"
 #include "xref_index.hpp"
+#include "signature.hpp"
+#include "recipe.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -100,6 +102,8 @@ static void install_logging() {
 }
 
 static void on_hotkey(WPARAM id);   // toggles a cheat's freeze; defined after app state
+static const int HK_AUTOTRACK_BASE = 0xC000;
+static const int kAutoTrackSteps = 3;
 
 static void CreateRTV() {
     ID3D11Texture2D* back = nullptr;
@@ -510,6 +514,8 @@ struct App {
     // (LLVM PR #115712). It is opt-in: the operator must acknowledge the
     // documented failure mode before a watch can start.
     bool watchRiskAck = false;
+    // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
+    bool autoTrackArmed = false;
 
     // quick watch list (live, not exported)
     std::vector<Cheat> watches;
@@ -574,6 +580,8 @@ struct App {
         });
     }
 };
+
+static void autotrack_step(App& app, int step);   // Auto-Track narrowing step
 
 static hx::ScanType scanTypeOf(int i) { return hx::scan_type_of(i); }
 static std::string fmtValueAt(hx::Target& t, uintptr_t addr, hx::ScanType ty) {
@@ -853,6 +861,11 @@ static void sync_hotkeys(App& app) {
 }
 
 static void on_hotkey(WPARAM id) {
+    // Auto-Track step hotkeys are a separate id range from cheat hotkeys.
+    if ((int)id >= HK_AUTOTRACK_BASE && (int)id < HK_AUTOTRACK_BASE + kAutoTrackSteps) {
+        if (g_app) autotrack_step(*g_app, (int)id - HK_AUTOTRACK_BASE);
+        return;
+    }
     int idx = (int)id - HK_BASE;
     if (!g_app || idx < 0 || idx >= (int)g_app->cheats.size()) return;
     Cheat& c = g_app->cheats[idx];
@@ -927,6 +940,45 @@ static bool start_next_scan(App& app, int compare = -1, const char* input = null
         app.scanning = false;
     });
     return true;
+}
+
+// ── Auto-Track: narrow an unknown value while you play ───────────────────────
+// Three global hotkeys (Ctrl+F5/F6/F7) apply the unknown-value narrowing step
+// without alt-tabbing. They reuse the certified first/next scan path; there is no
+// separate scanner here. The user still confirms the final address (press
+// "Add to Trainer"), so a false positive cannot silently become a cheat.
+
+static void autotrack_step(App& app, int step) {
+    if (!app.target.attached()) { app.addlog("auto-track: attach a game first"); return; }
+    if (app.scanning.load()) return;   // one scan at a time
+    static const hx::ScanCompare kinds[kAutoTrackSteps] = {
+        hx::ScanCompare::Decreased, hx::ScanCompare::Increased, hx::ScanCompare::Unchanged };
+    if (step < 0 || step >= kAutoTrackSteps) return;
+    const char* names[kAutoTrackSteps] = { "decreased", "increased", "unchanged" };
+    if (!start_next_scan(app, (int)kinds[step], nullptr)) return;
+    app.addlog(std::string("auto-track: ") + names[step]);
+}
+
+static void autotrack_start(App& app) {
+    if (!app.target.attached()) { app.toast("attach a game first"); return; }
+    // Start from a fresh unknown scan so the loop has candidates.
+    if (!start_first_scan(app, /*unknown=*/true, app.scanType, app.scanValue)) return;
+    if (g_hwnd) {
+        const UINT keys[kAutoTrackSteps] = { VK_F5, VK_F6, VK_F7 };
+        int bound = 0;
+        for (int i = 0; i < kAutoTrackSteps; ++i)
+            if (RegisterHotKey(g_hwnd, HK_AUTOTRACK_BASE + i, MOD_CONTROL, keys[i])) ++bound;
+        app.autoTrackArmed = bound > 0;
+        app.addlog(std::string("auto-track armed: Ctrl+F5 decreased, Ctrl+F6 increased, Ctrl+F7 unchanged") +
+                   (bound == kAutoTrackSteps ? "" : " (some hotkeys were unavailable)"));
+    }
+}
+
+static void autotrack_stop(App& app) {
+    if (g_hwnd)
+        for (int i = 0; i < kAutoTrackSteps; ++i) UnregisterHotKey(g_hwnd, HK_AUTOTRACK_BASE + i);
+    app.autoTrackArmed = false;
+    app.addlog("auto-track disarmed");
 }
 
 static void start_aob_scan(App& app) {
@@ -1178,6 +1230,33 @@ static void drawScanner(App& app) {
             app.hasScanned = false;
         }
         if (!attached || scanning) ImGui::EndDisabled();
+
+        // ── Auto-Track ────────────────────────────────────────────────────────
+        // Start an unknown scan, then narrow with the buttons or Ctrl+F5/F6/F7
+        // while playing. Same certified scan path; nothing here auto-writes.
+        ImGui::Spacing();
+        if (!attached) ImGui::BeginDisabled();
+        if (!app.autoTrackArmed) {
+            if (ImGui::Button("Start Auto-Track (unknown value)")) autotrack_start(app);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));
+            if (ImGui::Button("Decreased (Ctrl+F5)")) autotrack_step(app, 0);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            if (ImGui::Button("Increased (Ctrl+F6)")) autotrack_step(app, 1);
+            ImGui::SameLine();
+            if (ImGui::Button("Unchanged (Ctrl+F7)")) autotrack_step(app, 2);
+            ImGui::SameLine();
+            if (ImGui::Button("Stop Auto-Track")) autotrack_stop(app);
+        }
+        if (!attached) ImGui::EndDisabled();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Find a value without knowing its type: start, then press the\n"
+                              "matching button (or hotkey) after each change in the game.\n"
+                              "Finish by clicking a result -> Add to Trainer, so you confirm it.");
+        if (app.autoTrackArmed)
+            ImGui::TextDisabled("Auto-Track: play, then Ctrl+F5 when it drops, Ctrl+F6 when it rises, "
+                                "Ctrl+F7 when unchanged.");
     } else if (app.scanKind == 1) {
         // ── AOB / byte-pattern scan ──
         ImGui::SetNextItemWidth(-120);
@@ -2925,6 +3004,67 @@ static std::string make_aob_from_rip(App& app, uintptr_t rip, int* writerLen) {
     return "";
 }
 
+// Build a restart-proof signature for the instruction that ends at `rip`.
+//
+// Finds the instruction boundary that ends exactly at the write address, then
+// grows a wildcarded signature one instruction at a time until it is unique in
+// executable memory. Returns the text form ("48 8B ?? ?? ..."), or empty when the
+// instruction cannot be decoded. `confidence` reports whether the result is
+// unique and long enough to survive a rebuild.
+static std::string make_signature_from_rip(App& app, uintptr_t rip, int* writerLen,
+                                           hx::SignatureConfidence* confidence,
+                                           size_t* matchCount, size_t* fixedBytes) {
+    if (writerLen) *writerLen = 0;
+    if (confidence) *confidence = hx::SignatureConfidence::Unusable;
+    if (matchCount) *matchCount = 0;
+    if (fixedBytes) *fixedBytes = 0;
+
+    uint8_t code[96] = {};
+    const uintptr_t start = rip > 40 ? rip - 40 : rip;
+    if (!app.target.read(start, code, sizeof(code))) return "";
+    const size_t target = (size_t)(rip - start);
+
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+
+    for (size_t c = 0; c <= target; ++c) {
+        size_t off = c;
+        bool aligned = false;
+        while (off < sizeof(code)) {
+            ZydisDecodedInstruction ins;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, code + off, sizeof(code) - off, &ins)))
+                break;
+            if (off + ins.length == target) { aligned = true; break; }
+            if (off + ins.length > target) break;
+            off += ins.length;
+        }
+        if (!aligned) continue;
+
+        const size_t anchorLen = target - c;
+        if (writerLen) *writerLen = (int)anchorLen;
+
+        // Grow until unique, preferring the shortest that also has enough fixed
+        // bytes to be meaningful.
+        hx::CodeSignature best;
+        size_t bestMatches = 0;
+        for (size_t n = 1; n <= 4; ++n) {
+            hx::CodeSignature sig;
+            auto built = hx::build_code_signature(code + c, sizeof(code) - c, anchorLen, n, sig);
+            if (!built.ok()) break;
+            const size_t matches = app.target.pattern_match_count(sig.bytes, sig.mask, 3, true);
+            best = sig;
+            bestMatches = matches;
+            if (matches == 1 && hx::signature_fixed_bytes(sig) >= 6) break;
+        }
+        if (best.empty()) return "";
+        if (confidence) *confidence = hx::signature_confidence(bestMatches, hx::signature_fixed_bytes(best));
+        if (matchCount) *matchCount = bestMatches;
+        if (fixedBytes) *fixedBytes = hx::signature_fixed_bytes(best);
+        return hx::format_signature(best);
+    }
+    return "";
+}
+
 static void drawFindWrites(App& app) {
     bool attached = app.target.attached();
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Find what writes/reads an address");
@@ -3034,6 +3174,28 @@ static void drawFindWrites(App& app) {
                     app.toast("AOB copied -> Scanner + Lua candidate preview");
                 } else {
                     app.toast("could not rebuild the instruction");
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Make Sig")) {
+                int wlen = 0;
+                size_t matches = 0, fixed = 0;
+                hx::SignatureConfidence conf = hx::SignatureConfidence::Unusable;
+                std::string sig = make_signature_from_rip(app, hits[i].rip, &wlen, &conf, &matches, &fixed);
+                if (!sig.empty()) {
+                    snprintf(app.aobText, sizeof(app.aobText), "%s", sig.c_str());
+                    app.scanKind = 1;
+                    ImGui::SetClipboardText(sig.c_str());
+                    const char* cname = hx::signature_confidence_name(conf);
+                    app.addlog(std::string("signature (") + cname + ", " + std::to_string(matches) +
+                               " match" + (matches == 1 ? "" : "es") + ", " + std::to_string(fixed) +
+                               " fixed bytes) = " + sig);
+                    if (conf == hx::SignatureConfidence::Unique)
+                        app.toast("unique restart-proof signature copied");
+                    else
+                        app.toast("signature is not unique - extend the code or pick another site");
+                } else {
+                    app.toast("could not decode the writer instruction");
                 }
             }
             ImGui::SameLine();
@@ -4266,6 +4428,26 @@ static void drawTrainer(App& app) {
     ImGui::SameLine(); if (ImGui::Button("Load")) load_trainer(app);
 
     if (ImGui::Button("Add blank")) { app.cheats.push_back(Cheat{}); app.hotkeysDirty = true; }
+    ImGui::SameLine();
+    if (!attached) ImGui::BeginDisabled();
+    if (ImGui::Button("Diagnose recipe")) {
+        // Report which saved anchors no longer resolve, so a patched game shows
+        // "this signature broke" instead of a wall of unresolved cheats.
+        hx::TrainerDoc doc;
+        doc.cheats = app.cheats;
+        auto report = hx::diagnose_recipe(app.target, doc, nullptr);
+        app.addlog("recipe diagnosis: " + report.summary());
+        for (const auto& issue : report.issues)
+            app.addlog("  " + issue.label + ": " + hx::recipe_issue_name(issue.kind) +
+                       (issue.matchCount ? " (" + std::to_string(issue.matchCount) + " matches)" : "") +
+                       (issue.detail.empty() ? "" : " - " + issue.detail));
+        if (report.clean()) app.toast("all cheats resolve in this build");
+        else app.toast(std::to_string(report.issues.size()) + " cheat(s) need attention - see log");
+    }
+    if (!attached) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Check every AOB and pointer cheat against the attached game.\n"
+                          "Shows which ones broke and why. Script cheats need a live apply to check.");
     ImGui::SameLine(); if (ImGui::Button("All OFF")) { for (auto& c : app.cheats) c.freeze = false; }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));
@@ -4393,6 +4575,22 @@ static void drawTrainer(App& app) {
             ImGui::TableSetColumnIndex(8);
             if (hx::is_value_cheat(c)) {
                 if (ImGui::SmallButton("Set")) set_cheat_value(app, c);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Stick?")) {
+                    // Writes the user's own Value once (the same write Set does),
+                    // waits, and reads back. If the game replaces it, the value is
+                    // restored and the log says to use a code patch instead.
+                    auto result = hx::test_value_stick(app.target, c, 80);
+                    app.addlog(std::string("stick test for '") + c.label + "': " +
+                               hx::stick_verdict_name(result.verdict) +
+                               (result.detail.empty() ? "" : " - " + result.detail));
+                    if (!result.advice.empty()) app.addlog("  " + result.advice);
+                    app.toast(std::string("stick test: ") + hx::stick_verdict_name(result.verdict));
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Writes your Value once and reads it back after a moment.\n"
+                                      "If the game restores its own number, freezing will not work -\n"
+                                      "use Find Writes and a code patch instead.");
                 ImGui::SameLine();
             }
             // Note editor: "i" (filled if a note exists) opens a small popup.

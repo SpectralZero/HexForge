@@ -207,12 +207,15 @@ add_executable(hexforge_tool WIN32
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
+    tool/signature.cpp
+    tool/recipe.cpp
     tests/test_trainer.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
     tests/test_struct_codegen.cpp
     tests/test_xref_index.cpp
+    tests/test_signature.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
     tool/patch_admission.cpp
@@ -241,6 +244,8 @@ add_executable(hexforge_trainer WIN32
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
+    tool/signature.cpp
+    tool/recipe.cpp
     tool/autoasm.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
@@ -251,6 +256,7 @@ target_link_libraries(hexforge_trainer PRIVATE
     d3d11 dxgi d3dcompiler
     user32 gdi32 advapi32
     windowscodecs ole32 shell32
+    Zydis::Zydis
 )
 if(MSVC)
     target_link_options(hexforge_trainer PRIVATE
@@ -267,9 +273,12 @@ add_executable(hexforge_data_test
     tests/test_debugger_native.cpp
     tests/test_struct_codegen.cpp
     tests/test_xref_index.cpp
+    tests/test_signature.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
+    tool/signature.cpp
+    tool/recipe.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
@@ -335,6 +344,8 @@ add_executable(hexforge_injection_test
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
+    tool/signature.cpp
+    tool/recipe.cpp
     src/mem/umf_asm.c
 )
 target_include_directories(hexforge_injection_test PRIVATE include)

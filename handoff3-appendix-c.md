@@ -2158,3 +2158,98 @@ possibly uncovering more.
 
 Encoder 211/0 (3/3 runs), engine 631/0, data 2186/0, controller 402/0,
 `hexforge_32bit_probe` PASS, full Debug build clean.
+
+---
+
+## C.39 Automation layer: signatures, recipe diagnosis, stick test, auto-track
+
+Implemented on top of the certified paths. No engine safety rule changed; every
+new action calls the same functions the manual buttons call.
+
+### 1. Wildcard-aware signatures (`tool/signature.{hpp,cpp}`)
+
+`make_aob_from_rip` (app.cpp) emitted every byte literally and appended the next
+instruction for uniqueness. Any branch displacement or RIP-relative offset in
+that window changes on the next game build, so the signature silently stopped
+matching. That is the difference between a hobby AOB and a FLiNG-grade one.
+
+`build_code_signature` copies the window, decodes each instruction with Zydis,
+and clears exactly the fields that encode addresses:
+
+- the raw displacement of any memory operand (covers `[reg+disp]` and RIP-relative),
+- relative immediates (call/jmp/jcc displacements),
+- 64-bit immediates that look like a pointer (>= 0x10000 and < 2^48).
+
+Everything else stays fixed. Wildcarded bytes are zeroed as well as masked, so
+the published text form ("48 8B 0D ?? ?? ?? ??") parses back through the
+existing `parse_aob` to the identical pattern and mask — a round-trip test
+asserts that.
+
+`Target::pattern_match_count` counts matches without touching `results_`,
+`last_` or `scan_generation_`, so proving uniqueness cannot disturb a scan the
+user is watching. It restricts to executable regions, because a signature is
+code and matching data that happens to contain the same bytes is a false anchor.
+
+Confidence is honest about what a signature is: `signature_confidence` returns
+Unusable (0 matches), Weak (>1 match, or fewer than 6 fixed bytes) or Unique.
+
+### 2. Why there is no literal "multi-signature voting"
+
+Two signatures grown from the same instruction are prefixes of one another, not
+independent evidence; "voting" between them would always agree and prove
+nothing. What actually catches a bad anchor is (a) match count == 1 and (b) a
+minimum number of fixed bytes — both implemented — plus the recipe diagnosis
+below, which reports drift after a patch instead of pretending it did not happen.
+
+### 3. Recipe diagnosis (`tool/recipe.cpp`)
+
+`diagnose_recipe` walks the saved cheats and reports, per cheat:
+AOB missing / AOB ambiguous / pointer broken / value unreadable / invalid config.
+Script cheats are counted as "needs a live apply to check", not guessed at. The
+Trainer tab's **Diagnose recipe** logs one line per broken cheat, so a patched
+game says *which* signature broke instead of showing a wall of "unresolved".
+
+### 4. Stick test (freeze vs patch advice)
+
+`test_value_stick` answers the most common beginner question by measurement:
+it writes the user's own Value once (the same write **Set** performs), waits
+80 ms, and reads back.
+
+- equals the requested value -> **sticks**, freezing is safe;
+- equals the original -> **reverted by the game**, freezing cannot hold, advise
+  a code patch;
+- anything else -> the game recomputed it; the original is restored and the same
+  advice is given.
+
+If the requested value already equals the current value it refuses to guess and
+asks for a different number, because "stuck" and "rewritten to the same number"
+are indistinguishable in that case. It never writes without the user pressing
+**Stick?**.
+
+### 5. Auto-Track
+
+Scanner tab: **Start Auto-Track (unknown value)** starts an unknown scan and arms
+Ctrl+F5 (decreased), Ctrl+F6 (increased) and Ctrl+F7 (unchanged) as global
+hotkeys, so the player narrows without alt-tabbing. It reuses
+`start_next_scan`, so cancellation, generation guarding and the busy flag are the
+already-tested behaviour. Ctrl+ is used to avoid colliding with the F1-F12 cheat
+hotkeys. The user still confirms the final address with **Add to Trainer**; the
+automation never creates a cheat by itself, so a false positive cannot become a
+write.
+
+### Tests
+
+`tests/test_signature.cpp` (16 checks) covers: RIP-relative and branch
+wildcarding, fixed-byte preservation, survival across changed displacements,
+cap-aware counting, refusals, confidence thresholds and text round-trip through
+`parse_aob`. Recipe names and summary are asserted so UI strings cannot drift.
+
+Data suite **2207/0** (was 2186), three clean runs. Controller 402/0, injection
+151/0, admission 432/0, engine 631/0, 32-bit probe PASS, full Debug build clean.
+
+### Manual rows
+
+`manual_tests.md` gains tests **34** (Auto-Track), **35** (Make Sig unique +
+wildcarded), **36** (Stick?), **37** (Diagnose recipe). Total is now 25 tests,
+23 runnable, 262 minutes of test time (~5 h 15 with setup), split across five
+sessions.

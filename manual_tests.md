@@ -16,9 +16,9 @@ If any step's Expected does not match what you see:
 4. Mark Overall as **FAIL** (if the tool misbehaved) or **BLOCKED** (if the setup
    was wrong, for example the game was not running).
 
-**How long this takes:** 19 of the 21 tests can be run; 21.2 and 21.7 are
-BLOCKED. Running all 19 takes about **3 hours 45 minutes of test time**, and
-about **4 hours 30 minutes** once you add starting the game and moving between
+**How long this takes:** 23 of the 25 tests can be run; 21.2 and 21.7 are
+BLOCKED. Running all 23 takes about **4 hours 25 minutes of test time**, and
+about **5 hours 15 minutes** once you add starting the game and moving between
 tests. That is one long afternoon, or four short sessions — see the plan below.
 
 **Suggested session plan** (do them in this order, and you can stop between any
@@ -30,8 +30,9 @@ two):
 | 2. Finding and keeping values | 27, 26, 28, 29a | 65 min | ~70 min |
 | 3. Code patching | 23, 24a, 24b, 25a, 25b, 19.12, 30-safety | 89 min | ~1 h 40 min |
 | 4. Restart and write values | 29b, 29c, 32 | 33 min | ~45 min |
+| 5. Automation | 34, 35, 36, 37 | 38 min | ~55 min |
 
-Test time adds up to 224 minutes (3 h 44 min); the extra is starting the game and
+Test time adds up to 262 minutes (4 h 22 min); the extra is starting the game and
 moving between tabs. If a session runs long, stop at a test boundary. Never stop
 in the middle of a test.
 
@@ -62,6 +63,10 @@ in the middle of a test.
 | 31 | A bad patch script is refused and the game is not touched | 8 | none |
 | 32 | Typing an exact number writes exactly that number | 10 | 29b |
 | 33 | Opening and writing inside a protected page does not crash the game | 10 | none |
+| 34 | Auto-Track finds a value with hotkeys while you play | 10 | none |
+| 35 | Make Sig builds a unique wildcard signature | 10 | 23 |
+| 36 | Stick? tells you whether a freeze will work | 8 | 29b |
+| 37 | Diagnose recipe reports a broken saved cheat | 10 | 29a or 35 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -1580,6 +1585,255 @@ Step 7 observed: ___
 Step 8 observed: ___
 Step 9 observed: ___
 Step 10 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 34: Auto-Track finds a value by playing
+
+**Purpose:** Proves you can find an unknown value using only hotkeys while you play.
+
+**Prerequisites:**
+- The game is running, in game, and you can see a number that goes down when you
+  use something (ammo, health, or money).
+- HexForge is attached.
+- The number is **not** known to you; do not type it anywhere.
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Click the **Scanner** tab.
+   Expected: the scan controls are visible, with a button **Start Auto-Track
+   (unknown value)**.
+
+2. Click **Start Auto-Track (unknown value)**.
+   Expected: a progress bar runs, then a large match count appears, and the log
+   says the auto-track hotkeys were armed.
+
+3. Write the match count here: __________.
+   Expected: a number in the thousands or more.
+
+4. Note the game number now: __________.
+
+5. Make the number go **down** once in the game (fire one shot, or take damage),
+   then press **Ctrl+F5** even if the game is in front.
+   Expected: the match count goes down.
+
+6. Note the game number again: __________.
+
+7. Make the number go **down** again, then press **Ctrl+F5** again.
+   Expected: the match count goes down again.
+
+8. Repeat step 7 until fewer than 30 matches remain.
+   Expected: a short list.
+
+9. Click the **Stop Auto-Track** button.
+   Expected: the log says auto-track was disarmed.
+
+10. Right-click the first result and click **Add to Trainer**.
+    Expected: a message says it was added, and the Trainer tab has a row.
+
+11. Click the **Trainer** tab and look at the new row's **Current** column.
+    Expected: it shows a number equal to the game's number you noted last.
+
+**PASS if:** the count fell after each Ctrl+F5 and the Trainer row shows the real number.
+
+**FAIL if:** a hotkey does nothing, the count rises, or the Trainer row shows a
+number different from the game.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
+Step 8 observed: ___
+Step 9 observed: ___
+Step 10 observed: ___
+Step 11 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 35: Make Sig produces a unique, restart-proof signature
+
+**Purpose:** Proves the tool builds a signature that hides the memory addresses
+inside it, so it survives the game being rebuilt.
+
+**Prerequisites:**
+- Test 23 is done, so you know how to reach a code instruction from Find Writes.
+- HexForge is attached and the game is running.
+- You can fire the weapon once so Find Writes records a hit.
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Click the **Find Writes** tab and follow the steps from test 23 to start a
+   watch on your ammo address, then fire one shot.
+   Expected: the hits table has at least one row.
+
+2. Look at the buttons on the first hit row.
+   Expected: there is a **Make Sig** button next to **Make AOB**.
+
+3. Click **Make Sig**.
+   Expected: the log shows a line that starts "signature (unique" and the
+   Scanner tab's pattern box is filled with bytes containing **??**.
+
+4. Look at the pattern in the Scanner tab's pattern box.
+   Expected: it contains **??** in at least one place, not only plain hex bytes.
+
+5. Write the pattern here: __________.
+   Expected: groups of two hex characters and question marks.
+
+6. Click the **Scanner** tab, make sure **AOB pattern** is selected, and click
+   **Scan AOB**.
+   Expected: exactly **1** match.
+
+7. Read the match count.
+   Expected: the number is exactly 1.
+
+**PASS if:** the log says the signature is unique and the scan finds exactly 1 match.
+
+**FAIL if:** the signature has no **??**, the log says it is not unique, or the
+scan finds 0 or more than 1.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 36: Stick? tells you whether a freeze will work
+
+**Purpose:** Proves the tool checks whether the game overwrites a value, so you
+are told to use a code patch when freezing would not work.
+
+**Prerequisites:**
+- Test 29b is done, so a working value cheat row exists (or any value row).
+- HexForge is attached and the game is running.
+
+**Expected duration:** 8 minutes
+
+**Steps:**
+
+1. Click the **Trainer** tab and find a value row (not a script or NOP row).
+   Expected: the row has a **Set** button and a **Stick?** button.
+
+2. Click the **Value** box and type a number clearly different from the game's
+   current number (for example add 50).
+   Expected: the box shows your new number.
+
+3. Click **Stick?**.
+   Expected: the log shows a line starting "stick test for" followed by
+   **sticks** or **reverted by the game**.
+
+4. Write which one it said here: __________.
+   Expected: one of those two words.
+
+5. Go to the game and look at the number.
+   - If the log said **sticks**, the number should be your typed number.
+   - If the log said **reverted by the game**, the number should be back to what
+     it was before.
+   Expected: the game matches the log's verdict.
+
+6. Return to HexForge and look at the log line under the stick test.
+   Expected: if it reverted, the next line says to use Find Writes and a code
+     patch instead.
+
+**PASS if:** the game's number matches the log's verdict in step 5.
+
+**FAIL if:** the log says sticks but the game shows a different number, or the
+game shows your number while the log says reverted.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 37: Diagnose recipe reports a broken signature
+
+**Purpose:** Proves the tool tells you which saved cheat stopped working after a
+change, instead of leaving every cheat silently unresolved.
+
+**Prerequisites:**
+- Test 29a is done, so a saved Trainer file exists with at least one AOB NOP or
+  pointer cheat. If you only have value cheats, do test 35 first and click
+  **+NOP cheat** to create one.
+- HexForge is attached and the game is running.
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Click the **Trainer** tab.
+   Expected: your saved cheats are listed, and a **Diagnose recipe** button is
+   shown.
+
+2. Click **Diagnose recipe**.
+   Expected: the log shows "recipe diagnosis:" followed by how many cheats are
+   healthy.
+
+3. Write that summary line here: __________.
+   Expected: a line like "3/4 cheats healthy".
+
+4. Find an **AOB** cheat row (a NOP cheat), click its **i** button, and read the
+   pattern in the popup.
+   Expected: a hex pattern is shown.
+
+5. Change one pair of hex characters in that pattern to **ZZ** so it is no longer
+   valid hex, then close the popup.
+   Expected: the popup closes.
+
+6. Click **Diagnose recipe** again.
+   Expected: the log now lists that cheat with "invalid cheat configuration".
+
+7. Put the original characters back, then click **Diagnose recipe** once more.
+   Expected: the summary returns to the same number of healthy cheats as step 3.
+
+**PASS if:** step 6 names the broken cheat and step 7 restores the healthy count.
+
+**FAIL if:** step 6 reports no problem, or step 7 does not recover.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

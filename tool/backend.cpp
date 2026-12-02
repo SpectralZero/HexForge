@@ -66,6 +66,16 @@ static bool is_writable(uint32_t protect) {
            b == PAGE_EXECUTE_WRITECOPY;
 }
 
+// Code-bearing regions. A signature only makes sense against executable memory,
+// and restricting to it keeps a uniqueness check from matching data that happens
+// to contain the same bytes.
+static bool is_executable(uint32_t protect) {
+    if (protect & PAGE_GUARD) return false;
+    uint32_t b = protect & 0xFF;
+    return b == PAGE_EXECUTE || b == PAGE_EXECUTE_READ || b == PAGE_EXECUTE_READWRITE ||
+           b == PAGE_EXECUTE_WRITECOPY;
+}
+
 std::vector<ProcEntry> list_processes() {
     std::vector<ProcEntry> out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -2668,6 +2678,63 @@ size_t Target::string_scan(const std::string& needle, bool utf16, bool writable_
         for (char c : needle) { pat.push_back((uint8_t)c); mask.push_back(true); }
     }
     return aob_scan(pat, mask, writable_only, cancel, progress);
+}
+
+size_t Target::pattern_match_count(const std::vector<uint8_t>& pattern,
+                                   const std::vector<bool>& mask,
+                                   size_t cap, bool executable_only,
+                                   std::atomic<bool>* cancel) const {
+    auto s = session_lease();
+    if (!s || pattern.empty() || pattern.size() != mask.size() || cap == 0) return 0;
+
+    // Count-only: never touches results_, last_ or scan_generation_, so a
+    // uniqueness check cannot disturb an in-progress scan the user is watching.
+    auto all = regions_unlocked(*s);
+    std::vector<RegionEntry> regs;
+    regs.reserve(all.size());
+    for (const auto& r : all) {
+        if (!is_readable(r.protect)) continue;
+        if (executable_only && !is_executable(r.protect)) continue;
+        regs.push_back(r);
+    }
+    if (regs.empty()) return 0;
+
+    std::vector<uintptr_t> hits;
+    std::vector<ScanValue> dummy;
+    const size_t plen = pattern.size();
+    std::atomic<size_t> total{0};
+
+    run_parallel(*s, regs, /*writable_only=*/false, plen - 1, cap, cancel, nullptr,
+        [&pattern, &mask, plen, cap, &total](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
+            if (len < plen) return;
+            size_t firstFixed = plen;
+            for (size_t k = 0; k < plen; ++k) if (mask[k]) { firstFixed = k; break; }
+            auto at = [&](size_t s0) {
+                for (size_t k = 0; k < plen; ++k)
+                    if (mask[k] && buf[s0 + k] != pattern[k]) return false;
+                return true;
+            };
+            if (firstFixed == plen) {
+                // All wildcards: count positions but cap immediately.
+                total.fetch_add(len - plen + 1);
+                return;
+            }
+            const uint8_t needle = pattern[firstFixed];
+            size_t from = firstFixed;
+            while (from < len && total.load() < cap) {
+                const uint8_t* f = (const uint8_t*)std::memchr(buf + from, needle, len - from);
+                if (!f) break;
+                size_t j = (size_t)(f - buf);
+                size_t start = j - firstFixed;
+                if (j >= firstFixed && start + plen <= len && at(start)) {
+                    out.a.push_back(base + start);
+                    total.fetch_add(1);
+                }
+                from = j + 1;
+            }
+        }, hits, dummy);
+
+    return total.load() < hits.size() ? total.load() : hits.size();
 }
 
 std::vector<Target::ExportEntry> Target::module_exports(uintptr_t base) const {

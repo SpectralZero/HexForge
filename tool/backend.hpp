@@ -311,6 +311,15 @@ public:
     size_t aob_scan(const std::vector<uint8_t>& pattern, const std::vector<bool>& mask,
                     bool writable_only, std::atomic<bool>* cancel = nullptr,
                     std::atomic<float>* progress = nullptr);
+
+    // Count matches of a pattern without touching the scan session's results.
+    // Stops once `cap` hits are seen, which is what a uniqueness check needs.
+    // `executable_only` restricts to code regions (signatures are code); false
+    // scans every readable region. Never reserves a debugger.
+    size_t pattern_match_count(const std::vector<uint8_t>& pattern,
+                               const std::vector<bool>& mask,
+                               size_t cap = 2, bool executable_only = true,
+                               std::atomic<bool>* cancel = nullptr) const;
     // Text search: find occurrences of an ASCII or UTF-16LE string.
     size_t string_scan(const std::string& needle, bool utf16, bool writable_only,
                        std::atomic<bool>* cancel = nullptr,

@@ -1491,6 +1491,40 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   decode- **and execution**-verified (**done**).
 
 ### F — Lua workbench and local packaging
+### G — Automation layer (added 2026-12-02)
+
+- **Goal.** Keep every manual path exactly as certified, and add helpers that do
+  the tedious parts: find a value without knowing its type, build a
+  restart-proof signature, and tell the author which saved cheats broke.
+- **Implemented.**
+  - `tool/signature.{hpp,cpp}`: wildcard-aware signature builder. Keeps opcode
+    and ModRM bytes, wildcards branch displacements, RIP-relative displacements
+    and pointer-like 64-bit immediates, so a signature survives a rebuild. Pure;
+    counting is `Target::pattern_match_count` (count-only, never touches the scan
+    session).
+  - `tool/recipe.{hpp,cpp}`: `diagnose_recipe` reports each cheat as healthy,
+    AOB missing, AOB ambiguous, pointer broken, unreadable or invalid, and
+    counts script cheats as "needs a live apply". `test_value_stick` writes the
+    user's own Value once, settles, reads back, and if the game restores its own
+    number it says so and advises a code patch.
+  - UI: Find Writes gains **Make Sig** (with confidence and match count);
+    Trainer gains **Diagnose recipe** and a per-row **Stick?**; Scanner gains
+    **Start Auto-Track** with Ctrl+F5/F6/F7 narrowing. All of them call the same
+    certified functions the manual buttons call. Nothing auto-writes on its own.
+- **Deliberately not done: literal multi-signature "voting".** Generating two
+  signatures from the same instruction produces prefixes of each other, not
+  independent evidence, so "voting" would be theatre. The honest equivalent is
+  implemented instead: uniqueness (`match == 1`) plus a minimum fixed-byte floor
+  (`signature_confidence`), and `diagnose_recipe` to catch drift after a patch.
+- **Auto-Track keeps a human confirmation step.** It narrows candidates; the
+  user still clicks a result -> Add to Trainer. A false positive therefore
+  cannot silently become a cheat.
+- **Tests.** `tests/test_signature.cpp` (16 checks: wildcarding, rebuild
+  survival, cap, refusals, confidence, text round-trip) and recipe name/summary
+  checks. Data suite 2207/0.
+- **Manual rows.** Tests 34-37 in `manual_tests.md`.
+- **Blocking.** None. Extending to overlay-driven Auto-Track is future work.
+
 
 - **Goal.** Persistent-VM REPL with completion/error navigation; structured
   cancellable `umf.scan()`; hook argument inspection; validated local packaging;

@@ -14,3 +14,7 @@ void test_struct_codegen(const std::wstring& directory,
 
 // Phase E module+RVA annotation store (tests/test_xref_index.cpp).
 void test_xref_index(const std::function<void(bool, const std::string&)>& check);
+
+// Automation layer: signatures and recipe diagnosis (tests/test_signature.cpp).
+void test_signature(const std::function<void(bool, const std::string&)>& check);
+void test_recipe(const std::function<void(bool, const std::string&)>& check);
