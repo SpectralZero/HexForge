@@ -1957,3 +1957,90 @@ controller 402/0, injection 151/0, engine 588/0, full Debug build clean.
 
 Wider verified relocation forms (admission matrix extension). Both codegen and
 XREF gates are now met.
+
+---
+
+## C.37 Phase E: widened ISA forms; cave publication deliberately not widened
+
+### What was widened
+
+`src/mem/umf_asm.c` now encodes five mnemonic families it previously refused:
+
+| Form | Encoding |
+|---|---|
+| `adc`, `sbb` | the existing ALU group (`11/13`, `18/1A`, `81/83` + ext 2/3) |
+| `setcc r/m8` | `0F 90+cc /0` |
+| `bsf`, `bsr` | `0F BC` / `0F BD` |
+| `bt`, `bts`, `btr`, `btc` | `0F A3/AB/B3/BB` (r/m, reg) and `0F BA /4-/7 ib` (r/m, imm8) |
+| `xchg` | `86`/`87`, register or memory destination |
+
+Added because they are the forms trainers actually write (carry chains,
+bit-flag tests, bit scans, swaps) and the encoder previously failed them with
+"unknown mnemonic".
+
+### How it is verified
+
+Not by "it returns bytes". Each form has an exact-byte assertion against the
+Intel encoding, and every one is decoded back through Zydis and compared to the
+expected mnemonic/operand (the existing `rt()` helper, which also checks that
+Zydis reports the same instruction length). Encoder suite **168 → 202** checks.
+
+Rejections are asserted too: `sete eax` (not a byte), `bsf ax, ebx` (mixed
+sizes), `bt eax, cl` (byte-sized bit index), `xchg [rbx], [rcx]` (memory to
+memory), `adc eax` (one operand).
+
+One test correction was a name alias, not a bug: Zydis prints `setge` as
+`setnl` (same condition code 13). The test now expects the canonical name and
+says so, instead of "fixing" the encoder to emit a different encoding.
+
+### What was deliberately NOT widened, and why
+
+A first draft of the wiring test used a cave body of `shl; adc; bts; setne;
+xchg` and expected a dry Check to pass. It was refused:
+
+```
+unsupported cave: only a verified stack-unchanged leaf body and exact
+continuation are admitted
+```
+
+That refusal is correct. `autoasm.cpp`'s `verify_leaf_cave` admits exactly one
+cave body: ten bytes `B8 imm32 E9 <returnAddress>`. The safety property is not
+"it is a leaf" in the compiler sense; it is that the body must not change flags
+the replaced instruction did not change, because another thread can be running
+and observing flags while the cave executes. `mov eax, imm32` touches neither
+the stack nor the flags. `add eax, 1` clobbers flags; `bts` clobbers CF. Widening
+that gate would need a real flag/stack effect model, not a longer byte list.
+
+So the encoder accepts more *text* while publication still accepts only the
+provably neutral body. Those are different gates and the second one must stay
+narrow.
+
+The test now asserts both halves:
+
+- a cave body that changes flags is **refused** with the leaf-body message, zero
+  allocations, zero writes, and no executable lifetime;
+- the admitted `B8`/`E9` leaf still assembles and passes.
+
+### Manual script correction
+
+`manual_tests.md` test **24b** originally asked the tester to apply an `add`
+body and expect success. That would have failed by design, and the tester would
+have recorded a false bug. It now asks for the same script and expects the
+refusal (both Check and Enable), with the Patches list staying empty and the game
+untouched. The summary table row was updated to match.
+
+This is the class of error the script is meant to catch: a test that asserts
+behaviour the code deliberately does not have is worse than no test.
+
+### Also in this change
+
+`manual_tests.md` gained a top-level time budget (19 runnable tests, 224 min of
+test time, ~4 h 30 min with setup), a four-session plan with exact per-session
+minutes, and a repeated "mark BLOCKED and move on, do not work around it" rule at
+the very top, because a tester reading test 26 out of order will be tempted to
+improvise.
+
+### Gates
+
+Encoder 202/0, engine 622/0, data 2186/0, controller 402/0, injection 151/0,
+admission 432/0, full Debug build clean.

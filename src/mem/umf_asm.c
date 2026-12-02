@@ -646,6 +646,90 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
         }
     }
 
+    /* ── setcc r/m8 ── */
+    if (mn[0] && (mn[0] == 's' || mn[0] == 'S') && (mn[1] == 'e' || mn[1] == 'E') &&
+        (mn[2] == 't' || mn[2] == 'T') && mn[3]) {
+        /* Same condition suffixes as cmovcc; the opcode is 0F 90+cc /0. */
+        static const struct { const char* n; int code; } SS[] = {
+            {"o",0},{"no",1},{"b",2},{"c",2},{"nae",2},{"ae",3},{"nb",3},{"nc",3},
+            {"e",4},{"z",4},{"ne",5},{"nz",5},{"be",6},{"na",6},{"a",7},{"nbe",7},
+            {"s",8},{"ns",9},{"p",10},{"pe",10},{"np",11},{"po",11},
+            {"l",12},{"nge",12},{"ge",13},{"nl",13},{"le",14},{"ng",14},{"g",15},{"nle",15},
+        };
+        int cc = -1;
+        for (size_t i = 0; i < sizeof(SS) / sizeof(SS[0]); i++)
+            if (streqi(mn + 3, SS[i].n)) { cc = SS[i].code; break; }
+        if (cc >= 0) {
+            if (nop != 1) return fail(err, ec, "setcc takes one 8-bit operand");
+            size_t sz = ops[0].kind == O_REG ? (size_t)ops[0].reg_size : ops[0].mem.size_hint;
+            if (sz != 1) return fail(err, ec, "setcc needs an 8-bit register or byte ptr [..]");
+            /* No REX.W; a low-byte register 4-7 needs a REX prefix (not a high-byte
+             * register), which emit_rm handles via the force flag. */
+            int fr = (ops[0].kind == O_REG && ops[0].reg_idx >= 4 && !ops[0].reg_high8) ? 1 : 0;
+            uint8_t op[2] = { 0x0F, (uint8_t)(0x90 + cc) };
+            if (!emit_rm(&b, NULL, 0, 0, op, 2, 0, &ops[0], fr, 0, err, ec)) return 0;
+            return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+        }
+    }
+
+    /* ── bsf / bsr reg, r/m ── */
+    if (streqi(mn, "bsf") || streqi(mn, "bsr")) {
+        if (nop != 2 || ops[0].kind != O_REG) return fail(err, ec, "bsf/bsr reg, r/m");
+        int size = ops[0].reg_size;
+        int ssize = ops[1].kind == O_REG ? ops[1].reg_size : ops[1].mem.size_hint;
+        if (size != 2 && size != 4 && size != 8) return fail(err, ec, "bsf/bsr needs a 16/32/64-bit register");
+        if (ssize && ssize != size) return fail(err, ec, "bsf/bsr operands must be the same size");
+        if (!gpr_prefixes(size, pre, &npre, &rexW, err, ec)) return 0;
+        uint8_t op[2] = { 0x0F, (uint8_t)(streqi(mn, "bsf") ? 0xBC : 0xBD) };
+        if (!emit_rm(&b, pre, npre, rexW, op, 2, ops[0].reg_idx, &ops[1], 0, 0, err, ec)) return 0;
+        return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+    }
+
+    /* ── bt / bts / btr / btc: r/m, reg (0F A3/AB/B3/BB) or r/m, imm8 (0F BA /4-/7) ── */
+    if (streqi(mn, "bt") || streqi(mn, "bts") || streqi(mn, "btr") || streqi(mn, "btc")) {
+        if (nop != 2) return fail(err, ec, "bt/bts/btr/btc r/m, reg or r/m, imm8");
+        int opc = streqi(mn, "bt") ? 0xA3 : streqi(mn, "bts") ? 0xAB : streqi(mn, "btr") ? 0xB3 : 0xBB;
+        int ext = streqi(mn, "bt") ? 4 : streqi(mn, "bts") ? 5 : streqi(mn, "btr") ? 6 : 7;
+        if (ops[1].kind == O_IMM) {
+            int size = ops[0].kind == O_REG ? ops[0].reg_size : ops[0].mem.size_hint;
+            if (size != 2 && size != 4 && size != 8) return fail(err, ec, "bt group needs a 16/32/64-bit operand");
+            if (!gpr_prefixes(size, pre, &npre, &rexW, err, ec)) return 0;
+            uint8_t op[2] = { 0x0F, 0xBA };
+            if (!emit_rm(&b, pre, npre, rexW, op, 2, ext, &ops[0], 0, 0, err, ec)) return 0;
+            emit(&b, (uint8_t)(ops[1].imm & 0xFF));
+            return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+        }
+        if (ops[1].kind != O_REG) return fail(err, ec, "bt group bit index must be a register or imm8");
+        int size = ops[1].reg_size;
+        int msize = ops[0].kind == O_REG ? ops[0].reg_size : ops[0].mem.size_hint;
+        if (size != 2 && size != 4 && size != 8) return fail(err, ec, "bt group needs a 16/32/64-bit register");
+        if (msize && msize != size) return fail(err, ec, "bt group operands must be the same size");
+        if (!gpr_prefixes(size, pre, &npre, &rexW, err, ec)) return 0;
+        uint8_t op[2] = { 0x0F, (uint8_t)opc };
+        if (!emit_rm(&b, pre, npre, rexW, op, 2, ops[1].reg_idx, &ops[0], 0, 0, err, ec)) return 0;
+        return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+    }
+
+    /* ── xchg r/m, reg (and reg, r/m) ── */
+    if (streqi(mn, "xchg")) {
+        if (nop != 2) return fail(err, ec, "xchg needs two operands");
+        /* One side must be a register; pick it as the ModRM.reg field. */
+        int ri = -1, mi = -1;
+        if (ops[0].kind == O_REG && ops[1].kind == O_MEM) { ri = 0; mi = 1; }
+        else if (ops[1].kind == O_REG && ops[0].kind == O_MEM) { ri = 1; mi = 0; }
+        else if (ops[0].kind == O_REG && ops[1].kind == O_REG) { ri = 1; mi = 0; }
+        else return fail(err, ec, "xchg needs at least one register");
+        int size = ops[ri].reg_size;
+        int msize = ops[mi].kind == O_REG ? ops[mi].reg_size : ops[mi].mem.size_hint;
+        if (size != 1 && size != 2 && size != 4 && size != 8) return fail(err, ec, "bad xchg size");
+        if (msize && msize != size) return fail(err, ec, "xchg operands must be the same size");
+        if (!gpr_prefixes(size, pre, &npre, &rexW, err, ec)) return 0;
+        int fr = (size == 1 && ops[mi].kind == O_REG && ops[mi].reg_idx >= 4 && !ops[mi].reg_high8) ? 1 : 0;
+        uint8_t op = (size == 1) ? 0x86 : 0x87;
+        if (!emit_rm(&b, pre, npre, rexW, &op, 1, ops[ri].reg_idx, &ops[mi], fr, 0, err, ec)) return 0;
+        return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+    }
+
     /* ── jmpabs: 14-byte absolute jump, for a cave further than 2GB away ──
      * FF /4 with a RIP-relative displacement of 0 reads the 64-bit target that
      * follows the instruction, so it needs no register and no rel32 range. */
@@ -771,8 +855,8 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
     {
         struct AluDef { const char* n; uint8_t store; uint8_t load; uint8_t ext; };
         static const struct AluDef A[] = {
-            {"add",0x00,0x02,0},{"or",0x08,0x0A,1},{"and",0x20,0x22,4},
-            {"sub",0x28,0x2A,5},{"xor",0x30,0x32,6},{"cmp",0x38,0x3A,7},
+            {"add",0x00,0x02,0},{"or",0x08,0x0A,1},{"adc",0x10,0x12,2},{"and",0x20,0x22,4},
+            {"sub",0x28,0x2A,5},{"sbb",0x18,0x1A,3},{"xor",0x30,0x32,6},{"cmp",0x38,0x3A,7},
         };
         for (size_t i = 0; i < sizeof(A) / sizeof(A[0]); i++) {
             if (!streqi(mn, A[i].n)) continue;

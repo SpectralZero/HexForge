@@ -5,12 +5,35 @@ at a time. After every step, look at the screen and compare it with the
 "Expected" line. Write what you actually saw in the record block at the bottom of
 each test.
 
-If a step does not match:
-1. Stop. Do not do the next step.
+**If you cannot run a test because something it needs is missing, mark it
+BLOCKED and move to the next one. Do not try to work around it.** A blocked test
+is a correct result, not a failure.
+
+If any step's Expected does not match what you see:
+1. Stop immediately. Do not continue to the next step.
 2. Take a screenshot.
-3. Write the step number and what you actually saw under "Notes".
-4. Mark Overall as **FAIL** if the tool did something wrong, or **BLOCKED** if
-   the setup was wrong (for example the game was not running).
+3. Record the step number and what you actually saw under "Notes".
+4. Mark Overall as **FAIL** (if the tool misbehaved) or **BLOCKED** (if the setup
+   was wrong, for example the game was not running).
+
+**How long this takes:** 19 of the 21 tests can be run; 21.2 and 21.7 are
+BLOCKED. Running all 19 takes about **3 hours 45 minutes of test time**, and
+about **4 hours 30 minutes** once you add starting the game and moving between
+tests. That is one long afternoon, or four short sessions — see the plan below.
+
+**Suggested session plan** (do them in this order, and you can stop between any
+two):
+
+| Session | Tests | Test time | With setup |
+|---|---|---|---|
+| 1. Setup and light checks | 19.18, 22.4, 30.7, 31, 33 | 37 min | ~50 min |
+| 2. Finding and keeping values | 27, 26, 28, 29a | 65 min | ~70 min |
+| 3. Code patching | 23, 24a, 24b, 25a, 25b, 19.12, 30-safety | 89 min | ~1 h 40 min |
+| 4. Restart and write values | 29b, 29c, 32 | 33 min | ~45 min |
+
+Test time adds up to 224 minutes (3 h 44 min); the extra is starting the game and
+moving between tabs. If a session runs long, stop at a test boundary. Never stop
+in the middle of a test.
 
 ---
 
@@ -25,7 +48,7 @@ If a step does not match:
 | 22.4 | Switching from Modules to Disasm and Hex works in both directions | 6 | none |
 | 23 | A code detour keeps working while the game runs | 15 | 24a |
 | 24a | A cave script with a move and a jump runs and can be switched off | 12 | 23 |
-| 24b | A cave script with an add runs and can be switched off | 12 | 23 |
+| 24b | A cave body that would change flags is refused, and the game is untouched | 12 | 23 |
 | 25a | A cave script works as a Trainer cheat with a tick box | 12 | 24a |
 | 25b | A cave script Trainer cheat works as a standalone .exe | 15 | 25a |
 | 26 | A pointer path survives a game restart | 25 | none |
@@ -590,10 +613,10 @@ Notes: ___
 
 ---
 
-# TEST 24b: A cave script with an add
+# TEST 24b: A cave body that would change flags is refused
 
-**Purpose:** Proves the assembler builds a cave that adds to a register, runs it,
-and switches it off cleanly.
+**Purpose:** Proves the tool refuses a code cave that could change the game's
+flags, because that could break code running at the same time.
 
 **Prerequisites:**
 - Test 23 is done.
@@ -626,25 +649,22 @@ and switches it off cleanly.
    Expected: the text is exactly in the box.
 
 4. Click **Check (no writes)**.
-   Expected: the status line says **check passed**.
+   Expected: a red error appears, and the words include **leaf body**.
 
 5. Click **Enable (apply)**.
-   Expected: the status says **enabled:**.
+   Expected: the same red error appears, and the status does **not** say enabled.
 
-6. Go to the game and trigger that code ten times.
-   Expected: the game keeps running.
+6. Click the **Disasm** tab.
+   Expected: the **Patches** list is empty.
 
-7. Return to HexForge, click **Auto Asm**, and click **Disable** on the script.
-   Expected: the enabled list is empty.
+7. Go to the game and trigger that code ten times.
+   Expected: the game runs normally, exactly as before.
 
-8. Click the **Disasm** tab.
-   Expected: **Patches** is empty.
+**PASS if:** steps 4 and 5 were both refused with the leaf-body message, and the
+game ran normally.
 
-**PASS if:** Check passed and the game ran while enabled, with no patch left after
-Disable.
-
-**FAIL if:** Check errors on this exact script, the game closes, or a patch stays
-listed.
+**FAIL if:** the script is applied, the Patches list gains an entry, or the game
+misbehaves.
 
 **Record your result here:**
 ```
@@ -655,7 +675,6 @@ Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
 Step 7 observed: ___
-Step 8 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

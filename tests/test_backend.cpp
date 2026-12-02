@@ -2931,6 +2931,40 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
         check(hx::asm_disable(f.target, first, &error) && first.restore.empty(),
               "script ownership: the first owner still undoes exactly after the refused overlap: " + error);
     }
+    // E: the widened assembler forms assemble, and the cave publisher still
+    // refuses a body that changes flags. Both halves matter: the encoder accepts
+    // more text, but publication is gated on a provably stack- and flag-neutral
+    // leaf body, so a wider encoder does not widen what may be written.
+    {
+        Fixture f(true);
+        check(f.attach(error), "script isa: fixture attaches");
+        const auto site = (unsigned long long)(kBase + kSealedFunction);
+        char source[1024];
+
+        // 1. The widened mnemonics assemble inside a cave body.
+        std::snprintf(source, sizeof(source),
+            "[ENABLE]\nalloc(newmem,32,0x%llX)\nnewmem:\n"
+            "shl eax, 1\nadc eax, 3\nbts eax, 5\nsetne bl\nxchg eax, ecx\n"
+            "jmp returnhere\n0x%llX:\njmp newmem\nreturnhere:\n[DISABLE]\n", site, site);
+        hx::ActiveScript rejected;
+        hx::AsmResult result;
+        const bool refused = hx::asm_enable(f.target, source, "widened isa", rejected, result,
+                                            /*dry=*/true);
+        const bool named = result.error.find("stack-unchanged leaf body") != std::string::npos;
+        check(!refused && named && rejected.allocs.empty() && rejected.restore.empty() &&
+              f.target.exec_allocations().empty(),
+              "script isa: a cave body that changes flags is refused by the leaf-body gate: " + result.error);
+
+        // 2. The admitted leaf body still passes with the same encoder.
+        std::snprintf(source, sizeof(source),
+            "[ENABLE]\nalloc(newmem,16,0x%llX)\nnewmem:\nmov eax, 7\njmp returnhere\n"
+            "0x%llX:\njmp newmem\nreturnhere:\n[DISABLE]\n", site, site);
+        hx::ActiveScript admitted;
+        const bool leafOk = hx::asm_enable(f.target, source, "leaf isa", admitted, result, /*dry=*/true);
+        check(leafOk, "script isa: the admitted B8/E9 leaf body still assembles and passes: " + result.error);
+        check(admitted.allocs.empty() && admitted.restore.empty(),
+              "script isa: a dry Check releases its preview cave and leaves no undo");
+    }
     // B3: the pinned, cancellable revalidation job. These prove the contract the
     // off-UI worker depends on: one module snapshot, explicit outcomes, no
     // publication on cancel/error, and a bounded prefix on truncation.

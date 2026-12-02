@@ -531,4 +531,49 @@ void run_asm_tests(void) {
             VirtualFree(page, 0, MEM_RELEASE);
         }
     }
+    /* ── widened ISA set: exact bytes and Zydis round-trip ──
+     * Every form below is emitted by the trainer assembler. The bytes are
+     * checked against the Intel encoding, then decoded back with Zydis so a
+     * wrong opcode cannot pass as "some instruction". */
+    CHECK(bytes_eq("adc eax, 1", R, (const uint8_t[]){0x83,0xD0,0x01}, 3), "adc eax,1 = 83 D0 01");
+    CHECK(bytes_eq("sbb eax, 1", R, (const uint8_t[]){0x83,0xD8,0x01}, 3), "sbb eax,1 = 83 D8 01");
+    CHECK(bytes_eq("adc rsp, 8", R, (const uint8_t[]){0x48,0x83,0xD4,0x08}, 4), "adc rsp,8 = 48 83 D4 08");
+    CHECK(bytes_eq("sbb dword ptr [rbx+8], 1", R, (const uint8_t[]){0x83,0x5B,0x08,0x01}, 4),
+          "sbb dword[rbx+8],1");
+    CHECK(rt("adc eax, ebx", R, "adc", NULL), "adc eax,ebx round trip");
+    CHECK(rt("sbb rax, r9", R, "sbb", NULL), "sbb rax,r9 round trip");
+
+    CHECK(bytes_eq("sete al", R, (const uint8_t[]){0x0F,0x94,0xC0}, 3), "sete al = 0F 94 C0");
+    CHECK(bytes_eq("setne bl", R, (const uint8_t[]){0x0F,0x95,0xC3}, 3), "setne bl");
+    CHECK(bytes_eq("setz byte ptr [rbx]", R, (const uint8_t[]){0x0F,0x94,0x03}, 3), "setz [rbx]");
+    CHECK(bytes_eq("seta al", R, (const uint8_t[]){0x0F,0x97,0xC0}, 3), "seta al");
+    CHECK(rt("setl al", R, "setl", NULL), "setl round trip");
+    CHECK(rt("setge spl", R, "setnl", "spl"), "setge spl needs REX (Zydis prints the setnl alias)");
+
+    CHECK(bytes_eq("bsf eax, ebx", R, (const uint8_t[]){0x0F,0xBC,0xC3}, 3), "bsf eax,ebx");
+    CHECK(bytes_eq("bsr rax, rcx", R, (const uint8_t[]){0x48,0x0F,0xBD,0xC1}, 4), "bsr rax,rcx");
+    CHECK(rt("bsf r8d, dword ptr [rbx+4]", R, "bsf", NULL), "bsf mem round trip");
+    CHECK(rt("bsr ax, bx", R, "bsr", NULL), "bsr 16-bit round trip");
+
+    CHECK(bytes_eq("bt eax, ecx", R, (const uint8_t[]){0x0F,0xA3,0xC8}, 3), "bt eax,ecx");
+    CHECK(bytes_eq("bt eax, 5", R, (const uint8_t[]){0x0F,0xBA,0xE0,0x05}, 4), "bt eax,5 = 0F BA E0 05");
+    CHECK(bytes_eq("bts dword ptr [rbx], 3", R, (const uint8_t[]){0x0F,0xBA,0x2B,0x03}, 4), "bts [rbx],3");
+    CHECK(bytes_eq("btr eax, 7", R, (const uint8_t[]){0x0F,0xBA,0xF0,0x07}, 4), "btr eax,7");
+    CHECK(bytes_eq("btc eax, 1", R, (const uint8_t[]){0x0F,0xBA,0xF8,0x01}, 4), "btc eax,1");
+    CHECK(bytes_eq("bts dword ptr [rbx], ecx", R, (const uint8_t[]){0x0F,0xAB,0x0B}, 3), "bts [rbx],ecx");
+    CHECK(bytes_eq("btr eax, ecx", R, (const uint8_t[]){0x0F,0xB3,0xC8}, 3), "btr eax,ecx");
+    CHECK(bytes_eq("btc eax, ecx", R, (const uint8_t[]){0x0F,0xBB,0xC8}, 3), "btc eax,ecx");
+    CHECK(rt("bt rax, rdx", R, "bt", NULL), "bt 64-bit round trip");
+
+    CHECK(bytes_eq("xchg eax, ecx", R, (const uint8_t[]){0x87,0xC8}, 2), "xchg eax,ecx");
+    CHECK(bytes_eq("xchg rax, rcx", R, (const uint8_t[]){0x48,0x87,0xC8}, 3), "xchg rax,rcx");
+    CHECK(bytes_eq("xchg byte ptr [rbx], al", R, (const uint8_t[]){0x86,0x03}, 2), "xchg [rbx],al");
+    CHECK(rt("xchg dword ptr [rbx+4], edx", R, "xchg", NULL), "xchg mem,reg round trip");
+
+    /* Rejections that must stay rejections. */
+    CHECK(rejects("sete eax", R), "setcc refuses a non-byte register");
+    CHECK(rejects("bsf ax, ebx", R), "bsf refuses mismatched operand sizes");
+    CHECK(rejects("bt eax, cl", R), "bt refuses a byte-sized bit index");
+    CHECK(rejects("xchg [rbx], [rcx]", R), "xchg refuses memory-to-memory");
+    CHECK(rejects("adc eax", R), "adc refuses one operand");
 }
