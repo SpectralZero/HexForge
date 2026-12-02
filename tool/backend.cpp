@@ -4,15 +4,26 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <cmath>
+#include <charconv>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <optional>
+#include <new>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <immintrin.h>
 #include <intrin.h>
 
 namespace hx {
+
+// Bounded number of fresh reservations a caller may make after an acquisition
+// failed purely on thread churn. Each attempt is a new attach: it cannot reuse a
+// suspended thread set or a stale event, and it is capped so a persistent fault
+// becomes an explicit refusal instead of a loop.
+constexpr int kAcquireAttempts = 3;
 
 size_t type_size(ScanType t) {
     switch (t) {
@@ -126,200 +137,1712 @@ std::wstring runtime_dll_path() {
     return p;
 }
 
-// Run a single-argument function in the target via a remote thread. `arg` (if
-// given) is copied into the target and passed as the thread parameter.
-static bool remote_call(HANDLE h, void* fn, const void* arg, SIZE_T argBytes,
-                        DWORD waitMs, DWORD* exitCode) {
-    LPVOID remote = nullptr;
-    if (arg && argBytes) {
-        remote = VirtualAllocEx(h, nullptr, argBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!remote) return false;
-        if (!WriteProcessMemory(h, remote, arg, argBytes, nullptr)) {
-            VirtualFreeEx(h, remote, 0, MEM_RELEASE);
+namespace {
+bool memory_admission_clean(DWORD pid, const void* realm, std::string& error);
+
+bool native_modules_checked(void*, HANDLE process, DWORD, std::vector<ModuleEntry>& out, size_t cap) {
+    constexpr size_t limit = 4096;
+    std::array<HMODULE, limit> before{}, after{};
+    DWORD bytes = 0, afterBytes = 0;
+    if (!cap || cap > limit || WaitForSingleObject(process, 0) != WAIT_TIMEOUT ||
+        !K32EnumProcessModulesEx(process, before.data(), static_cast<DWORD>(cap * sizeof(HMODULE)), &bytes, LIST_MODULES_ALL) ||
+        !bytes || bytes > cap * sizeof(HMODULE) || bytes % sizeof(HMODULE)) {
+        SetLastError(ERROR_PARTIAL_COPY);
+        return false;
+    }
+    std::vector<ModuleEntry> result;
+    const size_t count = bytes / sizeof(HMODULE);
+    result.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        MODULEINFO info{};
+        wchar_t name[MAX_PATH + 1]{}, path[MAX_PATH + 1]{};
+        DWORD names = K32GetModuleBaseNameW(process, before[i], name, MAX_PATH + 1);
+        DWORD paths = K32GetModuleFileNameExW(process, before[i], path, MAX_PATH + 1);
+        if (!before[i] || !names || names >= MAX_PATH || !paths || paths >= MAX_PATH ||
+            !K32GetModuleInformation(process, before[i], &info, sizeof(info)) ||
+            info.lpBaseOfDll != before[i] || !info.SizeOfImage ||
+            info.SizeOfImage > UINTPTR_MAX - reinterpret_cast<uintptr_t>(info.lpBaseOfDll) ||
+            std::find(before.begin(), before.begin() + i, before[i]) != before.begin() + i) {
+            SetLastError(ERROR_PARTIAL_COPY);
+            return false;
+        }
+        result.push_back({std::wstring(name, names), reinterpret_cast<uintptr_t>(info.lpBaseOfDll),
+                          info.SizeOfImage, std::wstring(path, paths)});
+    }
+    if (!K32EnumProcessModulesEx(process, after.data(), static_cast<DWORD>(cap * sizeof(HMODULE)), &afterBytes, LIST_MODULES_ALL) ||
+        bytes != afterBytes || !std::equal(before.begin(), before.begin() + count, after.begin()) ||
+        WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+        SetLastError(ERROR_PARTIAL_COPY);
+        return false;
+    }
+    out = std::move(result);
+    return true;
+}
+}
+
+struct InjectionOwner {
+    explicit InjectionOwner(InjectionOps operations)
+        : ops(std::make_shared<const InjectionOps>(std::move(operations))) {}
+    const std::shared_ptr<const InjectionOps> ops;
+    HANDLE process = nullptr, thread = nullptr;
+    LPVOID argument = nullptr;
+    bool threadComplete = false, processExited = false;
+    const char* failure = nullptr;
+    DWORD errorCode = ERROR_SUCCESS;
+
+    void* context() const noexcept { return ops->target.context.get(); }
+    DWORD last_error() const noexcept {
+        DWORD code = ops->target.last_error(context());
+        return code ? code : ERROR_GEN_FAILURE;
+    }
+    void fail(const char* operation, DWORD code = ERROR_SUCCESS) noexcept {
+        failure = operation;
+        errorCode = code ? code : last_error();
+    }
+    std::string error() const {
+        return std::string(failure ? failure : "remote execution cleanup") +
+               " (error " + std::to_string(errorCode) + ")";
+    }
+    DWORD life() noexcept {
+        if (processExited) return WAIT_OBJECT_0;
+        if (!process) return WAIT_FAILED;
+        DWORD result = ops->target.wait_process(context(), process);
+        if (result == WAIT_OBJECT_0) processExited = true;
+        if (result == WAIT_FAILED) fail("held injection process wait");
+        return result;
+    }
+    bool finish_call() noexcept {
+        if (thread && !threadComplete && !processExited) {
+            DWORD result = ops->wait_thread(context(), thread, 0);
+            if (result == WAIT_OBJECT_0) threadComplete = true;
+            else fail("remote thread remains owned", result == WAIT_TIMEOUT ? ERROR_IO_PENDING : last_error());
+        }
+        bool unreachable = !thread || threadComplete || processExited;
+        if (argument && unreachable) {
+            if (processExited || ops->target.free_memory(context(), process, argument, 0, MEM_RELEASE)) argument = nullptr;
+            else fail("VirtualFreeEx for completed remote argument");
+        }
+        if (thread && unreachable) {
+            if (ops->target.close_handle(context(), thread)) thread = nullptr;
+            else fail("CloseHandle for completed remote thread");
+        }
+        return !thread && !argument;
+    }
+    bool release(std::string& diagnostic) {
+        DWORD processLife = life();
+        finish_call();
+        if (process && !thread && !argument && processLife != WAIT_FAILED) {
+            if (ops->target.close_handle(context(), process)) process = nullptr;
+            else fail("CloseHandle for held injection process");
+        }
+        bool complete = !process && !thread && !argument;
+        diagnostic = complete ? std::string() : error();
+        return complete;
+    }
+};
+
+namespace {
+bool injection_path(const InjectionOps& ops, const std::wstring& input, std::wstring& out) {
+    std::wstring path;
+    if (input.empty() || input.size() >= MAX_PATH || input.find(L'\0') != input.npos ||
+        !ops.full_path(ops.target.context.get(), input, path)) return false;
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0) path = L"\\\\" + path.substr(8);
+    else if (path.compare(0, 4, L"\\\\?\\") == 0) path.erase(0, 4);
+    bool drive = path.size() > 3 && ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+                 path[1] == L':' && path[2] == L'\\';
+    size_t serverEnd = path.find(L'\\', 2), shareEnd = path.find(L'\\', serverEnd == path.npos ? 0 : serverEnd + 1);
+    bool unc = path.size() > 3 && path[0] == L'\\' && path[1] == L'\\' && serverEnd > 2 &&
+               serverEnd != path.npos && shareEnd != path.npos && shareEnd > serverEnd + 1 &&
+               path.substr(2, serverEnd - 2) != L"." && path.substr(2, serverEnd - 2) != L"?";
+    bool absolute = drive || unc;
+    if (!absolute || path.size() >= MAX_PATH || path.find(L'\0') != path.npos) return false;
+    out = std::move(path);
+    return true;
+}
+
+struct InjectionImage {
+    struct Read { uint32_t rva; std::vector<uint8_t> bytes; };
+    ModuleEntry module;
+    std::vector<Read> reads;
+    size_t captured = 0;
+};
+struct InjectionEntry {
+    uintptr_t address = 0;
+    std::vector<InjectionImage> images;
+};
+
+bool injection_modules(InjectionOwner& owner, DWORD pid, std::vector<ModuleEntry>& out) {
+    std::vector<ModuleEntry> modules;
+    if (owner.life() != WAIT_TIMEOUT ||
+        !owner.ops->target.enumerate_modules_checked(owner.context(), owner.process, pid, modules, 4096) ||
+        modules.empty() || modules.size() > 4096 || owner.life() != WAIT_TIMEOUT) {
+        owner.fail("complete held-process injection module snapshot", ERROR_PARTIAL_COPY);
+        return false;
+    }
+    for (size_t i = 0; i < modules.size(); ++i) {
+        auto& module = modules[i];
+        std::wstring path;
+        if (!module.base || !module.size || module.size > UINTPTR_MAX - module.base ||
+            module.name.empty() || module.name.size() >= MAX_PATH || module.name.find(L'\0') != module.name.npos ||
+            !injection_path(*owner.ops, module.path, path)) {
+            owner.fail("bounded exact remote module path/image", ERROR_INVALID_DATA);
+            return false;
+        }
+        module.path = std::move(path);
+        for (size_t j = 0; j < i; ++j) if (modules[j].base == module.base) {
+            owner.fail("duplicate remote module base", ERROR_INVALID_DATA);
             return false;
         }
     }
-    HANDLE th = CreateRemoteThread(h, nullptr, 0, (LPTHREAD_START_ROUTINE)fn, remote, 0, nullptr);
-    bool ok = false;
-    if (th) {
-        WaitForSingleObject(th, waitMs);
-        if (exitCode) GetExitCodeThread(th, exitCode);
-        CloseHandle(th);
-        ok = true;
-    }
-    if (remote) VirtualFreeEx(h, remote, 0, MEM_RELEASE);
-    return ok;
+    out = std::move(modules);
+    return true;
 }
 
-static uintptr_t remote_module_base(uint32_t pid, const wchar_t* name_lower) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    MODULEENTRY32W m;
-    m.dwSize = sizeof(m);
-    uintptr_t base = 0;
-    if (Module32FirstW(snap, &m)) {
-        do {
-            std::wstring n = m.szModule;
-            for (auto& ch : n) ch = (wchar_t)towlower(ch);
-            if (n == name_lower) { base = (uintptr_t)m.modBaseAddr; break; }
-        } while (Module32NextW(snap, &m));
+bool injection_module(InjectionOwner& owner, const std::vector<ModuleEntry>& modules,
+                      const std::wstring& name, const std::wstring& path, ModuleEntry& out) {
+    size_t matches = 0;
+    for (const auto& module : modules)
+        if (_wcsicmp(module.name.c_str(), name.c_str()) == 0 && _wcsicmp(module.path.c_str(), path.c_str()) == 0) {
+            out = module;
+            ++matches;
+        }
+    if (matches == 1) return true;
+    owner.fail("unique exact remote module path binding", ERROR_MOD_NOT_FOUND);
+    return false;
+}
+
+bool injection_read(InjectionOwner& owner, InjectionImage& image, uint32_t rva,
+                    void* out, size_t size, bool capture = true) {
+    constexpr size_t budget = 1u << 20;
+    if (!size || rva > image.module.size || size > image.module.size - rva ||
+        (capture && size > budget - image.captured)) {
+        owner.fail("bounded remote PE read", ERROR_INVALID_DATA);
+        return false;
     }
-    CloseHandle(snap);
-    return base;
+    uintptr_t address = image.module.base + rva, end = address + size;
+    for (uintptr_t cursor = address; cursor < end;) {
+        MEMORY_BASIC_INFORMATION page{};
+        if (owner.ops->target.query_memory(owner.context(), owner.process, (LPCVOID)cursor, &page, sizeof(page)) != sizeof(page)) {
+            owner.fail("remote image mapping query");
+            return false;
+        }
+        uintptr_t base = reinterpret_cast<uintptr_t>(page.BaseAddress);
+        if (page.State != MEM_COMMIT || page.Type != MEM_IMAGE ||
+            reinterpret_cast<uintptr_t>(page.AllocationBase) != image.module.base ||
+            base > cursor || !page.RegionSize || page.RegionSize > UINTPTR_MAX - base ||
+            cursor - base >= page.RegionSize || !is_readable(page.Protect)) {
+            owner.fail("remote PE mapping changed or unreadable", ERROR_INVALID_ADDRESS);
+            return false;
+        }
+        cursor = (std::min)(end, base + page.RegionSize);
+    }
+    SIZE_T got = 0;
+    if (!owner.ops->target.read_memory(owner.context(), owner.process, (LPCVOID)address, out, size, &got) || got != size) {
+        owner.fail("complete remote PE read", ERROR_PARTIAL_COPY);
+        return false;
+    }
+    if (capture) {
+        InjectionImage::Read read{rva, std::vector<uint8_t>(size)};
+        memcpy(read.bytes.data(), out, size);
+        image.reads.push_back(std::move(read));
+        image.captured += size;
+    }
+    return true;
+}
+
+bool injection_export(InjectionOwner& owner, InjectionImage& image, const std::string& wanted,
+                      uint32_t& function, std::string& forwarder) {
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (!injection_read(owner, image, 0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > (1 << 20) ||
+        !injection_read(owner, image, static_cast<uint32_t>(dos.e_lfanew), &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) || nt.FileHeader.SizeOfOptionalHeader > 4096 ||
+        !(nt.FileHeader.Characteristics & IMAGE_FILE_DLL) || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt.OptionalHeader.SizeOfImage != image.module.size || !nt.OptionalHeader.SizeOfHeaders ||
+        nt.OptionalHeader.SizeOfHeaders > image.module.size || !nt.FileHeader.NumberOfSections ||
+        nt.FileHeader.NumberOfSections > 96 || nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        owner.fail("bounded native x64 remote DLL headers", ERROR_BAD_EXE_FORMAT);
+        return false;
+    }
+    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+    uint32_t sectionRva = static_cast<uint32_t>(static_cast<size_t>(dos.e_lfanew) + sizeof(DWORD) +
+                                               sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader);
+    if (!injection_read(owner, image, sectionRva, sections.data(), sections.size() * sizeof(sections[0]))) return false;
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const auto& section = sections[i];
+        size_t size = (std::max)(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (section.VirtualAddress > image.module.size || size > image.module.size - section.VirtualAddress) {
+            owner.fail("remote DLL section coverage", ERROR_INVALID_DATA);
+            return false;
+        }
+        for (size_t j = 0; size && j < i; ++j) {
+            size_t other = (std::max)(sections[j].Misc.VirtualSize, sections[j].SizeOfRawData);
+            if (other && section.VirtualAddress < sections[j].VirtualAddress + other &&
+                sections[j].VirtualAddress < section.VirtualAddress + size) {
+                owner.fail("overlapping remote DLL sections", ERROR_INVALID_DATA);
+                return false;
+            }
+        }
+    }
+    const auto& directory = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    IMAGE_EXPORT_DIRECTORY exports{};
+    if (!directory.VirtualAddress || directory.Size < sizeof(exports) || directory.VirtualAddress > image.module.size ||
+        directory.Size > image.module.size - directory.VirtualAddress ||
+        !injection_read(owner, image, directory.VirtualAddress, &exports, sizeof(exports)) ||
+        !exports.NumberOfFunctions || exports.NumberOfFunctions > 8192 || exports.NumberOfNames > 8192 ||
+        wanted.empty() || wanted.size() > 512 || wanted.find('\0') != wanted.npos) {
+        owner.fail("bounded remote export directory", ERROR_INVALID_DATA);
+        return false;
+    }
+    std::vector<uint32_t> functions(exports.NumberOfFunctions), names(exports.NumberOfNames);
+    std::vector<uint16_t> ordinals(exports.NumberOfNames);
+    if (!exports.AddressOfFunctions ||
+        !injection_read(owner, image, exports.AddressOfFunctions, functions.data(), functions.size() * sizeof(functions[0])) ||
+        (!names.empty() && (!exports.AddressOfNames || !exports.AddressOfNameOrdinals ||
+         !injection_read(owner, image, exports.AddressOfNames, names.data(), names.size() * sizeof(names[0])) ||
+         !injection_read(owner, image, exports.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(ordinals[0]))))) return false;
+    size_t matches = 0;
+    if (wanted[0] == '#') {
+        uint32_t ordinal = 0;
+        auto parsed = std::from_chars(wanted.data() + 1, wanted.data() + wanted.size(), ordinal);
+        if (parsed.ec == std::errc() && parsed.ptr == wanted.data() + wanted.size() &&
+            ordinal >= exports.Base && ordinal - exports.Base < functions.size()) {
+            function = functions[ordinal - exports.Base];
+            matches = 1;
+        }
+    } else for (size_t i = 0; i < names.size(); ++i) {
+        if (!names[i] || names[i] >= image.module.size || ordinals[i] >= functions.size()) {
+            owner.fail("remote export name/ordinal bounds", ERROR_INVALID_DATA);
+            return false;
+        }
+        std::vector<char> name((std::min)(wanted.size() + 1, image.module.size - names[i]));
+        if (!injection_read(owner, image, names[i], name.data(), name.size())) return false;
+        if (name.size() == wanted.size() + 1 && name.back() == '\0' &&
+            memcmp(name.data(), wanted.data(), wanted.size()) == 0) {
+            function = functions[ordinals[i]];
+            ++matches;
+        }
+    }
+    if (matches != 1 || !function || function >= image.module.size) {
+        owner.fail("unique bounded remote export", ERROR_PROC_NOT_FOUND);
+        return false;
+    }
+    if (function >= directory.VirtualAddress && function - directory.VirtualAddress < directory.Size) {
+        size_t bound = (std::min)(size_t(512), size_t(directory.Size - (function - directory.VirtualAddress)));
+        for (size_t i = 0; i < bound; ++i) {
+            char byte = 0;
+            if (!injection_read(owner, image, function + static_cast<uint32_t>(i), &byte, 1)) return false;
+            if (!byte) return !forwarder.empty();
+            forwarder.push_back(byte);
+        }
+        owner.fail("bounded remote export forwarder", ERROR_INVALID_DATA);
+        return false;
+    }
+    size_t codeSize = 0;
+    for (const auto& section : sections) {
+        size_t size = (std::max)(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (function >= section.VirtualAddress && function - section.VirtualAddress < size &&
+            (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) && !(section.Characteristics & IMAGE_SCN_MEM_DISCARDABLE))
+            codeSize = (std::min)(size_t(16), size - (function - section.VirtualAddress));
+    }
+    MEMORY_BASIC_INFORMATION mapping{};
+    uintptr_t address = image.module.base + function;
+    if (!codeSize || owner.ops->target.query_memory(owner.context(), owner.process, (LPCVOID)address,
+        &mapping, sizeof(mapping)) != sizeof(mapping) || (mapping.Protect & PAGE_GUARD) ||
+        ((mapping.Protect & 0xFF) != PAGE_EXECUTE_READ && (mapping.Protect & 0xFF) != PAGE_EXECUTE_READWRITE &&
+         (mapping.Protect & 0xFF) != PAGE_EXECUTE_WRITECOPY)) {
+        owner.fail("executable remote export entry", ERROR_INVALID_ADDRESS);
+        return false;
+    }
+    std::array<uint8_t, 16> code{};
+    return injection_read(owner, image, function, code.data(), codeSize);
+}
+
+bool resolve_injection_entry(InjectionOwner& owner, DWORD pid, std::wstring moduleName, std::wstring path,
+                             std::string symbol, const std::wstring& systemDirectory, bool forward,
+                             InjectionEntry& out) {
+    std::vector<ModuleEntry> modules;
+    if (!injection_modules(owner, pid, modules)) return false;
+    InjectionEntry result;
+    for (size_t depth = 0; depth < 8; ++depth) {
+        InjectionImage image;
+        if (!injection_module(owner, modules, moduleName, path, image.module)) return false;
+        for (const auto& prior : result.images) if (prior.module.base == image.module.base) {
+            owner.fail("cyclic remote loader forwarder", ERROR_INVALID_DATA);
+            return false;
+        }
+        uint32_t function = 0;
+        std::string forwarding;
+        if (!injection_export(owner, image, symbol, function, forwarding)) return false;
+        uintptr_t address = image.module.base + function;
+        result.images.push_back(std::move(image));
+        if (forwarding.empty()) { result.address = address; out = std::move(result); return true; }
+        size_t dot = forwarding.find_last_of('.');
+        if (!forward || dot == forwarding.npos || !dot || dot + 1 == forwarding.size()) break;
+        moduleName.clear();
+        for (size_t i = 0; i < dot; ++i) {
+            unsigned char byte = static_cast<unsigned char>(forwarding[i]);
+            if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+                  (byte >= '0' && byte <= '9') || byte == '_' || byte == '-' || byte == '.')) {
+                owner.fail("unbound remote loader forwarder module", ERROR_INVALID_DATA);
+                return false;
+            }
+            moduleName.push_back(static_cast<wchar_t>(byte));
+        }
+        if (moduleName.size() < 4 || _wcsicmp(moduleName.c_str() + moduleName.size() - 4, L".dll") != 0)
+            moduleName += L".dll";
+        if (!injection_path(*owner.ops, systemDirectory + L"\\" + moduleName, path)) break;
+        symbol = forwarding.substr(dot + 1);
+    }
+    owner.fail("unsupported or unbound remote export forwarder", ERROR_PROC_NOT_FOUND);
+    return false;
+}
+
+bool verify_injection_entry(InjectionOwner& owner, DWORD pid, const InjectionEntry& entry) {
+    std::vector<ModuleEntry> modules;
+    if (!entry.address || entry.images.empty() || !injection_modules(owner, pid, modules)) return false;
+    for (const auto& proof : entry.images) {
+        InjectionImage current;
+        if (!injection_module(owner, modules, proof.module.name, proof.module.path, current.module) ||
+            current.module.base != proof.module.base || current.module.size != proof.module.size) {
+            owner.fail("remote entry image identity changed", ERROR_INVALID_DATA);
+            return false;
+        }
+        for (const auto& read : proof.reads) {
+            std::vector<uint8_t> bytes(read.bytes.size());
+            if (!injection_read(owner, current, read.rva, bytes.data(), bytes.size(), false)) return false;
+            if (bytes != read.bytes) {
+                owner.fail("remote entry PE/export/code bytes changed", ERROR_INVALID_DATA);
+                return false;
+            }
+        }
+    }
+    MEMORY_BASIC_INFORMATION mapping{};
+    if (owner.ops->target.query_memory(owner.context(), owner.process, (LPCVOID)entry.address,
+        &mapping, sizeof(mapping)) != sizeof(mapping)) {
+        owner.fail("remote entry mapping requery");
+        return false;
+    }
+    uintptr_t base = reinterpret_cast<uintptr_t>(mapping.BaseAddress);
+    if (mapping.State != MEM_COMMIT || mapping.Type != MEM_IMAGE || base > entry.address || !mapping.RegionSize ||
+        mapping.RegionSize > UINTPTR_MAX - base || entry.address - base >= mapping.RegionSize ||
+        reinterpret_cast<uintptr_t>(mapping.AllocationBase) != entry.images.back().module.base ||
+        (mapping.Protect & PAGE_GUARD) ||
+        ((mapping.Protect & 0xFF) != PAGE_EXECUTE_READ && (mapping.Protect & 0xFF) != PAGE_EXECUTE_READWRITE &&
+         (mapping.Protect & 0xFF) != PAGE_EXECUTE_WRITECOPY)) {
+        owner.fail("remote entry executable mapping changed", ERROR_INVALID_ADDRESS);
+        return false;
+    }
+    if (owner.life() != WAIT_TIMEOUT) {
+        owner.fail("exact injection process exited or became unknown", owner.processExited ? ERROR_PROCESS_ABORTED : owner.errorCode);
+        return false;
+    }
+    return true;
+}
+}
+
+static bool remote_call(InjectionOwner& owner, DWORD pid, const InjectionEntry& entry, const void* argument, SIZE_T argumentBytes,
+                         DWORD waitMs, DWORD* exitCode = nullptr) {
+    if (!entry.address || (argumentBytes && !argument) || argumentBytes > (1u << 20) ||
+        owner.life() != WAIT_TIMEOUT || !owner.finish_call()) {
+        owner.fail("remote call precondition", ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if (!verify_injection_entry(owner, pid, entry)) return false;
+    owner.threadComplete = false;
+    if (argumentBytes) {
+        owner.argument = owner.ops->target.alloc_memory(owner.context(), owner.process, nullptr, argumentBytes,
+                                                       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!owner.argument) { owner.fail("VirtualAllocEx for remote argument"); return false; }
+        SIZE_T written = 0;
+        if (!owner.ops->target.write_memory(owner.context(), owner.process, owner.argument, argument, argumentBytes, &written) ||
+            written != argumentBytes) {
+            owner.fail("WriteProcessMemory for complete remote argument", ERROR_PARTIAL_COPY);
+            return false;
+        }
+    }
+    if (!verify_injection_entry(owner, pid, entry)) return false;
+    owner.thread = owner.ops->create_thread(owner.context(), owner.process, entry.address, owner.argument);
+    if (!owner.thread) { owner.fail("CreateRemoteThread for injection"); return false; }
+    DWORD waited = owner.ops->wait_thread(owner.context(), owner.thread, waitMs);
+    if (waited != WAIT_OBJECT_0) {
+        owner.fail("remote thread wait", waited == WAIT_TIMEOUT ? ERROR_IO_PENDING : owner.last_error());
+        return false;
+    }
+    owner.threadComplete = true;
+    DWORD result = 0;
+    if (!owner.ops->thread_exit(owner.context(), owner.thread, &result)) { owner.fail("completed remote thread exit query"); return false; }
+    if (exitCode) *exitCode = result;
+    return owner.finish_call();
+}
+
+InjectionOps InjectionOps::win32() {
+    InjectionOps ops;
+    ops.target = TargetOps::win32();
+    ops.create_thread = [](void*, HANDLE process, uintptr_t function, LPVOID argument) noexcept {
+        return CreateRemoteThread(process, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(function), argument, 0, nullptr);
+    };
+    ops.wait_thread = [](void*, HANDLE thread, DWORD wait) noexcept { return WaitForSingleObject(thread, wait); };
+    ops.thread_exit = [](void*, HANDLE thread, DWORD* code) noexcept { return GetExitCodeThread(thread, code); };
+    ops.file_attributes = [](void*, const wchar_t* path) noexcept { return GetFileAttributesW(path); };
+    ops.full_path = [](void*, const std::wstring& input, std::wstring& out) {
+        wchar_t path[MAX_PATH]{};
+        DWORD count = GetFullPathNameW(input.c_str(), MAX_PATH, path, nullptr);
+        if (!count || count >= MAX_PATH) return false;
+        out.assign(path, count);
+        return true;
+    };
+    ops.system_directory = [](void*, std::wstring& out) {
+        wchar_t path[MAX_PATH]{};
+        UINT count = GetSystemDirectoryW(path, MAX_PATH);
+        if (!count || count >= MAX_PATH) return false;
+        out.assign(path, count);
+        return true;
+    };
+    return ops;
 }
 
 bool inject_dll(uint32_t pid, const std::wstring& dll, std::string& err) {
-    if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        err = "runtime DLL not found next to the tool: umf_runtime.dll";
+    return inject_dll(pid, dll, err, InjectionOps::win32());
+}
+
+bool inject_dll(uint32_t pid, const std::wstring& requested, std::string& err, InjectionOps ops) {
+    const auto& target = ops.target;
+    if (!target.open_process || !target.close_handle || !target.wait_process || !target.last_error ||
+        !target.native_system_info || !target.is_wow64 || !target.query_memory || !target.read_memory ||
+        !target.write_memory || !target.alloc_memory || !target.free_memory || !target.enumerate_modules_checked ||
+        !ops.create_thread || !ops.wait_thread || !ops.thread_exit || !ops.file_attributes || !ops.full_path || !ops.system_directory) {
+        err = "injection requires a complete owned operation table";
         return false;
     }
-    HANDLE h = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-                               PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-                           FALSE, pid);
-    if (!h) {
-        err = "OpenProcess failed (error " + std::to_string(GetLastError()) +
-              "). Try running elevated.";
+    std::wstring dll;
+    if (!pid || !injection_path(ops, requested, dll) ||
+        _wcsicmp(dll.substr(dll.find_last_of(L'\\') + 1).c_str(), L"umf_runtime.dll") != 0) {
+        err = "injection requires a nonzero PID and complete bounded DLL path";
         return false;
     }
-
-    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    void* pSetDllDir = (void*)GetProcAddress(k32, "SetDllDirectoryW");
-    void* pLoadLib = (void*)GetProcAddress(k32, "LoadLibraryW");
-    if (!pLoadLib) { CloseHandle(h); err = "GetProcAddress(LoadLibraryW) failed"; return false; }
-
-    // 1. Add the tool's directory to the target's DLL search path so the
-    //    runtime's dependencies (Zydis.dll, lua.dll, CRT DLLs) resolve there.
-    std::wstring dir = dll;
-    size_t slash = dir.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) dir.resize(slash);
-    if (pSetDllDir)
-        remote_call(h, pSetDllDir, dir.c_str(), (dir.size() + 1) * sizeof(wchar_t), 5000, nullptr);
-
-    // 2. LoadLibraryW(full path) in the target.
-    remote_call(h, pLoadLib, dll.c_str(), (dll.size() + 1) * sizeof(wchar_t), 15000, nullptr);
-
-    // Success is "the module is now mapped" (the x64 thread exit code truncates
-    // the HMODULE, so we verify by enumerating the target's modules instead).
-    uintptr_t base = remote_module_base(pid, L"umf_runtime.dll");
-    if (!base) {
-        CloseHandle(h);
-        err = "LoadLibrary failed in the target: a dependency could not be loaded "
-              "(Zydis.dll / lua.dll, or the Debug CRT). Keep those DLLs beside the tool, "
-              "or use the Release build whose CRT the system already has.";
+    DWORD attributes = ops.file_attributes(target.context.get(), dll.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        err = "runtime DLL file was not found";
         return false;
     }
-
-    // 3. Bootstrap: run umf_runtime_start in the target so it starts its IPC
-    //    pipe server. Compute the export RVA from a local, non-executing load.
-    HMODULE local = LoadLibraryExW(dll.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-    bool started = false;
-    if (local) {
-        FARPROC startLocal = GetProcAddress(local, "umf_runtime_start");
-        if (startLocal) {
-            uintptr_t rva = (uintptr_t)startLocal - (uintptr_t)local;
-            HANDLE th = CreateRemoteThread(h, nullptr, 0,
-                                           (LPTHREAD_START_ROUTINE)(base + rva), nullptr, 0, nullptr);
-            if (th) { WaitForSingleObject(th, 8000); CloseHandle(th); started = true; }
-        }
-        FreeLibrary(local);
+    auto owner = std::make_shared<InjectionOwner>(std::move(ops));
+    ProcessActivityBinding activity;
+    activity.owner = owner;
+    activity.wait_process = [](void* context) noexcept { return static_cast<InjectionOwner*>(context)->life(); };
+    activity.release = [](void* context, std::string& error) { return static_cast<InjectionOwner*>(context)->release(error); };
+    activity.owned_handles = [](void* context) noexcept -> size_t {
+        auto& o = *static_cast<InjectionOwner*>(context);
+        return size_t(o.process != nullptr) + size_t(o.thread != nullptr);
+    };
+    activity.remote_allocations = [](void* context) noexcept -> size_t {
+        return static_cast<InjectionOwner*>(context)->argument ? 1 : 0;
+    };
+    activity.last_error = [](void* context) noexcept { return static_cast<InjectionOwner*>(context)->errorCode; };
+    DebugMutationLock mutation(pid, owner->context());
+    uint64_t activityID = mutation.retain_activity(std::move(activity), err);
+    if (!activityID) return false;
+    bool injected = false;
+    std::string operationError, admissionError;
+    try {
+        injected = [&] {
+            if (!memory_admission_clean(pid, owner->context(), admissionError)) return false;
+            owner->process = owner->ops->target.open_process(owner->context(),
+                PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+                PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
+            if (!owner->process) { owner->fail("OpenProcess for injection"); return false; }
+            SYSTEM_INFO system{};
+            owner->ops->target.native_system_info(owner->context(), &system);
+            BOOL wow64 = FALSE;
+            if (!owner->ops->target.is_wow64(owner->context(), owner->process, &wow64)) { owner->fail("injection architecture query"); return false; }
+            if (wow64 || system.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
+                owner->fail("native x64 runtime target required", ERROR_BAD_EXE_FORMAT);
+                return false;
+            }
+            std::wstring systemDirectory, kernelPath;
+            if (!owner->ops->system_directory(owner->context(), systemDirectory) ||
+                !injection_path(*owner->ops, systemDirectory + L"\\kernel32.dll", kernelPath)) {
+                owner->fail("complete system loader path", ERROR_INVALID_DATA);
+                return false;
+            }
+            InjectionEntry setDirectory, loadLibrary;
+            if (!resolve_injection_entry(*owner, pid, L"kernel32.dll", kernelPath, "SetDllDirectoryW", systemDirectory, true, setDirectory) ||
+                !resolve_injection_entry(*owner, pid, L"kernel32.dll", kernelPath, "LoadLibraryW", systemDirectory, true, loadLibrary)) return false;
+            std::wstring directory = dll;
+            size_t slash = directory.find_last_of(L"\\/");
+            if (slash == directory.npos) { owner->fail("complete runtime DLL path", ERROR_INVALID_PARAMETER); return false; }
+            directory.resize(slash);
+            DWORD result = 0;
+            if (!remote_call(*owner, pid, setDirectory, directory.c_str(), (directory.size() + 1) * sizeof(wchar_t), 5000, &result)) return false;
+            if (!result) { owner->fail("SetDllDirectoryW in target", ERROR_DLL_INIT_FAILED); return false; }
+            if (!remote_call(*owner, pid, loadLibrary, dll.c_str(), (dll.size() + 1) * sizeof(wchar_t), 15000)) return false;
+            InjectionEntry bootstrap;
+            // The DWORD loader exit value is not an x64 HMODULE. Only a checked
+            // exact-path remote image/export binding authorizes the next call.
+            if (!resolve_injection_entry(*owner, pid, L"umf_runtime.dll", dll, "umf_runtime_start", systemDirectory, false, bootstrap)) return false;
+            return remote_call(*owner, pid, bootstrap, nullptr, 0, 8000);
+        }();
+        if (!injected) operationError = admissionError.empty() ? owner->error() : admissionError;
+    } catch (...) {
+        owner->fail("injection preparation/execution exception", ERROR_NOT_ENOUGH_MEMORY);
+        try { complete_process_activity(activityID); } catch (...) {}
+        throw;
     }
-    CloseHandle(h);
-    if (!started)
-        err = "runtime loaded but bootstrap (umf_runtime_start) did not run; "
-              "rebuild the DLL. Connect may not find a pipe.";
-    return true;
+    std::string cleanupError;
+    bool cleaned = complete_process_activity(activityID, &cleanupError);
+    if (!cleaned) {
+        err = (operationError.empty() ? std::string("injection cleanup pending") : operationError) +
+              "; remote execution recovery " + std::to_string(activityID) + ": " + cleanupError;
+        return false;
+    }
+    err = injected ? std::string() : operationError;
+    return injected;
 }
 
 // ── Target ──────────────────────────────────────────────────────────────────
 
-bool Target::attach(uint32_t pid, std::string& err) {
-    detach();
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
-                               PROCESS_VM_OPERATION,
-                           FALSE, pid);
-    if (!h) {
-        err = "OpenProcess failed (error " + std::to_string(GetLastError()) +
-              "). Elevated rights may be required.";
+TargetOps TargetOps::win32() {
+    TargetOps ops;
+    ops.open_process = [](void*, DWORD access, BOOL inherit, DWORD pid) noexcept {
+        return OpenProcess(access, inherit, pid);
+    };
+    ops.close_handle = [](void*, HANDLE h) noexcept { return CloseHandle(h); };
+    ops.wait_process = [](void*, HANDLE h) noexcept { return WaitForSingleObject(h, 0); };
+    ops.last_error = [](void*) noexcept { return GetLastError(); };
+    ops.system_info = [](void*, SYSTEM_INFO* si) noexcept { GetSystemInfo(si); };
+    ops.native_system_info = [](void*, SYSTEM_INFO* si) noexcept { GetNativeSystemInfo(si); };
+    ops.query_memory = [](void*, HANDLE h, LPCVOID a, MEMORY_BASIC_INFORMATION* mbi, SIZE_T n) noexcept {
+        return VirtualQueryEx(h, a, mbi, n);
+    };
+    ops.protect_memory = [](void*, HANDLE h, LPVOID a, SIZE_T n, DWORD p, DWORD* old) noexcept {
+        return VirtualProtectEx(h, a, n, p, old);
+    };
+    ops.read_memory = [](void*, HANDLE h, LPCVOID a, LPVOID out, SIZE_T n, SIZE_T* got) noexcept {
+        return ReadProcessMemory(h, a, out, n, got);
+    };
+    ops.write_memory = [](void*, HANDLE h, LPVOID a, LPCVOID in, SIZE_T n, SIZE_T* put) noexcept {
+        return WriteProcessMemory(h, a, in, n, put);
+    };
+    ops.flush_cache = [](void*, HANDLE h, LPCVOID a, SIZE_T n) noexcept {
+        return FlushInstructionCache(h, a, n);
+    };
+    ops.alloc_memory = [](void*, HANDLE h, LPVOID a, SIZE_T n, DWORD kind, DWORD p) noexcept {
+        return VirtualAllocEx(h, a, n, kind, p);
+    };
+    ops.free_memory = [](void*, HANDLE h, LPVOID a, SIZE_T n, DWORD kind) noexcept {
+        return VirtualFreeEx(h, a, n, kind);
+    };
+    ops.is_wow64 = [](void*, HANDLE h, BOOL* wow) noexcept { return IsWow64Process(h, wow); };
+    ops.debugger = std::make_shared<const DebugOps>(DebugOps::win32());
+    ops.enumerate_modules_checked = native_modules_checked;
+    ops.enumerate_modules = [](void* context, HANDLE process, DWORD pid) {
+        std::vector<ModuleEntry> out;
+        native_modules_checked(context, process, pid, out, 4096);
+        return out;
+    };
+    return ops;
+}
+
+namespace detail {
+struct WritePage {
+    WriteProtectionRange range;
+    bool restorePending = false;
+    const char* failure = nullptr;
+};
+
+struct TargetState {
+    explicit TargetState(std::shared_ptr<const TargetOps> operations, uint32_t process, uint64_t id)
+        : ops(std::move(operations)), pid(process), recoveryID(id) {}
+
+    const std::shared_ptr<const TargetOps> ops;
+    HANDLE handle = nullptr;
+    const uint32_t pid;
+    const uint64_t recoveryID;
+    std::mutex write;
+    std::vector<WritePage> journal;
+    bool cachePending = false;
+    std::atomic<bool> memoryCleanupPending{false};
+    std::atomic<size_t> admissionPins{0};
+    uintptr_t cacheAddress = 0;
+    size_t cacheSize = 0;
+    DWORD cacheError = ERROR_SUCCESS;
+    const char* failure = nullptr;
+    DWORD failureCode = ERROR_SUCCESS;
+    uintptr_t failureAddress = 0;
+    TargetState* orphanNext = nullptr;
+    std::vector<ExecAllocationStatus> caves;
+    TargetState* caveNext = nullptr;
+    bool cavesRegistered = false;
+    std::mutex debug;
+    std::shared_ptr<DebugController> debugger;
+    std::atomic<uint64_t> moduleGeneration{0};
+};
+}
+
+namespace {
+using detail::TargetState;
+using detail::WritePage;
+
+// Intrusive ownership needs neither a container allocation nor CRT teardown.
+SRWLOCK orphanGate = SRWLOCK_INIT;
+TargetState* orphanHead = nullptr;
+std::atomic<uint64_t> nextRecoveryID{1};
+
+// Executable ownership and sticky permission/cache debt share this gate. Readers
+// never take another state's write mutex while holding it, including when an
+// old attachment has moved into the allocation-free orphan journal.
+SRWLOCK caveGate = SRWLOCK_INIT;
+TargetState* caveHead = nullptr;
+
+struct CaveLock {
+    CaveLock() noexcept { AcquireSRWLockExclusive(&caveGate); }
+    ~CaveLock() { ReleaseSRWLockExclusive(&caveGate); }
+};
+
+void register_caves(TargetState& s) noexcept {
+    if (s.cavesRegistered) return;
+    s.caveNext = caveHead;
+    caveHead = &s;
+    s.cavesRegistered = true;
+}
+
+void unregister_caves(TargetState& s) noexcept {
+    if (!s.cavesRegistered || !s.caves.empty() || s.memoryCleanupPending.load()) return;
+    TargetState** link = &caveHead;
+    while (*link && *link != &s) link = &(*link)->caveNext;
+    if (*link) *link = s.caveNext;
+    s.caveNext = nullptr;
+    s.cavesRegistered = false;
+}
+
+struct OrphanLock {
+    explicit OrphanLock(bool exclusive) noexcept : exclusive(exclusive) {
+        if (exclusive) AcquireSRWLockExclusive(&orphanGate);
+        else AcquireSRWLockShared(&orphanGate);
+    }
+    ~OrphanLock() { unlock(); }
+    void unlock() noexcept {
+        if (!locked) return;
+        if (exclusive) ReleaseSRWLockExclusive(&orphanGate);
+        else ReleaseSRWLockShared(&orphanGate);
+        locked = false;
+    }
+    bool exclusive;
+    bool locked = true;
+};
+
+DWORD operation_error(const TargetState& s) noexcept {
+    DWORD error = s.ops->last_error(s.ops->context.get());
+    return error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error;
+}
+
+void state_failure(TargetState& s, const char* failure = nullptr,
+                   DWORD error = ERROR_SUCCESS, uintptr_t address = 0) noexcept {
+    s.failure = failure;
+    s.failureCode = error;
+    s.failureAddress = address;
+}
+
+TargetLife state_liveness(const TargetState& s, DWORD* error = nullptr) noexcept {
+    DWORD wait = s.ops->wait_process(s.ops->context.get(), s.handle);
+    if (wait == WAIT_OBJECT_0) return TargetLife::Exited;
+    if (wait == WAIT_TIMEOUT) return TargetLife::Running;
+    if (error) *error = wait == WAIT_FAILED ? operation_error(s) : ERROR_INVALID_DATA;
+    return TargetLife::QueryFailed;
+}
+
+bool memory_admission_clean(DWORD pid, const void* realm, std::string& error) {
+    std::vector<TargetState*> owners;
+    {
+        CaveLock lock;
+        for (auto* s = caveHead; s; s = s->caveNext)
+            if (s->pid == pid && s->ops->context.get() == realm && s->memoryCleanupPending.load())
+                owners.push_back(s);
+        // Allocate the entire snapshot before pinning. No sibling write mutex or
+        // process callback is entered under the ownership/controller registries.
+        for (auto* s : owners) s->admissionPins.fetch_add(1);
+    }
+    struct Pins {
+        std::vector<TargetState*>& owners;
+        ~Pins() { for (auto* s : owners) s->admissionPins.fetch_sub(1); }
+    } pins{owners};
+    for (auto* s : owners) {
+        if (state_liveness(*s) == TargetLife::Exited) continue;
+        error = "memory protection/cache recovery " + std::to_string(s->recoveryID) +
+                " still owns this live/unknown process; explicitly retry that owner first";
         return false;
     }
-    h_ = h;
-    pid_ = pid;
     return true;
 }
 
-void Target::detach() {
-    if (h_) {
-        CloseHandle(h_);
-        h_ = nullptr;
+bool same_cave_process(const TargetState& s, const TargetState& owner) noexcept {
+    // Native operations share one realm. Injected models have independent owned
+    // contexts, so an unrelated fake using the same numeric PID is not a target.
+    return s.pid == owner.pid && s.ops->context.get() == owner.ops->context.get() &&
+           s.ops->open_process == owner.ops->open_process &&
+           (&s == &owner || state_liveness(owner) != TargetLife::Exited);
+}
+
+bool discard_exited_caves(TargetState& s) noexcept {
+    if (s.caves.empty() || state_liveness(s) != TargetLife::Exited) return false;
+    s.caves.clear(); // the OS, not a best-effort RIP/stack check, released this address space
+    unregister_caves(s);
+    return true;
+}
+
+bool admit_cave_write(TargetState& s, uintptr_t address, size_t size, bool& publishes) noexcept {
+    publishes = true;
+    if (!address || !size || size > UINTPTR_MAX - address) return false;
+    for (auto* owner = caveHead; owner; owner = owner->caveNext) {
+        if (owner->caves.empty() || !same_cave_process(s, *owner)) continue;
+        for (const auto& cave : owner->caves) {
+            if (!cave.addr || cave.span < cave.size || cave.span > UINTPTR_MAX - cave.addr) {
+                state_failure(s, "invalid retained executable extent", ERROR_INVALID_ADDRESS, cave.addr);
+                return false;
+            }
+            if (address >= cave.addr + cave.span || cave.addr >= address + size) continue;
+            if (owner != &s || cave.life != ExecAllocationLife::Unpublished) {
+                state_failure(s, "write intersects retained executable ownership", ERROR_BUSY, address);
+                return false;
+            }
+            if (address < cave.addr || address - cave.addr > cave.size ||
+                size > cave.size - (address - cave.addr)) {
+                state_failure(s, "write exceeds declared executable allocation", ERROR_INVALID_ADDRESS, address);
+                return false;
+            }
+            publishes = false;
+        }
     }
-    pid_ = 0;
-    clear_scan();
+    return true;
+}
+
+void publish_caves(TargetState& s) noexcept {
+    for (auto* owner = caveHead; owner; owner = owner->caveNext) {
+        if (owner->caves.empty() || !same_cave_process(s, *owner)) continue;
+        for (auto& cave : owner->caves)
+            if (cave.life == ExecAllocationLife::Unpublished) cave.life = ExecAllocationLife::Published;
+    }
+}
+
+bool release_cave(TargetState& s, uintptr_t address, bool retire) noexcept {
+    if (discard_exited_caves(s)) return true;
+    for (size_t i = 0; i < s.caves.size(); ++i) {
+        auto& cave = s.caves[i];
+        if (cave.addr != address) continue;
+        if (cave.life != ExecAllocationLife::Unpublished) {
+            if (!retire) {
+                state_failure(s, "published executable allocation cannot be freed before target exit", ERROR_BUSY, address);
+                return false;
+            }
+            cave.life = ExecAllocationLife::Retired;
+            return true;
+        }
+        if (!s.ops->free_memory(s.ops->context.get(), s.handle, (LPVOID)address, 0, MEM_RELEASE)) {
+            state_failure(s, "VirtualFreeEx for unpublished executable allocation", operation_error(s), address);
+            return false;
+        }
+        s.caves.erase(s.caves.begin() + i);
+        if (s.caves.empty()) unregister_caves(s);
+        return true;
+    }
+    if (retire && state_liveness(s) == TargetLife::Exited) return true;
+    state_failure(s, "executable release lacks exact allocation ownership", ERROR_INVALID_ADDRESS, address);
+    return false;
+}
+
+bool release_orphan_caves(TargetState& s) noexcept {
+    if (discard_exited_caves(s)) return true;
+    for (size_t i = s.caves.size(); i > 0;) {
+        i = (std::min)(i, s.caves.size()); // an exact exit during release can retire the whole vector
+        if (!i) break;
+        --i;
+        if (s.caves[i].life == ExecAllocationLife::Unpublished)
+            release_cave(s, s.caves[i].addr, false);
+    }
+    if (!s.caves.empty()) {
+        state_failure(s, "executable ownership retained until confirmed target exit", ERROR_BUSY);
+        return false;
+    }
+    return true;
+}
+
+bool permissions_pending(const TargetState& s) noexcept {
+    for (const auto& page : s.journal) if (page.restorePending) return true;
+    return false;
+}
+
+bool cleanup_pending(const TargetState& s) noexcept {
+    return s.cachePending || permissions_pending(s);
+}
+
+bool committed_page(const MEMORY_BASIC_INFORMATION& mbi, uintptr_t address, size_t size) noexcept {
+    uintptr_t base = (uintptr_t)mbi.BaseAddress;
+    return size && size <= UINTPTR_MAX - address && mbi.State == MEM_COMMIT &&
+           mbi.AllocationBase && (uintptr_t)mbi.AllocationBase <= base &&
+           base <= address && mbi.RegionSize <= UINTPTR_MAX - base &&
+           address + size <= base + mbi.RegionSize;
+}
+
+bool restore_page(TargetState& s, WritePage& page) noexcept {
+    MEMORY_BASIC_INFORMATION mbi{};
+    const auto& r = page.range;
+    if (s.ops->query_memory(s.ops->context.get(), s.handle, (LPCVOID)r.address,
+                            &mbi, sizeof(mbi)) < sizeof(mbi)) {
+        page.range.error = operation_error(s);
+        page.failure = "VirtualQueryEx during restoration";
+        return false;
+    }
+    if (!committed_page(mbi, r.address, r.size) ||
+        (uintptr_t)mbi.AllocationBase != r.allocationBase ||
+        mbi.AllocationProtect != r.allocationProtection || mbi.Type != r.type) {
+        page.range.error = ERROR_INVALID_ADDRESS;
+        page.failure = "restoration mapping is unknown or changed";
+        return false;
+    }
+    DWORD ignored = 0;
+    DWORD restore = r.originalProtection;
+    DWORD base = restore & 0xFF;
+    if (base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ ||
+        base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY)
+        restore |= PAGE_TARGETS_NO_UPDATE;
+    if (!s.ops->protect_memory(s.ops->context.get(), s.handle, (LPVOID)r.address,
+                               r.size, restore, &ignored)) {
+        page.range.error = operation_error(s);
+        page.failure = "VirtualProtectEx restoration";
+        return false;
+    }
+    page.restorePending = false;
+    page.range.error = ERROR_SUCCESS;
+    page.failure = nullptr;
+    return true;
+}
+
+// Allocation-free once any acquisition has succeeded. Each obligation retires
+// independently; neither query failure nor a missing/remapped page erases debt.
+bool cleanup_state(TargetState& s) noexcept {
+    struct PublishCleanup {
+        TargetState& state;
+        ~PublishCleanup() {
+            state.memoryCleanupPending.store(cleanup_pending(state));
+            if (state.memoryCleanupPending.load()) register_caves(state);
+            else unregister_caves(state);
+        }
+    } publication{s};
+    discard_exited_caves(s);
+    if (!cleanup_pending(s)) return true;
+    if (state_liveness(s) == TargetLife::Exited) {
+        s.journal.clear();
+        s.cachePending = false;
+        s.cacheAddress = 0;
+        s.cacheSize = 0;
+        s.cacheError = ERROR_SUCCESS;
+        return true;
+    }
+    for (size_t i = s.journal.size(); i > 0; --i) {
+        auto& page = s.journal[i - 1];
+        if (page.restorePending) restore_page(s, page);
+    }
+    // WPM can change bytes even when it returns false and reports zero bytes.
+    if (s.cachePending) {
+        if (s.ops->flush_cache(s.ops->context.get(), s.handle, (LPCVOID)s.cacheAddress, s.cacheSize)) {
+            s.cachePending = false;
+            s.cacheError = ERROR_SUCCESS;
+        } else s.cacheError = operation_error(s);
+    }
+    if (!permissions_pending(s)) s.journal.clear();
+    if (!s.cachePending) {
+        s.cacheAddress = 0;
+        s.cacheSize = 0;
+    }
+    return !cleanup_pending(s);
+}
+
+std::string state_error_text(const TargetState& s) {
+    std::string error;
+    if (s.failure) {
+        error = std::string(s.failure) + " failed (error " + std::to_string(s.failureCode) + ")";
+        if (s.failureAddress) error += " at " + std::to_string(s.failureAddress);
+    }
+    size_t count = 0;
+    const WritePage* first = nullptr;
+    for (const auto& page : s.journal) if (page.restorePending) {
+        ++count;
+        if (!first) first = &page;
+    }
+    if (first) {
+        if (!error.empty()) error += "; ";
+        error += std::to_string(count) + " protection page(s) pending: ";
+        error += first->failure ? first->failure : "restoration";
+        error += " at " + std::to_string(first->range.address) +
+                 " (error " + std::to_string(first->range.error) + ")";
+    }
+    if (s.cachePending) {
+        if (!error.empty()) error += "; ";
+        error += "FlushInstructionCache pending for " + std::to_string(s.cacheAddress) +
+                 " + " + std::to_string(s.cacheSize) +
+                  " (error " + std::to_string(s.cacheError) + ")";
+    }
+    if (!s.caves.empty() && (s.failure || cleanup_pending(s))) {
+        if (!error.empty()) error += "; ";
+        size_t published = 0, retired = 0;
+        for (const auto& cave : s.caves) {
+            published += cave.life == ExecAllocationLife::Published;
+            retired += cave.life == ExecAllocationLife::Retired;
+        }
+        error += std::to_string(s.caves.size()) + " executable allocation(s) owned (" +
+                 std::to_string(published) + " published, " + std::to_string(retired) + " retired)";
+        if (published || retired) error += "; published code is retained until confirmed target exit";
+    }
+    return error;
+}
+
+WriteCleanupStatus cleanup_snapshot(const TargetState& s) {
+    WriteCleanupStatus status;
+    status.pid = s.pid;
+    for (const auto& page : s.journal)
+        if (page.restorePending) status.protectionRanges.push_back(page.range);
+    status.cachePending = s.cachePending;
+    status.cacheAddress = s.cacheAddress;
+    status.cacheSize = s.cacheSize;
+    status.cacheError = s.cacheError;
+    status.error = state_error_text(s);
+    return status;
+}
+
+// shared_ptr's control block is allocated before OpenProcess. Its deleter is
+// the last-resort owner even if attach/destruction unwinds through an exception.
+void release_state(TargetState* s) noexcept {
+    if (!s->handle) { delete s; return; }
+    if (!s->failure) state_failure(*s, "retained target handle", ERROR_BUSY);
+    OrphanLock lock(true);
+    s->orphanNext = orphanHead;
+    orphanHead = s;
+}
+
+std::shared_ptr<TargetState> make_state(const std::shared_ptr<const TargetOps>& ops, uint32_t pid) {
+    return std::shared_ptr<TargetState>(new TargetState(ops, pid, nextRecoveryID.fetch_add(1)), release_state);
+}
+
+void close_rejected_state(TargetState& s) noexcept {
+    if (s.ops->close_handle(s.ops->context.get(), s.handle)) s.handle = nullptr;
+    else state_failure(s, "CloseHandle for rejected replacement", operation_error(s));
+}
+
+bool prepare_write(TargetState& s, uintptr_t address, const void* in, size_t size,
+                   std::vector<WritePage>& journal, bool allowExecutable) {
+    if (!address || !in || !size || size > UINTPTR_MAX - address) {
+        state_failure(s, "write span validation", ERROR_INVALID_PARAMETER, address);
+        return false;
+    }
+    SYSTEM_INFO si{};
+    s.ops->system_info(s.ops->context.get(), &si);
+    size_t pageSize = si.dwPageSize;
+    if (!pageSize) {
+        state_failure(s, "system page size", ERROR_INVALID_DATA);
+        return false;
+    }
+    uintptr_t end = address + size;
+    uintptr_t first = address - address % pageSize;
+    uintptr_t last = end - 1 - (end - 1) % pageSize;
+    if (pageSize > UINTPTR_MAX - last || first < (uintptr_t)si.lpMinimumApplicationAddress ||
+        last + pageSize - 1 > (uintptr_t)si.lpMaximumApplicationAddress) {
+        state_failure(s, "write page span validation", ERROR_INVALID_PARAMETER, address);
+        return false;
+    }
+    size_t count = (last - first) / pageSize + 1;
+    if (count > journal.max_size()) {
+        state_failure(s, "write journal allocation", ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    try { journal.resize(count); }
+    catch (const std::bad_alloc&) {
+        state_failure(s, "write journal allocation", ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    catch (const std::length_error&) {
+        state_failure(s, "write journal allocation", ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t page = first + i * pageSize;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (s.ops->query_memory(s.ops->context.get(), s.handle, (LPCVOID)page,
+                                &mbi, sizeof(mbi)) < sizeof(mbi)) {
+            state_failure(s, "VirtualQueryEx write validation", operation_error(s), page);
+            return false;
+        }
+        if (!committed_page(mbi, page, pageSize)) {
+            state_failure(s, "committed write coverage", ERROR_INVALID_ADDRESS, page);
+            return false;
+        }
+        const DWORD access = mbi.Protect & 0xff;
+        if (!allowExecutable && (access == PAGE_EXECUTE || access == PAGE_EXECUTE_READ ||
+            access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY)) {
+            state_failure(s, "executable data-write refusal", ERROR_ACCESS_DENIED, page);
+            return false;
+        }
+        auto& r = journal[i].range;
+        r.address = page;
+        r.size = pageSize;
+        r.allocationBase = (uintptr_t)mbi.AllocationBase;
+        r.allocationProtection = mbi.AllocationProtect;
+        r.type = mbi.Type;
+    }
+    return true;
+}
+
+bool partial_read(const TargetState& s, uintptr_t address, void* out, size_t size, SIZE_T& got) noexcept {
+    got = 0;
+    return s.ops->read_memory(s.ops->context.get(), s.handle, (LPCVOID)address, out, size, &got) && got <= size;
+}
+
+bool align_up(uintptr_t value, uintptr_t alignment, uintptr_t& out) noexcept {
+    uintptr_t extra = value % alignment ? alignment - value % alignment : 0;
+    if (extra > UINTPTR_MAX - value) return false;
+    out = value + extra;
+    return true;
+}
+}
+
+std::vector<OrphanTargetRecovery> orphaned_target_recoveries() {
+    std::vector<OrphanTargetRecovery> statuses;
+    OrphanLock lock(false);
+    for (auto* s = orphanHead; s; s = s->orphanNext) {
+        std::lock_guard<std::mutex> write(s->write);
+        CaveLock caves;
+        OrphanTargetRecovery status;
+        status.recoveryID = s->recoveryID;
+        status.pid = s->pid;
+        status.cleanup = cleanup_snapshot(*s);
+        status.execAllocations = s->caves;
+        status.error = state_error_text(*s);
+        statuses.push_back(std::move(status));
+    }
+    return statuses;
+}
+
+bool retry_orphaned_target_recovery(uint64_t recoveryID, std::string* error) {
+    if (!recoveryID) {
+        if (error) *error = "invalid orphan recovery ID";
+        return false;
+    }
+    DWORD pid = 0;
+    std::shared_ptr<void> context;
+    bool remoteDebt = false;
+    {
+        OrphanLock inspect(false);
+        for (auto* s = orphanHead; s; s = s->orphanNext) if (s->recoveryID == recoveryID) {
+            std::lock_guard<std::mutex> write(s->write);
+            pid = s->pid;
+            context = s->ops->context;
+            remoteDebt = (cleanup_pending(*s) || !s->caves.empty()) &&
+                         state_liveness(*s) != TargetLife::Exited;
+            break;
+        }
+    }
+    // The registry precedes the orphan/write/cave gates. Re-find the stable ID
+    // after acquiring it; another retry may have retired this owner meanwhile.
+    std::optional<DebugMutationLock> mutation;
+    if (remoteDebt) {
+        mutation.emplace(pid, context.get());
+        if (!*mutation) {
+            if (error) *error = "debugger reservation owns retained remote cleanup; Stop/Retry it first";
+            return false;
+        }
+    }
+    OrphanLock lock(true);
+    TargetState** link = &orphanHead;
+    while (*link && (*link)->recoveryID != recoveryID) link = &(*link)->orphanNext;
+    if (*link) {
+        TargetState* s = *link;
+        bool closed = false;
+        {
+            std::lock_guard<std::mutex> write(s->write);
+            CaveLock caves;
+            if (cleanup_state(*s) && release_orphan_caves(*s)) {
+                DWORD code = ERROR_SUCCESS;
+                if (s->admissionPins.load())
+                    state_failure(*s, "orphan recovery with active cleanup admission", ERROR_BUSY);
+                else if (state_liveness(*s, &code) == TargetLife::QueryFailed)
+                    state_failure(*s, "WaitForSingleObject during orphan recovery", code);
+                else if (!s->ops->close_handle(s->ops->context.get(), s->handle))
+                    state_failure(*s, "CloseHandle during orphan recovery", operation_error(*s));
+                else { s->handle = nullptr; closed = true; }
+            }
+            if (!closed && error) *error = state_error_text(*s);
+        }
+        if (closed) {
+            *link = s->orphanNext;
+            lock.unlock();
+            mutation.reset();
+            delete s;
+            if (error) error->clear();
+            return true;
+        }
+        return false;
+    }
+    if (error) error->clear();
+    return true; // idempotent for an already-retired owner
+}
+
+Target::Target() : Target(TargetOps::win32()) {}
+
+Target::Target(TargetOps ops) : ops_(std::make_shared<const TargetOps>(std::move(ops))) {
+    if (!ops_->open_process || !ops_->close_handle || !ops_->wait_process || !ops_->last_error ||
+        !ops_->system_info || !ops_->native_system_info || !ops_->query_memory || !ops_->protect_memory || !ops_->read_memory ||
+        !ops_->write_memory || !ops_->flush_cache || !ops_->alloc_memory || !ops_->free_memory ||
+        !ops_->is_wow64 || !ops_->enumerate_modules)
+        throw std::invalid_argument("TargetOps must supply every operation");
+}
+
+Target::~Target() {
+    bool closed = false;
+    try { closed = detach(); }
+    catch (...) {}
+    if (!closed) try {
+        auto s = session_lease();
+        if (s) {
+            std::lock_guard<std::mutex> debug(s->debug);
+            if (s->debugger) s->debugger->orphan();
+        }
+    }
+    catch (...) {} // state_'s non-allocating deleter retains any remaining owner.
+}
+
+bool Target::attach(uint32_t pid, std::string& err) {
+    if (!retry_debugger_cleanup(&err)) return false;
+    std::shared_ptr<TargetState> retired;
+    auto previous = session_lease();
+    std::optional<DebugMutationLock> mutation;
+    if (previous) {
+        mutation.emplace(previous->pid, previous->ops->context.get());
+        if (!*mutation && state_liveness(*previous) != TargetLife::Exited) {
+            err = "another debugger owner still reserves the current process";
+            return false;
+        }
+    }
+    std::unique_lock<std::shared_mutex> session(session_mtx_);
+    if (state_ != previous) { err = "concurrent session transition; retry attach"; return false; }
+    previous.reset();
+    std::shared_ptr<TargetState> replacement;
+    try { replacement = make_state(ops_, pid); }
+    catch (const std::bad_alloc&) { err = "target recovery owner allocation failed"; return false; }
+    // DebugBreakProcess creates a remote break-in thread; its held process
+    // handle needs this right before any debugger ownership is acquired.
+    replacement->handle = ops_->open_process(ops_->context.get(),
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
+        PROCESS_CREATE_THREAD | SYNCHRONIZE,
+        FALSE, pid);
+    if (!replacement->handle) {
+        err = "OpenProcess failed (error " + std::to_string(operation_error(*replacement)) +
+              "). Elevated rights may be required.";
+        return false;
+    }
+    auto reject = [&](const std::string& reason) {
+        close_rejected_state(*replacement);
+        err = reason;
+        if (replacement->handle) err += "; rejected replacement handle retained in orphan recovery";
+        return false;
+    };
+    DWORD code = ERROR_SUCCESS;
+    TargetLife life = state_liveness(*replacement, &code);
+    if (life != TargetLife::Running)
+        return reject(life == TargetLife::Exited ? "replacement process already exited" :
+                      "replacement WaitForSingleObject failed (error " + std::to_string(code) + ")");
+    if (state_) {
+        std::unique_lock<std::mutex> write(state_->write);
+        CaveLock caves;
+        if (!cleanup_state(*state_)) return reject(state_error_text(*state_));
+        if (!state_->caves.empty()) {
+            state_failure(*state_, "session transition with owned executable allocations", ERROR_BUSY);
+            return reject(state_error_text(*state_));
+        }
+        if (state_.use_count() != 1 || state_->admissionPins.load()) {
+            state_failure(*state_, "session transition with active readers/scans", ERROR_BUSY);
+            return reject(state_error_text(*state_));
+        }
+        code = ERROR_SUCCESS;
+        if (state_liveness(*state_, &code) == TargetLife::QueryFailed) {
+            state_failure(*state_, "WaitForSingleObject during attach", code);
+            return reject(state_error_text(*state_));
+        }
+        if (!ops_->close_handle(ops_->context.get(), state_->handle)) {
+            state_failure(*state_, "CloseHandle during attach", operation_error(*state_));
+            return reject(state_error_text(*state_));
+        }
+        state_->handle = nullptr;
+        write.unlock();
+        retired = std::move(state_);
+    }
+    state_ = std::move(replacement);
+    clear_scan_unlocked();
+    session.unlock();
+    mutation.reset();
+    retired.reset();
+    err.clear();
+    return true;
+}
+
+bool Target::detach(std::string* error) {
+    if (!retry_debugger_cleanup(error)) return false;
+    std::shared_ptr<TargetState> retired;
+    auto previous = session_lease();
+    std::optional<DebugMutationLock> mutation;
+    if (previous) {
+        mutation.emplace(previous->pid, previous->ops->context.get());
+        if (!*mutation && state_liveness(*previous) != TargetLife::Exited) {
+            if (error) *error = "another debugger owner still reserves this process";
+            return false;
+        }
+    }
+    std::unique_lock<std::shared_mutex> session(session_mtx_);
+    if (state_ != previous) {
+        if (error) *error = "concurrent session transition; retry detach";
+        return false;
+    }
+    previous.reset();
+    if (state_) {
+        std::unique_lock<std::mutex> write(state_->write);
+        CaveLock caves;
+        if (!cleanup_state(*state_)) {
+            if (error) *error = state_error_text(*state_);
+            return false;
+        }
+        if (!state_->caves.empty()) {
+            state_failure(*state_, "detach with owned executable allocations", ERROR_BUSY);
+            if (error) *error = state_error_text(*state_);
+            return false;
+        }
+        if (state_.use_count() != 1 || state_->admissionPins.load()) {
+            state_failure(*state_, "detach with active readers/scans", ERROR_BUSY);
+            if (error) *error = state_error_text(*state_);
+            return false;
+        }
+        DWORD code = ERROR_SUCCESS;
+        if (state_liveness(*state_, &code) == TargetLife::QueryFailed) {
+            state_failure(*state_, "WaitForSingleObject during detach", code);
+            if (error) *error = state_error_text(*state_);
+            return false;
+        }
+        if (!ops_->close_handle(ops_->context.get(), state_->handle)) {
+            state_failure(*state_, "CloseHandle during detach", operation_error(*state_));
+            if (error) *error = state_error_text(*state_);
+            return false;
+        }
+        state_->handle = nullptr;
+        write.unlock();
+        retired = std::move(state_);
+    }
+    clear_scan_unlocked();
+    session.unlock();
+    mutation.reset();
+    retired.reset();
+    if (error) error->clear();
+    return true;
+}
+
+std::shared_ptr<TargetState> Target::session_lease() const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    return state_;
+}
+
+uint64_t TargetSessionPin::identity() const noexcept { return state_ ? state_->recoveryID : 0; }
+uint32_t TargetSessionPin::pid() const noexcept { return state_ ? state_->pid : 0; }
+TargetLife TargetSessionPin::liveness(std::string* error) const {
+    if (error) error->clear();
+    if (!state_) return TargetLife::Detached;
+    DWORD code = ERROR_SUCCESS;
+    TargetLife life = state_liveness(*state_, &code);
+    if (life == TargetLife::QueryFailed && error) *error = "held process wait failed (Windows error " + std::to_string(code) + ")";
+    return life;
+}
+bool TargetSessionPin::read(uintptr_t address, void* out, size_t size) const {
+    if (!state_ || !address || (size && !out) || size > UINTPTR_MAX - address ||
+        state_liveness(*state_) != TargetLife::Running) return false;
+    SIZE_T got = 0;
+    return partial_read(*state_, address, out, size, got) && got == size &&
+           state_liveness(*state_) == TargetLife::Running;
+}
+bool TargetSessionPin::query(uintptr_t address, MEMORY_BASIC_INFORMATION& out) const {
+    if (!state_ || state_liveness(*state_) != TargetLife::Running) return false;
+    MEMORY_BASIC_INFORMATION result{};
+    if (state_->ops->query_memory(state_->ops->context.get(), state_->handle, (LPCVOID)address,
+                                  &result, sizeof(result)) != sizeof(result)) return false;
+    uintptr_t base = reinterpret_cast<uintptr_t>(result.BaseAddress);
+    if (base > address || !result.RegionSize || result.RegionSize > UINTPTR_MAX - base ||
+        address - base >= result.RegionSize || state_liveness(*state_) != TargetLife::Running) return false;
+    out = result;
+    return true;
+}
+bool TargetSessionPin::modules(std::vector<ModuleEntry>& out, std::string* error, size_t cap) const {
+    if (!cap || cap > 4096 || !state_ || !state_->ops->enumerate_modules_checked || state_liveness(*state_) != TargetLife::Running) {
+        if (error) *error = "verified module enumeration requires a live exact pin and checked callback";
+        return false;
+    }
+    std::vector<ModuleEntry> result;
+    if (!state_->ops->enumerate_modules_checked(state_->ops->context.get(), state_->handle, state_->pid, result, cap) ||
+        result.empty() || result.size() > cap || state_liveness(*state_) != TargetLife::Running) {
+        if (error) *error = "complete held-process module enumeration failed";
+        return false;
+    }
+    for (size_t i = 0; i < result.size(); ++i) {
+        const auto& module = result[i];
+        if (!module.base || !module.size || module.size > UINTPTR_MAX - module.base ||
+            module.name.empty() || module.name.size() >= MAX_PATH || module.name.find(L'\0') != module.name.npos ||
+            module.path.size() >= MAX_PATH || module.path.find(L'\0') != module.path.npos) {
+            if (error) *error = "invalid bounded module snapshot";
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) if (result[j].base == module.base) {
+            if (error) *error = "duplicate module base in checked snapshot";
+            return false;
+        }
+    }
+    out = std::move(result);
+    if (error) error->clear();
+    return true;
+}
+TargetSessionPin Target::pin_session() const { return TargetSessionPin(session_lease()); }
+
+std::shared_ptr<DebugController> Target::reserve_debugger(std::string& error) const {
+    auto s = session_lease();
+    if (!s || state_liveness(*s) != TargetLife::Running) {
+        error = "debugger requires a confirmed live held process";
+        return {};
+    }
+    if (s->pid == GetCurrentProcessId()) {
+        error = "native self-debugging is unsupported; use an external target";
+        return {};
+    }
+    if (architecture(&error) != TargetArchitecture::X64) {
+        if (error.empty()) error = "external debugger supports native x64 targets only";
+        return {};
+    }
+    std::unique_lock<std::mutex> debug(s->debug);
+    if (s->debugger && s->debugger->status().pending()) {
+        error = "Find Writes or a debugger transaction still owns this process; stop/retry it first";
+        return {};
+    }
+    if (!s->ops->debugger || (s->ops->context && s->ops->debugger->native)) {
+        error = "target operation model has no matching debugger controller";
+        return {};
+    }
+    DebugProcessBinding binding;
+    {
+        std::lock_guard<std::mutex> write(s->write);
+        if (cleanup_pending(*s)) {
+            error = "drain memory protection/cache recovery before debugger acquisition";
+            return {};
+        }
+    }
+    binding.sessionOwner = s;
+    binding.processContext = s->ops->context;
+    binding.ops = s->ops->debugger;
+    binding.process = s->handle;
+    binding.pid = s->pid;
+    binding.sessionID = s->recoveryID;
+    binding.realm = s->ops->context.get();
+    binding.wait_process = s->ops->wait_process;
+    binding.process_error = s->ops->last_error;
+    binding.moduleContext = s.get();
+    binding.module_changed = [](void* context) noexcept {
+        static_cast<TargetState*>(context)->moduleGeneration.fetch_add(1);
+    };
+    debug.unlock();
+    // Resolve the actual target's exports, not a guessed local ntdll address or
+    // an arbitrary first-chance breakpoint. The controller also binds the TID.
+    ModuleEntry ntdll;
+    size_t modulesFound = 0, startsFound = 0, trapsFound = 0;
+    std::vector<ModuleEntry> checkedModules;
+    if (!TargetSessionPin(s).modules(checkedModules, &error)) return {};
+    for (const auto& module : checkedModules) if (_wcsicmp(module.name.c_str(), L"ntdll.dll") == 0) {
+        ntdll = module;
+        ++modulesFound;
+    }
+    if (modulesFound == 1) for (const auto& entry : module_exports(ntdll.base)) {
+        if (entry.name == "DbgUiRemoteBreakin") { binding.bootstrapStart = entry.addr; ++startsFound; }
+        if (entry.name == "DbgBreakPoint") { binding.bootstrapTrap = entry.addr; ++trapsFound; }
+    }
+    auto executable_export = [&](uintptr_t address) {
+        if (!address || address < ntdll.base || address - ntdll.base >= ntdll.size) return false;
+        MEMORY_BASIC_INFORMATION page{};
+        if (s->ops->query_memory(s->ops->context.get(), s->handle, (LPCVOID)address, &page, sizeof(page)) < sizeof(page) ||
+            page.State != MEM_COMMIT || page.Type != MEM_IMAGE || (uintptr_t)page.AllocationBase != ntdll.base ||
+            (page.Protect & PAGE_GUARD)) return false;
+        DWORD protection = page.Protect & 0xFF;
+        return protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
+               protection == PAGE_EXECUTE_WRITECOPY;
+    };
+    uint8_t trap = 0;
+    if (modulesFound != 1 || startsFound != 1 || trapsFound != 1 ||
+        !executable_export(binding.bootstrapStart) || !executable_export(binding.bootstrapTrap) ||
+        !read_unlocked(*s, binding.bootstrapTrap, &trap, sizeof(trap)) || trap != 0xCC) {
+        error = "cannot independently identify the target's debugger bootstrap entry/trap";
+        return {};
+    }
+    const uintptr_t bootstrapStart = binding.bootstrapStart, bootstrapTrap = binding.bootstrapTrap;
+    auto controller = DebugController::reserve(std::move(binding), error);
+    if (controller) {
+        { std::lock_guard<std::mutex> lock(s->debug); s->debugger = controller; }
+        bool memoryPending = false;
+        std::string memoryError;
+        try { memoryPending = !memory_admission_clean(s->pid, s->ops->context.get(), memoryError); }
+        catch (...) {
+            try { if (!controller->stop()) controller->orphan(); }
+            catch (...) { controller->orphan(); }
+            throw;
+        }
+        uint8_t currentTrap = 0;
+        bool bootstrapCurrent = !memoryPending && executable_export(bootstrapStart) && executable_export(bootstrapTrap);
+        // The claim closes the writer race. No other attachment may create new
+        // debt between this final validation and the worker's acquisition.
+        bootstrapCurrent = bootstrapCurrent && read_unlocked(*s, bootstrapTrap, &currentTrap, sizeof(currentTrap)) &&
+                           currentTrap == 0xCC;
+        if (memoryPending || !bootstrapCurrent) {
+            std::string cleanupError;
+            bool released = controller->stop(&cleanupError);
+            if (!released) controller->orphan();
+            error = memoryPending ? "memory cleanup changed during debugger admission; drain it before starting" :
+                                    "debugger bootstrap mapping/bytes changed during admission";
+            if (memoryPending && !memoryError.empty()) error += "; " + memoryError;
+            if (!released) error += "; reservation cleanup retained: " + cleanupError;
+            return {};
+        }
+    }
+    return controller;
+}
+
+DebugControllerStatus Target::debugger_status() const {
+    auto s = session_lease();
+    if (!s) return {};
+    std::shared_ptr<DebugController> controller;
+    { std::lock_guard<std::mutex> debug(s->debug); controller = s->debugger; }
+    return controller ? controller->status() : DebugControllerStatus{};
+}
+
+bool Target::retry_debugger_cleanup(std::string* error) const {
+    auto s = session_lease();
+    if (!s) { if (error) error->clear(); return true; }
+    std::shared_ptr<DebugController> controller;
+    { std::lock_guard<std::mutex> debug(s->debug); controller = s->debugger; }
+    if (!controller || !controller->status().pending()) {
+        if (error) error->clear();
+        return true;
+    }
+    return controller->retry(error);
+}
+
+bool Target::run_stopped(DebugStoppedWork work, DebugStoppedWork recovery, std::string& error) const {
+    auto s = session_lease();
+    if (!s) { error = "attach to a target before a stopped transaction"; return false; }
+    // A reservation whose acquisition failed on thread churn never invoked the
+    // work callback (acquire_initial returns before work). Releasing it and taking
+    // a fresh reservation is therefore a safe, bounded retry; any other failure
+    // (including a conflict such as an already-enabled DR0) is returned at once.
+    for (int attempt = 0; attempt < kAcquireAttempts; ++attempt) {
+        auto controller = reserve_debugger(error);
+        if (!controller) return false;
+        if (controller->run_stopped(work, recovery, error)) return true;
+        if (!controller->status().retryableAcquire || attempt + 1 >= kAcquireAttempts) return false;
+        std::string cleanup;
+        if (!controller->stop(&cleanup)) {
+            controller->orphan();
+            error += "; churn retry could not release its reservation: " + cleanup;
+            return false;
+        }
+    }
+    return false;
+}
+
+bool Target::attached() const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    return state_ && state_->handle;
+}
+
+uint32_t Target::pid() const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    return state_ ? state_->pid : 0;
+}
+
+TargetLife Target::liveness(std::string* error) const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    if (error) error->clear();
+    if (!state_) return TargetLife::Detached;
+    DWORD code = ERROR_SUCCESS;
+    TargetLife life = state_liveness(*state_, &code);
+    if (life == TargetLife::QueryFailed && error)
+        *error = "WaitForSingleObject failed (error " + std::to_string(code) + ")";
+    return life;
+}
+
+bool Target::alive() const { return liveness() == TargetLife::Running; }
+
+std::vector<ModuleEntry> Target::modules_unlocked(const TargetState& s) {
+    if (state_liveness(s) != TargetLife::Running) return {};
+    auto modules = s.ops->enumerate_modules(s.ops->context.get(), s.handle, s.pid);
+    // Toolhelp enumerates a PID, not a handle. Do not publish a reused PID's modules.
+    if (state_liveness(s) != TargetLife::Running) modules.clear();
+    return modules;
 }
 
 std::vector<ModuleEntry> Target::modules() const {
-    std::vector<ModuleEntry> out;
-    if (!pid_) return out;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid_);
-    if (snap == INVALID_HANDLE_VALUE) return out;
-    MODULEENTRY32W m;
-    m.dwSize = sizeof(m);
-    if (Module32FirstW(snap, &m)) {
-        do {
-            out.push_back({m.szModule, (uintptr_t)m.modBaseAddr, (size_t)m.modBaseSize});
-        } while (Module32NextW(snap, &m));
-    }
-    CloseHandle(snap);
-    return out;
+    auto s = session_lease();
+    return s ? modules_unlocked(*s) : std::vector<ModuleEntry>();
 }
 
-std::vector<RegionEntry> Target::regions() const {
-    std::vector<RegionEntry> out;
-    if (!h_) return out;
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
+std::vector<RegionEntry> Target::regions_unlocked(const TargetState& s) {
+    std::vector<RegionEntry> regions;
+    SYSTEM_INFO si{};
+    s.ops->system_info(s.ops->context.get(), &si);
     uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
     uintptr_t limit = (uintptr_t)si.lpMaximumApplicationAddress;
     while (addr < limit) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQueryEx(h_, (LPCVOID)addr, &mbi, sizeof(mbi)) == 0) break;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (s.ops->query_memory(s.ops->context.get(), s.handle, (LPCVOID)addr,
+                                &mbi, sizeof(mbi)) < sizeof(mbi)) break;
+        uintptr_t base = (uintptr_t)mbi.BaseAddress;
+        if (base > addr || mbi.RegionSize > UINTPTR_MAX - base) break;
         if (mbi.State == MEM_COMMIT) {
-            out.push_back({(uintptr_t)mbi.BaseAddress, mbi.RegionSize, mbi.Protect, mbi.State, mbi.Type});
+            regions.push_back({base, mbi.RegionSize, mbi.Protect, mbi.State, mbi.Type});
         }
-        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        uintptr_t next = base + mbi.RegionSize;
         if (next <= addr) break;
         addr = next;
     }
-    return out;
+    return regions;
+}
+
+std::vector<RegionEntry> Target::regions() const {
+    auto s = session_lease();
+    return s ? regions_unlocked(*s) : std::vector<RegionEntry>();
+}
+
+bool Target::read_unlocked(const TargetState& s, uintptr_t addr, void* out, size_t n) {
+    if ((n && !out) || n > UINTPTR_MAX - addr) return false;
+    SIZE_T got = 0;
+    return partial_read(s, addr, out, n, got) && got == n;
 }
 
 bool Target::read(uintptr_t addr, void* out, size_t n) const {
-    if (!h_) return false;
-    SIZE_T got = 0;
-    return ReadProcessMemory(h_, (LPCVOID)addr, out, n, &got) && got == n;
+    auto s = session_lease();
+    return s && read_unlocked(*s, addr, out, n);
 }
 
 bool Target::write(uintptr_t addr, const void* in, size_t n) const {
-    if (!h_) return false;
-    DWORD oldp = 0;
-    bool changed = VirtualProtectEx(h_, (LPVOID)addr, n, PAGE_EXECUTE_READWRITE, &oldp) != FALSE;
+    return TargetSessionPin(session_lease()).write(addr, in, n);
+}
+
+bool Target::write_data(uintptr_t addr, const void* in, size_t n) const {
+    return TargetSessionPin(session_lease()).write(addr, in, n, false);
+}
+
+bool TargetSessionPin::write(uintptr_t addr, const void* in, size_t n, bool allowExecutable) const {
+    auto lease = state_;
+    if (!lease) return false;
+    auto& s = *lease;
+    DebugMutationLock mutation(s.pid, s.ops->context.get());
+    if (!mutation) return false;
+    std::lock_guard<std::mutex> write(s.write);
+    CaveLock caves;
+    if (!cleanup_state(s)) return false;
+    state_failure(s);
+    bool publishes = false;
+    if (!admit_cave_write(s, addr, n, publishes)) return false;
+    std::vector<WritePage> journal;
+    if (!prepare_write(s, addr, in, n, journal, allowExecutable)) return false;
+    s.journal = std::move(journal);
+    s.memoryCleanupPending.store(true);
+    register_caves(s); // sticky ownership is visible before any permission acquisition
+    for (auto& page : s.journal) {
+        DWORD old = 0;
+        if (!s.ops->protect_memory(s.ops->context.get(), s.handle, (LPVOID)page.range.address,
+                                  page.range.size, allowExecutable ? PAGE_EXECUTE_READWRITE | PAGE_TARGETS_NO_UPDATE : PAGE_READWRITE, &old)) {
+            state_failure(s, "VirtualProtectEx acquisition", operation_error(s), page.range.address);
+            cleanup_state(s);
+            return false;
+        }
+        page.range.originalProtection = old; // actual full DWORD, not queried Protect
+        page.restorePending = true;         // arming cannot allocate
+        const DWORD access = old & 0xff;
+        if (!allowExecutable && ((old & (PAGE_GUARD | PAGE_NOACCESS)) || access == PAGE_EXECUTE ||
+            access == PAGE_EXECUTE_READ || access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY)) {
+            state_failure(s, "data mapping changed during write admission", ERROR_ACCESS_DENIED, page.range.address);
+            cleanup_state(s);
+            return false;
+        }
+    }
+    s.cacheAddress = addr;
+    s.cacheSize = n;
+    s.cacheError = ERROR_SUCCESS;
+    s.cachePending = true; // before every attempted WPM, including false/zero transfers
+    if (publishes) publish_caves(s); // no allocation can fail after publication becomes possible
     SIZE_T put = 0;
-    bool ok = WriteProcessMemory(h_, (LPVOID)addr, in, n, &put) && put == n;
-    DWORD tmp;
-    if (changed && !VirtualProtectEx(h_, (LPVOID)addr, n, oldp, &tmp)) ok = false;
-    if (ok) ok = FlushInstructionCache(h_, (LPCVOID)addr, n) != FALSE;
-    return ok;
+    BOOL written = s.ops->write_memory(s.ops->context.get(), s.handle, (LPVOID)addr, in, n, &put);
+    if (!written || put != n)
+        state_failure(s, "WriteProcessMemory", written ? ERROR_PARTIAL_COPY : operation_error(s), addr);
+    bool cleaned = cleanup_state(s);
+    return written && put == n && cleaned;
 }
 
-bool Target::alive() const {
-    DWORD code = 0;
-    return h_ && GetExitCodeProcess(h_, &code) && code == STILL_ACTIVE;
+bool Target::retry_write_cleanup(std::string* error) const {
+    return TargetSessionPin(session_lease()).retry_write_cleanup(error);
 }
 
-bool Target::is_32bit() const {
-    if (!h_) return false;
+bool TargetSessionPin::retry_write_cleanup(std::string* error) const {
+    auto s = state_;
+    if (!s) { if (error) error->clear(); return true; }
+    DebugMutationLock mutation(s->pid, s->ops->context.get());
+    if (!mutation && state_liveness(*s) != TargetLife::Exited) {
+        if (error) *error = "debugger reservation owns memory recovery; Stop/Retry that owner first";
+        return false;
+    }
+    std::lock_guard<std::mutex> write(s->write);
+    CaveLock caves;
+    bool cleaned = cleanup_state(*s);
+    if (cleaned) state_failure(*s);
+    if (error) *error = cleaned ? std::string() : state_error_text(*s);
+    return cleaned;
+}
+
+WriteCleanupStatus Target::write_cleanup_status() const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    if (!state_) return {};
+    std::lock_guard<std::mutex> write(state_->write);
+    CaveLock caves;
+    return cleanup_snapshot(*state_);
+}
+
+TargetArchitecture Target::architecture(std::string* error) const {
+    if (error) error->clear();
+    auto s = session_lease();
+    if (!s) {
+        if (error) *error = "attach to a target process first";
+        return TargetArchitecture::Unknown;
+    }
+    DWORD code = ERROR_SUCCESS;
+    const auto life = state_liveness(*s, &code);
+    if (life != TargetLife::Running) {
+        if (error) *error = life == TargetLife::Exited ? "target process exited" :
+                            "cannot confirm a live target for architecture detection (Windows error " +
+                            std::to_string(code) + ")";
+        return TargetArchitecture::Unknown;
+    }
     BOOL wow = FALSE;
-    if (!IsWow64Process(h_, &wow)) return false;
-    return wow != FALSE;          // on x64 Windows, WOW64 == a 32-bit process
+    if (!s->ops->is_wow64(s->ops->context.get(), s->handle, &wow)) {
+        if (error) *error = "could not determine target architecture (IsWow64Process error " +
+                            std::to_string(operation_error(*s)) + ")";
+        return TargetArchitecture::Unknown;
+    }
+    SYSTEM_INFO native{};
+    s->ops->native_system_info(s->ops->context.get(), &native);
+    if (native.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
+        if (error) *error = "x64 code generation requires a native AMD64 Windows host";
+        return TargetArchitecture::Unknown;
+    }
+    return wow ? TargetArchitecture::X86 : TargetArchitecture::X64;
 }
 
 // Allocate RWX memory in the target, preferring a block within +-2GB of
@@ -327,40 +1850,73 @@ bool Target::is_32bit() const {
 // `prefer` (up first, then down) on the 64 KB allocation granularity, then falls
 // back to letting the OS pick any address.
 uintptr_t Target::alloc_exec(uintptr_t prefer, size_t size) {
-    if (!h_ || !size) return 0;
+    auto lease = session_lease();
+    if (!lease) return 0;
+    auto& s = *lease;
+    DebugMutationLock mutation(s.pid, s.ops->context.get());
+    if (!mutation) return 0;
+    std::lock_guard<std::mutex> write(s.write);
+    CaveLock caves;
+    if (!cleanup_state(s) || !size) return 0;
     const uintptr_t GRAN = 0x10000;                 // VirtualAlloc granularity
     const uintptr_t SPAN = 0x7FFF0000ULL;           // stay inside +-2GB
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
+    SYSTEM_INFO si{};
+    ops_->system_info(ops_->context.get(), &si);
     uintptr_t minA = (uintptr_t)si.lpMinimumApplicationAddress;
     uintptr_t maxA = (uintptr_t)si.lpMaximumApplicationAddress;
+    if (maxA < minA || size > maxA - minA || (prefer && (prefer < minA || prefer > maxA))) return 0;
+    uintptr_t span = 0;
+    if (!si.dwPageSize || !align_up(size, si.dwPageSize, span)) return 0;
+    try { s.caves.reserve(s.caves.size() + 1); }
+    catch (const std::bad_alloc&) {
+        state_failure(s, "executable lifetime owner allocation", ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    catch (const std::length_error&) {
+        state_failure(s, "executable lifetime owner allocation", ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    const auto own = [&](LPVOID p) {
+        if (!p) return uintptr_t{0};
+        s.caves.push_back({(uintptr_t)p, size, (size_t)span, s.recoveryID, ExecAllocationLife::Unpublished});
+        register_caves(s); // reserved before VirtualAllocEx; insertion cannot allocate
+        if (span > UINTPTR_MAX - (uintptr_t)p) {
+            state_failure(s, "executable allocation extent overflow", ERROR_INVALID_ADDRESS, (uintptr_t)p);
+            return uintptr_t{0}; // backend ownership survives an invalid injected allocator result
+        }
+        return (uintptr_t)p;
+    };
 
     if (prefer) {
         uintptr_t lo = (prefer > SPAN) ? prefer - SPAN : minA;
-        uintptr_t hi = (prefer + SPAN < maxA) ? prefer + SPAN : maxA;
+        uintptr_t hi = SPAN < maxA - prefer ? prefer + SPAN : maxA;
         if (lo < minA) lo = minA;
 
         // Walk up from `prefer`, then down, taking the first free hole that fits.
         for (int dir = 0; dir < 2; ++dir) {
-            uintptr_t probe = (prefer + GRAN - 1) & ~(GRAN - 1);
+            uintptr_t probe = prefer & ~(GRAN - 1);
+            if (dir == 0 && !align_up(prefer, GRAN, probe)) continue;
             while (probe >= lo && probe <= hi) {
-                MEMORY_BASIC_INFORMATION mbi;
-                if (VirtualQueryEx(h_, (LPCVOID)probe, &mbi, sizeof(mbi)) == 0) break;
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (ops_->query_memory(ops_->context.get(), s.handle, (LPCVOID)probe,
+                                       &mbi, sizeof(mbi)) < sizeof(mbi)) break;
                 uintptr_t rbase = (uintptr_t)mbi.BaseAddress;
+                if (rbase > probe || !mbi.RegionSize || mbi.RegionSize > UINTPTR_MAX - rbase) break;
                 if (mbi.State == MEM_FREE) {
                     // align the candidate up to granularity inside this hole
-                    uintptr_t cand = (rbase + GRAN - 1) & ~(GRAN - 1);
+                    uintptr_t cand = 0;
+                    if (!align_up(rbase, GRAN, cand)) break;
                     uintptr_t rend = rbase + mbi.RegionSize;
-                    if (cand + size <= rend && cand >= lo && cand <= hi) {
-                        void* p = VirtualAllocEx(h_, (LPVOID)cand, size,
-                                                 MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-                        if (p) return (uintptr_t)p;
+                    if (cand <= rend && size <= rend - cand && cand >= lo && cand <= hi) {
+                        void* p = ops_->alloc_memory(ops_->context.get(), s.handle, (LPVOID)cand, size,
+                                                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                        if (p) return own(p);
                     }
                 }
                 if (dir == 0) {
                     uintptr_t next = rbase + mbi.RegionSize;
                     if (next <= probe) break;
-                    probe = (next + GRAN - 1) & ~(GRAN - 1);
+                    if (!align_up(next, GRAN, probe)) break;
                 } else {
                     if (rbase < GRAN) break;
                     uintptr_t prev = rbase - GRAN;
@@ -370,20 +1926,60 @@ uintptr_t Target::alloc_exec(uintptr_t prefer, size_t size) {
             }
         }
     }
-    // Fallback: anywhere (a far cave still works via the 14-byte FF/25 jump).
-    void* p = VirtualAllocEx(h_, nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    return (uintptr_t)p;
+    // A far allocation is not permission for an inline-data entry detour. The
+    // caller must reject unreachable rel32 publication rather than fall back.
+    void* p = ops_->alloc_memory(ops_->context.get(), s.handle, nullptr, size,
+                                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    return own(p);
 }
 
 bool Target::free_exec(uintptr_t addr) {
-    if (!h_ || !addr) return false;
-    return VirtualFreeEx(h_, (LPVOID)addr, 0, MEM_RELEASE) != 0;
+    auto s = session_lease();
+    if (!s) return false;
+    DebugMutationLock mutation(s->pid, s->ops->context.get());
+    if (!mutation && state_liveness(*s) != TargetLife::Exited) return false;
+    std::lock_guard<std::mutex> write(s->write);
+    CaveLock caves;
+    if (!cleanup_state(*s) || !addr) return false;
+    state_failure(*s);
+    return release_cave(*s, addr, false);
+}
+
+bool Target::release_exec(uintptr_t addr) {
+    auto s = session_lease();
+    if (!s) return false;
+    DebugMutationLock mutation(s->pid, s->ops->context.get());
+    if (!mutation && state_liveness(*s) != TargetLife::Exited) return false;
+    std::lock_guard<std::mutex> write(s->write);
+    CaveLock caves;
+    if (!cleanup_state(*s) || !addr) return false;
+    state_failure(*s);
+    return release_cave(*s, addr, true);
+}
+
+std::vector<ExecAllocationStatus> Target::exec_allocations() const {
+    return TargetSessionPin(session_lease()).exec_allocations();
+}
+
+std::vector<ExecAllocationStatus> TargetSessionPin::exec_allocations() const {
+    auto s = state_;
+    if (!s) return {};
+    std::lock_guard<std::mutex> write(s->write);
+    CaveLock caves;
+    if (state_liveness(*s) == TargetLife::Exited) return {};
+    std::vector<ExecAllocationStatus> status;
+    for (auto* owner = caveHead; owner; owner = owner->caveNext)
+        if (!owner->caves.empty() && same_cave_process(*s, *owner))
+            status.insert(status.end(), owner->caves.begin(), owner->caves.end());
+    return status;
 }
 
 uintptr_t Target::module_base(const std::wstring& name) const {
+    auto s = session_lease();
+    if (!s) return 0;
     std::wstring want = name;
     for (auto& c : want) c = (wchar_t)towlower(c);
-    for (const auto& m : modules()) {
+    for (const auto& m : modules_unlocked(*s)) {
         std::wstring n = m.name;
         for (auto& c : n) c = (wchar_t)towlower(c);
         if (n == want) return m.base;
@@ -391,47 +1987,106 @@ uintptr_t Target::module_base(const std::wstring& name) const {
     return 0;
 }
 
-void Target::clear_scan() {
+void Target::clear_scan_unlocked() {
     std::lock_guard<std::mutex> lk(mtx_);
+    ++scan_generation_;
     results_.clear();
     last_.clear();
 }
 
+void Target::clear_scan() {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    clear_scan_unlocked();
+}
+
+ScanType Target::scan_type() const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
+    std::lock_guard<std::mutex> lk(mtx_);
+    return stype_;
+}
+
 size_t Target::result_count() const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     return results_.size();
 }
 
 std::vector<uintptr_t> Target::results_snapshot(size_t max) const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     size_t n = results_.size() < max ? results_.size() : max;
     return std::vector<uintptr_t>(results_.begin(), results_.begin() + n);
 }
 
 std::vector<uintptr_t> Target::results_page(size_t offset, size_t count) const {
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     if (offset >= results_.size()) return {};
-    size_t end = offset + count;
-    if (end > results_.size()) end = results_.size();
+    size_t end = offset + (std::min)(count, results_.size() - offset);
     return std::vector<uintptr_t>(results_.begin() + offset, results_.begin() + end);
 }
 
-static double read_as_double(const uint8_t* p, ScanType t) {
-    switch (t) {
-        case ScanType::I8: return (double)*(const int8_t*)p;
-        case ScanType::I16: return (double)*(const int16_t*)p;
-        case ScanType::I32: return (double)*(const int32_t*)p;
-        case ScanType::I64: return (double)*(const int64_t*)p;
-        case ScanType::F32: return (double)*(const float*)p;
-        case ScanType::F64: return *(const double*)p;
-    }
-    return 0.0;
+template<class T>
+static T scan_scalar_at(const uint8_t* p) {
+    T value;
+    memcpy(&value, p, sizeof(value));
+    return value;
 }
 
-static bool approx(double a, double b, ScanType t) {
-    if (t == ScanType::F32 || t == ScanType::F64)
-        return std::fabs(a - b) <= 0.01 * (std::fabs(b) > 1.0 ? std::fabs(b) : 1.0);
-    return a == b;
+static ScanValue read_scan_value(const uint8_t* p, ScanType t) {
+    switch (t) {
+        case ScanType::I8: return int64_t{scan_scalar_at<int8_t>(p)};
+        case ScanType::I16: return int64_t{scan_scalar_at<int16_t>(p)};
+        case ScanType::I32: return int64_t{scan_scalar_at<int32_t>(p)};
+        case ScanType::I64: return scan_scalar_at<int64_t>(p);
+        case ScanType::F32: return double{scan_scalar_at<float>(p)};
+        case ScanType::F64: return scan_scalar_at<double>(p);
+    }
+    return int64_t{0};
+}
+
+bool prepare_scan_value(ScanType t, ScanValue& value) {
+    if (t < ScanType::I8 || t > ScanType::F64) return false;
+    if (t == ScanType::F32 || t == ScanType::F64) {
+        if (const auto* integer = std::get_if<int64_t>(&value)) value = static_cast<double>(*integer);
+        const double number = std::get<double>(value);
+        if (!std::isfinite(number)) return false;
+        if (t == ScanType::F32) {
+            // Validate native conversion without an out-of-range float cast,
+            // while retaining the double query used by the tolerance predicate.
+            char token[64];
+            const auto written = std::to_chars(token, token + sizeof(token), number,
+                std::chars_format::general, std::numeric_limits<double>::max_digits10);
+            if (written.ec != std::errc()) return false;
+            float native = 0;
+            const auto parsed = std::from_chars(token, written.ptr, native, std::chars_format::general);
+            return parsed.ec == std::errc() && parsed.ptr == written.ptr && std::isfinite(native);
+        }
+        return true;
+    }
+    if (const auto* floating = std::get_if<double>(&value)) {
+        const double number = *floating;
+        // INT64_MAX rounds to +2^63 as a double, so the upper bound is exclusive.
+        if (!std::isfinite(number) || number != std::trunc(number) ||
+            number < -0x1p63 || number >= 0x1p63) return false;
+        value = static_cast<int64_t>(number);
+    }
+    const int64_t integer = std::get<int64_t>(value);
+    switch (t) {
+        case ScanType::I8: return integer >= INT8_MIN && integer <= INT8_MAX;
+        case ScanType::I16: return integer >= INT16_MIN && integer <= INT16_MAX;
+        case ScanType::I32: return integer >= INT32_MIN && integer <= INT32_MAX;
+        case ScanType::I64: return true;
+        default: return false;
+    }
+}
+
+static bool approx(const ScanValue& a, const ScanValue& b, ScanType t) {
+    if (t != ScanType::F32 && t != ScanType::F64)
+        return std::get<int64_t>(a) == std::get<int64_t>(b);
+    const double current = std::get<double>(a), reference = std::get<double>(b);
+    return std::fabs(current - reference) <=
+           0.01 * (std::fabs(reference) > 1.0 ? std::fabs(reference) : 1.0);
 }
 
 static const size_t kScanCap = 2'000'000;
@@ -445,16 +2100,16 @@ static const size_t kUnknownCap = 12'000'000;
 // end. This turns multi-minute scans on big 64-bit games into a few seconds.
 namespace {
 struct ScanJob { uintptr_t base; size_t size; };
-struct LocalOut { std::vector<uintptr_t> a; std::vector<double> v; };
+struct LocalOut { std::vector<uintptr_t> a; std::vector<ScanValue> v; };
 // per-chunk callback: inspect [buf,buf+len) that lives at `base`, append hits.
 using ChunkFn = std::function<void(const uint8_t*, size_t, uintptr_t, LocalOut&)>;
 }
 
-static void run_parallel(HANDLE h, const std::vector<RegionEntry>& regs, bool writable_only,
+static void run_parallel(const TargetState& state, const std::vector<RegionEntry>& regs, bool writable_only,
                          size_t overlap, size_t cap,
                          std::atomic<bool>* cancel, std::atomic<float>* progress,
                          const ChunkFn& fn,
-                         std::vector<uintptr_t>& outA, std::vector<double>& outV) {
+                         std::vector<uintptr_t>& outA, std::vector<ScanValue>& outV) {
     const size_t CHUNK = 16u << 20;   // 16 MB reads amortise RPM overhead
     std::vector<ScanJob> jobs;
     for (const auto& r : regs) {
@@ -490,7 +2145,7 @@ static void run_parallel(HANDLE h, const std::vector<RegionEntry>& regs, bool wr
             const ScanJob& job = jobs[i];
             buf.resize(job.size);
             SIZE_T got = 0;
-            if (ReadProcessMemory(h, (LPCVOID)job.base, buf.data(), job.size, &got) && got > 0)
+            if (partial_read(state, job.base, buf.data(), job.size, got) && got > 0)
                 fn(buf.data(), (size_t)got, job.base, out);
             uint64_t d = done.fetch_add(job.size) + job.size;
             if (progress) progress->store((float)((double)d / (double)total));
@@ -498,8 +2153,14 @@ static void run_parallel(HANDLE h, const std::vector<RegionEntry>& regs, bool wr
     };
 
     std::vector<std::thread> pool;
-    for (unsigned t = 1; t < nthreads; ++t) pool.emplace_back(worker, t);
-    worker(0);                       // run one worker on this thread too
+    pool.reserve(nthreads - 1);
+    try {
+        for (unsigned t = 1; t < nthreads; ++t) pool.emplace_back(worker, t);
+        worker(0);                   // run one worker on this thread too
+    } catch (...) {
+        for (auto& th : pool) th.join();
+        throw;
+    }
     for (auto& th : pool) th.join();
     if (progress) progress->store(1.0f);
 
@@ -520,11 +2181,12 @@ static void run_parallel(HANDLE h, const std::vector<RegionEntry>& regs, bool wr
 
 // The reference implementation. Everything else must agree with this exactly.
 static void scan_chunk_scalar(const uint8_t* buf, size_t len, uintptr_t base,
-                              ScanType t, double value, LocalOut& out) {
+                              ScanType t, ScanValue value, LocalOut& out) {
+    if (!prepare_scan_value(t, value)) return;
     const size_t ts = type_size(t);
     for (size_t o = 0; o + ts <= len; o += ts) {
-        double dv = read_as_double(buf + o, t);
-        if (approx(dv, value, t)) { out.a.push_back(base + o); out.v.push_back(dv); }
+        ScanValue current = read_scan_value(buf + o, t);
+        if (approx(current, value, t)) { out.a.push_back(base + o); out.v.push_back(current); }
     }
 }
 
@@ -560,14 +2222,12 @@ static bool cpu_has_avx2() {
 // match), while rejecting the overwhelming majority of memory ~8x faster.
 // `scan_paths_agree()` proves the equivalence on every build.
 static void scan_chunk_exact(const uint8_t* buf, size_t len, uintptr_t base,
-                             ScanType t, double value, LocalOut& out) {
+                             ScanType t, ScanValue value, LocalOut& out) {
+    if (!prepare_scan_value(t, value)) return;
     const size_t ts = type_size(t);
 
     if (cpu_has_avx2() && t == ScanType::I32 && len >= 32) {
-        // An int32 can only equal `value` when it is an exact integer in range;
-        // otherwise there is nothing to find (the scalar path agrees).
-        if (value != std::floor(value) || value < -2147483648.0 || value > 2147483647.0) return;
-        const __m256i want = _mm256_set1_epi32((int32_t)value);
+        const __m256i want = _mm256_set1_epi32(static_cast<int32_t>(std::get<int64_t>(value)));
         size_t o = 0;
         for (; o + 32 <= len; o += 32) {
             __m256i v = _mm256_loadu_si256((const __m256i*)(buf + o));
@@ -578,13 +2238,13 @@ static void scan_chunk_exact(const uint8_t* buf, size_t len, uintptr_t base,
                 _BitScanForward(&i, m);
                 m &= m - 1;
                 size_t off = o + (size_t)i * 4;
-                double dv = read_as_double(buf + off, t);
-                if (approx(dv, value, t)) { out.a.push_back(base + off); out.v.push_back(dv); }
+                ScanValue current = read_scan_value(buf + off, t);
+                if (approx(current, value, t)) { out.a.push_back(base + off); out.v.push_back(current); }
             }
         }
         for (; o + ts <= len; o += ts) {
-            double dv = read_as_double(buf + o, t);
-            if (approx(dv, value, t)) { out.a.push_back(base + o); out.v.push_back(dv); }
+            ScanValue current = read_scan_value(buf + o, t);
+            if (approx(current, value, t)) { out.a.push_back(base + o); out.v.push_back(current); }
         }
         return;
     }
@@ -592,9 +2252,16 @@ static void scan_chunk_exact(const uint8_t* buf, size_t len, uintptr_t base,
     if (cpu_has_avx2() && t == ScanType::F32 && len >= 32) {
         // approx() accepts a relative band around `value`; widen it a touch so
         // float rounding can never exclude something the scalar path accepts.
-        const double tol = 0.01 * (std::fabs(value) > 1.0 ? std::fabs(value) : 1.0);
-        const float lo = (float)(value - tol * 1.001 - 1e-6);
-        const float hi = (float)(value + tol * 1.001 + 1e-6);
+        const double number = std::get<double>(value);
+        const double tol = 0.01 * (std::fabs(number) > 1.0 ? std::fabs(number) : 1.0);
+        const auto float_bound = [](double bound) {
+            const double maximum = std::numeric_limits<float>::max();
+            if (bound > maximum) return std::numeric_limits<float>::infinity();
+            if (bound < -maximum) return -std::numeric_limits<float>::infinity();
+            return static_cast<float>(bound);
+        };
+        const float lo = float_bound(number - tol * 1.001 - 1e-6);
+        const float hi = float_bound(number + tol * 1.001 + 1e-6);
         const __m256 vlo = _mm256_set1_ps(lo), vhi = _mm256_set1_ps(hi);
         size_t o = 0;
         for (; o + 32 <= len; o += 32) {
@@ -607,13 +2274,13 @@ static void scan_chunk_exact(const uint8_t* buf, size_t len, uintptr_t base,
                 _BitScanForward(&i, m);
                 m &= m - 1;
                 size_t off = o + (size_t)i * 4;
-                double dv = read_as_double(buf + off, t);
-                if (approx(dv, value, t)) { out.a.push_back(base + off); out.v.push_back(dv); }
+                ScanValue current = read_scan_value(buf + off, t);
+                if (approx(current, value, t)) { out.a.push_back(base + off); out.v.push_back(current); }
             }
         }
         for (; o + ts <= len; o += ts) {
-            double dv = read_as_double(buf + o, t);
-            if (approx(dv, value, t)) { out.a.push_back(base + o); out.v.push_back(dv); }
+            ScanValue current = read_scan_value(buf + o, t);
+            if (approx(current, value, t)) { out.a.push_back(base + o); out.v.push_back(current); }
         }
         return;
     }
@@ -649,14 +2316,36 @@ bool scan_paths_agree(std::string& detail) {
         memcpy(buf.data() + off, &fv, 4);
     }
 
-    struct Case { ScanType t; double v; };
+    const int64_t exactIntegers[] = {INT64_MIN, INT64_MIN + 1, INT64_MAX - 1, INT64_MAX,
+                                    9007199254740992LL, 9007199254740993LL,
+                                    -9007199254740992LL, -9007199254740993LL};
+    memcpy(buf.data() + 0x100, exactIntegers, sizeof(exactIntegers));
+    const float boundaryFloats[] = {99.0f, std::nextafter(99.0f, 0.0f), std::nextafter(99.0f, 100.0f),
+                                   101.0f, std::nextafter(101.0f, 100.0f), std::nextafter(101.0f, 102.0f),
+                                   0.0f, 0.01f, -0.01f, INFINITY, -INFINITY, NAN,
+                                   std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                                   std::numeric_limits<float>::denorm_min()};
+    memcpy(buf.data() + 0x200, boundaryFloats, sizeof(boundaryFloats));
+
+    struct Case { ScanType t; ScanValue v; };
     static const Case cases[] = {
         { ScanType::I32, 0.0 }, { ScanType::I32, 1.0 }, { ScanType::I32, -1.0 },
         { ScanType::I32, 999.0 }, { ScanType::I32, 999.5 }, { ScanType::I32, 4e9 },
+        { ScanType::I32, int64_t{INT32_MIN} }, { ScanType::I32, int64_t{INT32_MAX} },
         { ScanType::F32, 0.0 }, { ScanType::F32, 1.0 }, { ScanType::F32, 100.0 },
         { ScanType::F32, -2.5 }, { ScanType::F32, 1e10 },
+        { ScanType::F32, static_cast<double>(std::numeric_limits<float>::max()) },
+        { ScanType::F32, -static_cast<double>(std::numeric_limits<float>::max()) },
+        { ScanType::F32, static_cast<double>(std::numeric_limits<float>::denorm_min()) },
+        { ScanType::F32, 1e100 },
         { ScanType::I8, 7.0 }, { ScanType::I16, 1234.0 },
+        { ScanType::I8, int64_t{INT8_MIN} }, { ScanType::I8, int64_t{INT8_MAX} },
+        { ScanType::I16, int64_t{INT16_MIN} }, { ScanType::I16, int64_t{INT16_MAX} },
         { ScanType::I64, 999.0 }, { ScanType::F64, 100.0 },
+        { ScanType::I64, int64_t{INT64_MIN} }, { ScanType::I64, int64_t{INT64_MIN + 1} },
+        { ScanType::I64, int64_t{INT64_MAX - 1} }, { ScanType::I64, int64_t{INT64_MAX} },
+        { ScanType::I64, int64_t{9007199254740992LL} }, { ScanType::I64, int64_t{9007199254740993LL} },
+        { ScanType::I64, int64_t{-9007199254740992LL} }, { ScanType::I64, int64_t{-9007199254740993LL} },
     };
 
     size_t totalHits = 0;
@@ -667,10 +2356,14 @@ bool scan_paths_agree(std::string& detail) {
             scan_chunk_exact(buf.data(), len, 0x10000, c.t, c.v, fast);
             scan_chunk_scalar(buf.data(), len, 0x10000, c.t, c.v, ref);
             if (fast.a != ref.a || fast.v != ref.v) {
+                char value[64];
+                if (const auto* integer = std::get_if<int64_t>(&c.v))
+                    snprintf(value, sizeof(value), "%lld", (long long)*integer);
+                else snprintf(value, sizeof(value), "%.17g", std::get<double>(c.v));
                 char m[220];
                 snprintf(m, sizeof(m),
-                         "mismatch: type=%d value=%g len=%zu -> fast %zu hits, scalar %zu hits",
-                         (int)c.t, c.v, len, fast.a.size(), ref.a.size());
+                         "mismatch: type=%d value=%s len=%zu -> fast %zu hits, scalar %zu hits",
+                         (int)c.t, value, len, fast.a.size(), ref.a.size());
                 detail = m;
                 return false;
             }
@@ -686,17 +2379,34 @@ bool scan_paths_agree(std::string& detail) {
 
 size_t Target::first_scan(ScanType t, double value, bool writable_only,
                           std::atomic<bool>* cancel, std::atomic<float>* progress) {
-    clear_scan();
-    stype_ = t;
-    if (!h_) return 0;
-    auto regs = regions();
+    return first_scan(t, ScanValue{value}, writable_only, cancel, progress);
+}
+
+size_t Target::first_scan(ScanType t, ScanValue value, bool writable_only,
+                          std::atomic<bool>* cancel, std::atomic<float>* progress) {
+    if (!prepare_scan_value(t, value)) return 0;
+    auto s = session_lease();
+    uint64_t generation;
+    {
+        std::shared_lock<std::shared_mutex> session(session_mtx_);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (state_ != s) return 0;
+        generation = ++scan_generation_;
+        results_.clear();
+        last_.clear();
+        stype_ = t;
+    }
+    if (!s) return 0;
+    auto regs = regions_unlocked(*s);
     std::vector<uintptr_t> rr;
-    std::vector<double> ll;
-    run_parallel(h_, regs, writable_only, 0, kScanCap, cancel, progress,
+    std::vector<ScanValue> ll;
+    run_parallel(*s, regs, writable_only, 0, kScanCap, cancel, progress,
         [t, value](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             scan_chunk_exact(buf, len, base, t, value, out);
         }, rr, ll);
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
+    if (state_ != s || scan_generation_ != generation) return 0;
     results_.swap(rr);
     last_.swap(ll);
     return results_.size();
@@ -704,21 +2414,33 @@ size_t Target::first_scan(ScanType t, double value, bool writable_only,
 
 size_t Target::first_scan_unknown(ScanType t, bool writable_only,
                                   std::atomic<bool>* cancel, std::atomic<float>* progress) {
-    clear_scan();
-    stype_ = t;
-    if (!h_) return 0;
+    if (t < ScanType::I8 || t > ScanType::F64) return 0;
+    auto s = session_lease();
+    uint64_t generation;
+    {
+        std::shared_lock<std::shared_mutex> session(session_mtx_);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (state_ != s) return 0;
+        generation = ++scan_generation_;
+        results_.clear();
+        last_.clear();
+        stype_ = t;
+    }
+    if (!s) return 0;
     size_t ts = type_size(t);
-    auto regs = regions();
+    auto regs = regions_unlocked(*s);
     std::vector<uintptr_t> rr;
-    std::vector<double> ll;
-    run_parallel(h_, regs, writable_only, 0, kUnknownCap, cancel, progress,
+    std::vector<ScanValue> ll;
+    run_parallel(*s, regs, writable_only, 0, kUnknownCap, cancel, progress,
         [ts, t](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             for (size_t o = 0; o + ts <= len; o += ts) {
                 out.a.push_back(base + o);
-                out.v.push_back(read_as_double(buf + o, t));
+                out.v.push_back(read_scan_value(buf + o, t));
             }
         }, rr, ll);
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
+    if (state_ != s || scan_generation_ != generation) return 0;
     results_.swap(rr);
     last_.swap(ll);
     return results_.size();
@@ -726,40 +2448,101 @@ size_t Target::first_scan_unknown(ScanType t, bool writable_only,
 
 size_t Target::next_scan(ScanCompare c, double value,
                          std::atomic<bool>* cancel, std::atomic<float>* progress) {
-    if (!h_) return 0;
+    return next_scan(c, ScanValue{value}, cancel, progress);
+}
+
+size_t Target::next_scan(ScanCompare c, ScanValue value,
+                         std::atomic<bool>* cancel, std::atomic<float>* progress) {
+    if (c < ScanCompare::Exact || c > ScanCompare::Decreased) return 0;
+    auto s = session_lease();
+    if (!s) return 0;
 
     // Snapshot the current set under lock, then work on the copy with no lock
     // held (the long memory-read loop must not block the UI's snapshot reads).
     std::vector<uintptr_t> rr;
-    std::vector<double> ll;
+    std::vector<ScanValue> ll;
+    ScanType type;
+    uint64_t generation;
     {
+        std::shared_lock<std::shared_mutex> session(session_mtx_);
         std::lock_guard<std::mutex> lk(mtx_);
+        if (state_ != s) return 0;
+        type = stype_;
+        if (c == ScanCompare::Exact && !prepare_scan_value(type, value)) return 0;
         rr = results_;
         ll = last_;
+        generation = ++scan_generation_;
     }
 
-    size_t ts = type_size(stype_);
+    size_t ts = type_size(type);
     std::vector<uintptr_t> keep;
-    std::vector<double> keepLast;
+    std::vector<ScanValue> keepLast;
     keep.reserve(rr.size());
     keepLast.reserve(rr.size());
 
-    uint8_t tmp[8];
-    size_t n = rr.size();
+    // A next scan touches candidate addresses one at a time. Reading each with
+    // its own ReadProcessMemory makes the pass syscall-bound: measured 2.96 s for
+    // 5.6M candidates, almost independent of optimisation (see appendix C.29).
+    // Cache recently read pages instead, so a run of candidates inside one page
+    // costs one system call. Direct-mapped, fixed size, and it degrades to the
+    // original per-candidate read on a miss, so it cannot change a result.
+    SYSTEM_INFO si{};
+    s->ops->system_info(s->ops->context.get(), &si);
+    size_t pageSize = si.dwPageSize ? si.dwPageSize : 4096;
+    constexpr size_t kPageSlots = 16;
+    struct PageCache {
+        uintptr_t base = 0;
+        SIZE_T got = 0;
+        bool valid = false;
+        std::vector<uint8_t> bytes;
+    };
+    std::array<PageCache, kPageSlots> pages;
+    for (auto& p : pages) p.bytes.resize(pageSize);
+
+    auto value_at = [&](uintptr_t address, ScanValue& out) -> bool {
+        const uintptr_t base = address & ~(static_cast<uintptr_t>(pageSize) - 1);
+        const size_t slot = (base / pageSize) % kPageSlots;
+        PageCache& page = pages[slot];
+        const size_t offset = static_cast<size_t>(address - base);
+        if (!page.valid || page.base != base) {
+            page.got = 0;
+            page.valid = true;
+            page.base = base;
+            if (!partial_read(*s, base, page.bytes.data(), pageSize, page.got)) page.got = 0;
+        }
+        if (offset + ts <= page.got) {
+            out = read_scan_value(page.bytes.data() + offset, type);
+            return true;
+        }
+        uint8_t tmp[8];
+        SIZE_T got = 0;
+        if (!partial_read(*s, address, tmp, ts, got) || got != ts) return false;
+        out = read_scan_value(tmp, type);
+        return true;
+    };
+
+    size_t n = (std::min)(rr.size(), ll.size());
     for (size_t i = 0; i < n; ++i) {
         if (cancel && (i & 0xFFFF) == 0 && cancel->load()) break;
         if (progress && (i & 0xFFFF) == 0 && n) progress->store((float)((double)i / (double)n));
-        SIZE_T got = 0;
-        if (!ReadProcessMemory(h_, (LPCVOID)rr[i], tmp, ts, &got) || got != ts) continue;
-        double cur = read_as_double(tmp, stype_);
-        double prev = ll[i];
+        ScanValue cur;
+        if (!value_at(rr[i], cur)) continue;
+        const ScanValue& prev = ll[i];
         bool ok = false;
         switch (c) {
-            case ScanCompare::Exact: ok = approx(cur, value, stype_); break;
-            case ScanCompare::Changed: ok = !approx(cur, prev, stype_); break;
-            case ScanCompare::Unchanged: ok = approx(cur, prev, stype_); break;
-            case ScanCompare::Increased: ok = cur > prev; break;
-            case ScanCompare::Decreased: ok = cur < prev; break;
+            case ScanCompare::Exact: ok = approx(cur, value, type); break;
+            case ScanCompare::Changed: ok = !approx(cur, prev, type); break;
+            case ScanCompare::Unchanged: ok = approx(cur, prev, type); break;
+            case ScanCompare::Increased:
+                ok = type == ScanType::F32 || type == ScanType::F64
+                    ? std::get<double>(cur) > std::get<double>(prev)
+                    : std::get<int64_t>(cur) > std::get<int64_t>(prev);
+                break;
+            case ScanCompare::Decreased:
+                ok = type == ScanType::F32 || type == ScanType::F64
+                    ? std::get<double>(cur) < std::get<double>(prev)
+                    : std::get<int64_t>(cur) < std::get<int64_t>(prev);
+                break;
         }
         if (ok) {
             keep.push_back(rr[i]);
@@ -767,7 +2550,9 @@ size_t Target::next_scan(ScanCompare c, double value,
         }
     }
     if (progress) progress->store(1.0f);
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
+    if (state_ != s || scan_generation_ != generation) return 0;
     results_.swap(keep);
     last_.swap(keepLast);
     return results_.size();
@@ -805,8 +2590,20 @@ bool parse_aob(const std::string& text, std::vector<uint8_t>& pattern, std::vect
 
 size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<bool>& mask,
                         bool writable_only, std::atomic<bool>* cancel, std::atomic<float>* progress) {
-    clear_scan();
-    if (!h_ || pattern.empty()) return 0;
+    auto s = session_lease();
+    uint64_t generation;
+    ScanValue zero;
+    {
+        std::shared_lock<std::shared_mutex> session(session_mtx_);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (state_ != s) return 0;
+        generation = ++scan_generation_;
+        results_.clear();
+        last_.clear();
+        zero = stype_ == ScanType::F32 || stype_ == ScanType::F64
+            ? ScanValue{0.0} : ScanValue{int64_t{0}};
+    }
+    if (!s || pattern.empty() || mask.size() != pattern.size()) return 0;
     size_t plen = pattern.size();
 
     // Index of the first non-wildcard byte: we memchr for it to skip the vast
@@ -815,11 +2612,11 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
     for (size_t k = 0; k < plen; ++k)
         if (mask[k]) { firstFixed = (int)k; break; }
 
-    auto regs = regions();
+    auto regs = regions_unlocked(*s);
     std::vector<uintptr_t> rr;
-    std::vector<double> ll;
-    run_parallel(h_, regs, writable_only, plen - 1, kScanCap, cancel, progress,
-        [&pattern, &mask, plen, firstFixed](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
+    std::vector<ScanValue> ll;
+    run_parallel(*s, regs, writable_only, plen - 1, kScanCap, cancel, progress,
+        [&pattern, &mask, plen, firstFixed, zero](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             if (len < plen) return;
             size_t limit = len - plen;   // last valid start offset
             auto full_match = [&](size_t s) {
@@ -828,7 +2625,7 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
                 return true;
             };
             if (firstFixed < 0) {   // all wildcards: every position matches
-                for (size_t s = 0; s <= limit; ++s) { out.a.push_back(base + s); out.v.push_back(0.0); }
+                for (size_t s = 0; s <= limit; ++s) { out.a.push_back(base + s); out.v.push_back(zero); }
                 return;
             }
             uint8_t fb = pattern[firstFixed];
@@ -840,7 +2637,7 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
                 size_t start = j - (size_t)firstFixed;
                 if (j >= (size_t)firstFixed && start <= limit && full_match(start)) {
                     out.a.push_back(base + start);
-                    out.v.push_back(0.0);
+                    out.v.push_back(zero);
                 }
                 searchFrom = j + 1;
             }
@@ -850,9 +2647,11 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
     // de-duplicate.
     std::sort(rr.begin(), rr.end());
     rr.erase(std::unique(rr.begin(), rr.end()), rr.end());
-    ll.assign(rr.size(), 0.0);
+    ll.assign(rr.size(), zero);
 
+    std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
+    if (state_ != s || scan_generation_ != generation) return 0;
     results_.swap(rr);
     last_.swap(ll);
     return results_.size();
@@ -872,52 +2671,86 @@ size_t Target::string_scan(const std::string& needle, bool utf16, bool writable_
 }
 
 std::vector<Target::ExportEntry> Target::module_exports(uintptr_t base) const {
+    auto s = session_lease();
     std::vector<ExportEntry> out;
-    if (!h_ || !base) return out;
-    IMAGE_DOS_HEADER dos;
-    if (!read(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return out;
-    IMAGE_NT_HEADERS64 nt;
-    if (!read(base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return out;
+    if (!s || !base) return out;
+    size_t imageSize = 0;
+    for (const auto& module : modules_unlocked(*s))
+        if (module.base == base) { imageSize = module.size; break; }
+    if (!imageSize || imageSize > UINTPTR_MAX - base) return out;
+    auto read_rva = [&](uint32_t rva, void* bytes, size_t size) {
+        return rva <= imageSize && size <= imageSize - rva && read_unlocked(*s, base + rva, bytes, size);
+    };
+    IMAGE_DOS_HEADER dos{};
+    if (!read_rva(0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > (1 << 20)) return out;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!read_rva(static_cast<uint32_t>(dos.e_lfanew), &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt.OptionalHeader.SizeOfImage != imageSize ||
+        nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) return out;
     IMAGE_DATA_DIRECTORY dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!dir.VirtualAddress || !dir.Size) return out;
-    IMAGE_EXPORT_DIRECTORY exp;
-    if (!read(base + dir.VirtualAddress, &exp, sizeof(exp))) return out;
+    if (!dir.VirtualAddress || dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+        dir.VirtualAddress > imageSize || dir.Size > imageSize - dir.VirtualAddress) return out;
+    IMAGE_EXPORT_DIRECTORY exp{};
+    if (!read_rva(dir.VirtualAddress, &exp, sizeof(exp))) return out;
 
     uint32_t nNames = exp.NumberOfNames;
     uint32_t nFuncs = exp.NumberOfFunctions;
-    if (nNames > 65535) nNames = 65535;
-    if (nFuncs > 65535) nFuncs = 65535;
+    if (nNames > 65535 || nFuncs > 65535) return out;
     std::vector<uint32_t> nameRvas(nNames), funcRvas(nFuncs);
     std::vector<uint16_t> ords(nNames);
-    if (nNames && !read(base + exp.AddressOfNames, nameRvas.data(), nNames * 4)) return out;
-    if (nNames && !read(base + exp.AddressOfNameOrdinals, ords.data(), nNames * 2)) return out;
-    if (nFuncs && !read(base + exp.AddressOfFunctions, funcRvas.data(), nFuncs * 4)) return out;
+    if (nNames && (!exp.AddressOfNames || !exp.AddressOfNameOrdinals ||
+        !read_rva(exp.AddressOfNames, nameRvas.data(), nNames * sizeof(uint32_t)) ||
+        !read_rva(exp.AddressOfNameOrdinals, ords.data(), nNames * sizeof(uint16_t)))) return out;
+    if (nFuncs && (!exp.AddressOfFunctions ||
+        !read_rva(exp.AddressOfFunctions, funcRvas.data(), nFuncs * sizeof(uint32_t)))) return out;
 
-    auto read_name = [&](uintptr_t a) -> std::string {
-        char nm[192];
-        for (size_t len = 128; len >= 16; len -= 16)
-            if (read(a, nm, len)) { nm[len - 1] = 0; return std::string(nm); }
-        return "";
+    auto read_name = [&](uint32_t rva, std::string& name) {
+        if (!rva || rva >= imageSize) return false;
+        name.clear();
+        while (name.size() < 1024 && rva < imageSize) {
+            char bytes[64];
+            size_t count = (std::min)({sizeof(bytes), imageSize - rva, size_t(1024) - name.size()});
+            if (!read_rva(rva, bytes, count)) return false;
+            const char* end = static_cast<const char*>(memchr(bytes, 0, count));
+            name.append(bytes, end ? static_cast<size_t>(end - bytes) : count);
+            if (end) return !name.empty();
+            rva += static_cast<uint32_t>(count);
+        }
+        return false;
     };
     out.reserve(nNames);
     for (uint32_t i = 0; i < nNames; ++i) {
         uint16_t ord = ords[i];
-        uint32_t frva = (ord < funcRvas.size()) ? funcRvas[ord] : 0;
-        out.push_back({ read_name(base + nameRvas[i]), base + frva, frva });
+        if (ord >= funcRvas.size()) return {};
+        uint32_t frva = funcRvas[ord];
+        if (!frva || frva >= imageSize) return {};
+        ExportEntry entry;
+        entry.rva = frva;
+        if (!read_name(nameRvas[i], entry.name)) return {};
+        if (frva >= dir.VirtualAddress && frva - dir.VirtualAddress < dir.Size) {
+            if (!read_name(frva, entry.forwarder)) return {};
+        } else entry.addr = base + frva;
+        out.push_back(std::move(entry));
     }
+    if (state_liveness(*s) != TargetLife::Running) return {};
     return out;
 }
 
 uintptr_t Target::aob_find_first(const std::vector<uint8_t>& pattern, const std::vector<bool>& mask,
                                  bool writable_only) const {
-    if (!h_ || pattern.empty()) return 0;
+    auto s = session_lease();
+    if (!s || pattern.empty() || mask.size() != pattern.size()) return 0;
     size_t plen = pattern.size();
     int firstFixed = -1;
     for (size_t k = 0; k < plen; ++k)
         if (mask[k]) { firstFixed = (int)k; break; }
     std::vector<uint8_t> buf;
     const size_t CHUNK = 4u << 20;
-    for (const auto& r : regions()) {
+    for (const auto& r : regions_unlocked(*s)) {
         bool usable = writable_only ? is_writable(r.protect) : is_readable(r.protect);
         if (!usable) continue;
         size_t step = (plen - 1 < CHUNK) ? (CHUNK - (plen - 1)) : CHUNK;
@@ -927,7 +2760,7 @@ uintptr_t Target::aob_find_first(const std::vector<uint8_t>& pattern, const std:
             if (len < plen) break;
             buf.resize(len);
             SIZE_T got = 0;
-            if (ReadProcessMemory(h_, (LPCVOID)(r.base + off), buf.data(), len, &got) && got >= plen) {
+            if (partial_read(*s, r.base + off, buf.data(), len, got) && got >= plen) {
                 size_t n = (size_t)got, limit = n - plen;
                 auto full = [&](size_t s) {
                     for (size_t k = 0; k < plen; ++k)
@@ -959,7 +2792,8 @@ uintptr_t Target::aob_find_first(const std::vector<uint8_t>& pattern, const std:
 uintptr_t Target::aob_find_code_site(const std::vector<uint8_t>& pattern,
                                      const std::vector<bool>& mask, std::string& err) const {
     err.clear();
-    if (!h_ || pattern.empty()) { err = "no pattern"; return 0; }
+    auto s = session_lease();
+    if (!s || pattern.empty() || mask.size() != pattern.size()) { err = "no valid pattern"; return 0; }
 
     size_t fixed = 0;
     for (size_t i = 0; i < mask.size(); ++i) if (mask[i]) ++fixed;
@@ -977,7 +2811,7 @@ uintptr_t Target::aob_find_code_site(const std::vector<uint8_t>& pattern,
     size_t hits = 0;
     std::vector<uint8_t> buf;
     const size_t CHUNK = 4u << 20;
-    for (const auto& r : regions()) {
+    for (const auto& r : regions_unlocked(*s)) {
         // executable pages only: that is where code patches belong
         uint32_t b = r.protect & 0xFF;
         bool exec = !(r.protect & PAGE_GUARD) &&
@@ -991,7 +2825,7 @@ uintptr_t Target::aob_find_code_site(const std::vector<uint8_t>& pattern,
             if (len < plen) break;
             buf.resize(len);
             SIZE_T got = 0;
-            if (ReadProcessMemory(h_, (LPCVOID)(r.base + off), buf.data(), len, &got) && got >= plen) {
+            if (partial_read(*s, r.base + off, buf.data(), len, got) && got >= plen) {
                 size_t n = (size_t)got, limit = n - plen;
                 auto full = [&](size_t s) {
                     for (size_t k = 0; k < plen; ++k)
@@ -1032,7 +2866,8 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
                                            std::atomic<bool>* cancel,
                                            std::atomic<float>* progress) {
     std::vector<PtrChain> chains;
-    if (!h_) return chains;
+    auto s = session_lease();
+    if (!s) return chains;
     if (max_level < 1) max_level = 1;
     if (max_level > 6) max_level = 6;
     auto cancelled = [&] { return cancel && cancel->load(); };
@@ -1044,7 +2879,7 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
     //    rule exhausted a 4M cap in the first heaps and returned 0 chains on
     //    64-bit games).
     const uintptr_t kLo = 0x10000, kHi = 0x00007FFFFFFFFFFFULL;
-    auto regs_all = regions();
+    auto regs_all = regions_unlocked(*s);
 
     std::vector<std::pair<uintptr_t, uintptr_t>> ranges;   // (base, end), sorted by base
     ranges.reserve(regs_all.size());
@@ -1079,7 +2914,7 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
             if (len < 8) break;
             buf.resize(len);
             SIZE_T got = 0;
-            if (!ReadProcessMemory(h_, (LPCVOID)(r.base + off), buf.data(), len, &got) || got < 8) {
+            if (!partial_read(*s, r.base + off, buf.data(), len, got) || got < 8) {
                 regDone += len;
                 continue;
             }
@@ -1102,7 +2937,7 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
               [](const auto& a, const auto& b) { return a.first < b.first; });
     report(0.80f);
 
-    auto modules_now = modules();
+    auto modules_now = modules_unlocked(*s);
     auto in_module = [&](uintptr_t addr, std::wstring& name, size_t& moff) -> bool {
         for (const auto& m : modules_now) {
             if (addr >= m.base && addr < m.base + m.size) {
@@ -1167,12 +3002,13 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
 }
 
 uintptr_t Target::resolve_chain(const PtrChain& c) const {
-    if (!h_ || c.module.empty() || c.offsets.empty() || c.offsets.size() > 16) return 0;
+    auto s = session_lease();
+    if (!s || c.module.empty() || c.offsets.empty() || c.offsets.size() > 16) return 0;
     BOOL wow64 = FALSE;
-    if (!IsWow64Process(h_, &wow64)) return 0;
+    if (!s->ops->is_wow64(s->ops->context.get(), s->handle, &wow64)) return 0;
     const size_t width = wow64 ? 4 : 8;
     uintptr_t base = 0;
-    for (const auto& m : modules()) {
+    for (const auto& m : modules_unlocked(*s)) {
         if (_wcsicmp(m.name.c_str(), c.module.c_str()) != 0) continue;
         if (m.size < width || c.module_offset > m.size - width) return 0;
         base = m.base;
@@ -1183,7 +3019,7 @@ uintptr_t Target::resolve_chain(const PtrChain& c) const {
     uintptr_t cursor = base + c.module_offset;
     for (int64_t off : c.offsets) {
         uint64_t p = 0;
-        if (!read(cursor, &p, width) || !p || p > UINTPTR_MAX) return 0;
+        if (!read_unlocked(*s, cursor, &p, width) || !p || p > UINTPTR_MAX) return 0;
         uint64_t magnitude = off < 0 ? 0ull - (uint64_t)off : (uint64_t)off;
         if (off < 0) {
             if (magnitude >= p) return 0;
@@ -1194,170 +3030,252 @@ uintptr_t Target::resolve_chain(const PtrChain& c) const {
         }
     }
     uint8_t probe;
-    return read(cursor, &probe, 1) ? cursor : 0;
+    return read_unlocked(*s, cursor, &probe, 1) ? cursor : 0;
 }
 
+const char* revalidate_reason_name(RevalidateReason reason) noexcept {
+    switch (reason) {
+        case RevalidateReason::Complete: return "complete";
+        case RevalidateReason::Cancelled: return "cancelled";
+        case RevalidateReason::Truncated: return "truncated";
+        case RevalidateReason::Error: return "error";
+    }
+    return "error";
+}
+
+std::string RevalidateReport::status() const {
+    std::string text = std::to_string(chains) + " chains, " + std::to_string(resolved) + " resolve";
+    if (reason == RevalidateReason::Truncated)
+        text += " (truncated after " + std::to_string(attempted) + ")";
+    text += reason == RevalidateReason::Complete ? "" : std::string(" [") + revalidate_reason_name(reason) + "]";
+    if (!error.empty()) text += ": " + error;
+    return text;
+}
+
+RevalidateReport Target::revalidate_chains(const std::vector<PtrChain>& chains, std::vector<uintptr_t>& resolved,
+                                           size_t max_resolve, std::atomic<bool>* cancel,
+                                           std::atomic<float>* progress) const {
+    RevalidateReport report;
+    report.chains = chains.size();
+    auto s = session_lease();
+    if (!s) {
+        report.reason = RevalidateReason::Error;
+        report.error = "attach to a target before revalidating pointer chains";
+        return report;
+    }
+    report.pid = s->pid;
+    report.sessionID = s->recoveryID;
+
+    BOOL wow64 = FALSE;
+    if (!s->ops->is_wow64 || !s->ops->is_wow64(s->ops->context.get(), s->handle, &wow64)) {
+        report.reason = RevalidateReason::Error;
+        report.error = "could not determine the target pointer width";
+        return report;
+    }
+    const size_t width = wow64 ? 4 : 8;
+
+    // One module snapshot for the whole job: resolving each chain separately
+    // would re-enumerate every module per chain.
+    const std::vector<ModuleEntry> modules = modules_unlocked(*s);
+
+    if (modules.empty()) {
+        report.reason = RevalidateReason::Error;
+        report.error = "could not enumerate the held session's modules";
+        return report;
+    }
+
+    const size_t limit = (max_resolve == 0 || max_resolve > chains.size()) ? chains.size() : max_resolve;
+    std::vector<uintptr_t> next(chains.size(), 0);
+    for (size_t i = 0; i < limit; ++i) {
+        if (cancel && cancel->load()) {
+            report.reason = RevalidateReason::Cancelled;
+            report.attempted = i;
+            return report; // publish nothing: the caller keeps its prior results
+        }
+        if (progress && chains.size()) progress->store(static_cast<float>((double)i / (double)chains.size()));
+
+        const PtrChain& c = chains[i];
+        uintptr_t value = 0;
+        if (!c.module.empty() && !c.offsets.empty() && c.offsets.size() <= 16) {
+            uintptr_t base = 0;
+            for (const auto& m : modules) {
+                if (_wcsicmp(m.name.c_str(), c.module.c_str()) != 0) continue;
+                if (m.size >= width && c.module_offset <= m.size - width) base = m.base;
+                break;
+            }
+            if (base && c.module_offset <= UINTPTR_MAX - base) {
+                uintptr_t cursor = base + c.module_offset;
+                bool ok = true;
+                for (int64_t off : c.offsets) {
+                    uint64_t pointer = 0;
+                    if (!read_unlocked(*s, cursor, &pointer, width) || !pointer || pointer > UINTPTR_MAX) { ok = false; break; }
+                    const uint64_t magnitude = off < 0 ? 0ull - static_cast<uint64_t>(off) : static_cast<uint64_t>(off);
+                    if (off < 0) {
+                        if (magnitude >= pointer) { ok = false; break; }
+                        cursor = static_cast<uintptr_t>(pointer - magnitude);
+                    } else {
+                        if (magnitude > UINTPTR_MAX - pointer) { ok = false; break; }
+                        cursor = static_cast<uintptr_t>(pointer + magnitude);
+                    }
+                }
+                if (ok) {
+                    uint8_t probe = 0;
+                    if (read_unlocked(*s, cursor, &probe, 1)) value = cursor;
+                }
+            }
+        }
+        next[i] = value;
+        if (value) ++report.resolved;
+    }
+    if (progress) progress->store(1.0f);
+    report.attempted = limit;
+    report.reason = limit < chains.size() ? RevalidateReason::Truncated : RevalidateReason::Complete;
+
+    // A worker that started on one session must not publish into another. The
+    // pin keeps the old state alive, but if the live session identity changed the
+    // result describes a process the UI is no longer looking at.
+    auto current = session_lease();
+    if (!current || current->recoveryID != report.sessionID || current->pid != report.pid) {
+        report.reason = RevalidateReason::Error;
+        report.resolved = 0;
+        report.error = "the held session changed during revalidation";
+        return report;
+    }
+    resolved = std::move(next);
+    return report;
+}
 // ── DebugWatch: find what writes/accesses an address ────────────────────────────────────────────────
 
-bool DebugWatch::start(uint32_t pid, uintptr_t addr, int size, bool on_write, std::string& err) {
-    if (running_.load()) { err = "a watch is already running"; return false; }
-    if (size != 1 && size != 2 && size != 4 && size != 8) size = 4;
-    // Hardware breakpoints require the address aligned to the length; fall back
-    // to a 1-byte watch if it is not aligned.
-    if (addr % (uintptr_t)size != 0) size = 1;
-    pid_ = pid;
-    addr_ = addr;
-    size_ = size;
-    on_write_ = on_write;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        hits_.clear();
-        status_ = "starting...";
-    }
-    stop_ = false;
-    running_ = true;
-    th_ = std::thread([this] { loop(); });
-    return true;
+DebugWatch::~DebugWatch() {
+    try { if (!stop() && controller_) controller_->orphan(); }
+    catch (...) { if (controller_) controller_->orphan(); }
 }
 
-void DebugWatch::stop() {
-    stop_ = true;
-    if (th_.joinable()) th_.join();
-    running_ = false;
+bool DebugWatch::start(const Target& target, uintptr_t addr, int size, bool on_write, std::string& err) {
+    if (!addr || (size != 1 && size != 2 && size != 4 && size != 8) ||
+        addr % static_cast<uintptr_t>(size) || static_cast<size_t>(size) > UINTPTR_MAX - addr) {
+        err = "watch requires a nonzero address aligned to an exact 1/2/4/8-byte width";
+        return false;
+    }
+    std::shared_ptr<DebugController> previous;
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+        if (controller_ && controller_->status().pending()) {
+            err = "a watch or failed debugger cleanup is still owned";
+            return false;
+        }
+        previous = controller_;
+        generation = cancellation_generation_;
+    }
+    for (int attempt = 0; attempt < kAcquireAttempts; ++attempt) {
+        std::string reserveError;
+        auto controller = target.reserve_debugger(reserveError);
+        if (!controller) {
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+            if (cancellation_generation_ == generation) status_ = reserveError;
+            err = reserveError;
+            return false;
+        }
+        bool installed = false;
+        {
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+            // First attempt may replace the previous released controller; a retry
+            // only installs into the slot it just cleared itself.
+            const bool slotFree = attempt == 0 ? controller_ == previous : controller_ == nullptr;
+            if (slotFree && cancellation_generation_ == generation) {
+                controller_ = controller;
+                status_ = "starting...";
+                installed = true;
+            }
+        }
+        if (!installed) {
+            std::string cleanupError;
+            bool released = controller->stop(&cleanupError);
+            if (!released) controller->orphan();
+            err = "watch admission was cancelled or a concurrent start selected another owner";
+            if (!released) err += "; separate reservation recovery retained: " + cleanupError;
+            return false;
+        }
+        std::string startError;
+        const bool started = controller->start_watch({addr, size, on_write}, startError);
+        {
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+            if (controller_ == controller) status_ = started ? "starting..." : startError;
+        }
+        if (started) return true;
+        if (startError.empty()) startError = "the debugger worker rejected the watch before acknowledging";
+        if (!controller->status().retryableAcquire || attempt + 1 >= kAcquireAttempts) {
+            err = startError;
+            return false;
+        }
+        // Acquisition failed on thread churn before any watch was armed. Release
+        // this reservation and take a fresh one; bounded by kAcquireAttempts.
+        {
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+            if (controller_ == controller) controller_.reset();
+        }
+        std::string cleanupError;
+        if (!controller->stop(&cleanupError)) {
+            controller->orphan();
+            err = startError + "; churn retry could not release its reservation: " + cleanupError;
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+            if (cancellation_generation_ == generation) status_ = err;
+            return false;
+        }
+        previous = controller;
+        err = startError;
+    }
+    return false;
+}
+
+bool DebugWatch::stop(std::string* error) {
+    std::shared_ptr<DebugController> controller;
+    {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+        ++cancellation_generation_;
+        controller = controller_;
+        if (!controller) status_ = "stopped";
+    }
+    if (!controller) { if (error) error->clear(); return true; }
+    bool stopped = controller->stop(error);
+    if (stopped) {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+        if (controller_ == controller) status_ = "stopped";
+    }
+    return stopped;
+}
+
+bool DebugWatch::running() const {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+    if (!controller_) return false;
+    auto phase = controller_->status().phase;
+    return phase == DebugPhase::Starting || phase == DebugPhase::Watching;
+}
+
+bool DebugWatch::pending() const {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+    return controller_ && controller_->status().pending();
 }
 
 std::vector<WriteHit> DebugWatch::hits() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return hits_;
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+    return controller_ ? controller_->hits() : std::vector<WriteHit>{};
 }
 
 std::string DebugWatch::status() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return status_;
-}
-
-void DebugWatch::arm_thread(HANDLE th) {
-    if (!th) return;
-    CONTEXT ctx{};
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext(th, &ctx)) return;
-    DWORD64 len;   // encode length: 1->00, 2->01, 8->10, 4->11
-    switch (size_) {
-        case 1: len = 0b00; break;
-        case 2: len = 0b01; break;
-        case 8: len = 0b10; break;
-        default: len = 0b11; break;
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+    if (!controller_) return status_;
+    auto state = controller_->status();
+    if (!state.error.empty()) return state.error;
+    switch (state.phase) {
+        case DebugPhase::Starting: return "starting...";
+        case DebugPhase::Watching: return "watching... change the value in-game to catch the writer";
+        case DebugPhase::Stopped: return "stopped transaction owns the debugger barrier";
+        case DebugPhase::RecoveryPending: return "debugger cleanup pending - retry Stop";
+        case DebugPhase::Released: return state.processExited ? "target exited" : "stopped";
     }
-    DWORD64 rw = on_write_ ? 0b01 : 0b11;   // write-only, or read/write
-    ctx.Dr0 = addr_;
-    DWORD64 dr7 = ctx.Dr7;
-    dr7 |= 1;                       // L0 (local enable for DR0)
-    dr7 &= ~(0xFull << 16);         // clear RW0 + LEN0
-    dr7 |= (rw << 16) | (len << 18);
-    ctx.Dr7 = dr7;
-    ctx.Dr6 = 0;
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    SetThreadContext(th, &ctx);
-}
-
-void DebugWatch::disarm_all() {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te;
-    te.dwSize = sizeof(te);
-    if (Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID != pid_) continue;
-            HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
-            if (!th) continue;
-            CONTEXT ctx{};
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (GetThreadContext(th, &ctx)) {
-                ctx.Dr0 = 0;
-                ctx.Dr7 &= ~(DWORD64)(1 | (0xFull << 16));   // disable DR0
-                ctx.Dr6 = 0;
-                ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                SetThreadContext(th, &ctx);
-            }
-            CloseHandle(th);
-        } while (Thread32Next(snap, &te));
-    }
-    CloseHandle(snap);
-}
-
-void DebugWatch::loop() {
-    if (!DebugActiveProcess(pid_)) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        status_ = "DebugActiveProcess failed (error " + std::to_string(GetLastError()) +
-                  "); run elevated and detach other debuggers";
-        running_ = false;
-        return;
-    }
-    DebugSetProcessKillOnExit(FALSE);   // never take the game down with us
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        status_ = "watching... change the value in-game to catch the writer";
-    }
-
-    bool alive = true;
-    while (alive && !stop_.load()) {
-        DEBUG_EVENT ev;
-        if (!WaitForDebugEvent(&ev, 200)) continue;   // timeout: re-check stop_
-
-        DWORD cont = DBG_CONTINUE;
-        switch (ev.dwDebugEventCode) {
-            case CREATE_PROCESS_DEBUG_EVENT:
-                arm_thread(ev.u.CreateProcessInfo.hThread);
-                if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
-                break;
-            case CREATE_THREAD_DEBUG_EVENT:
-                arm_thread(ev.u.CreateThread.hThread);
-                break;
-            case EXCEPTION_DEBUG_EVENT: {
-                DWORD code = ev.u.Exception.ExceptionRecord.ExceptionCode;
-                if (code == EXCEPTION_SINGLE_STEP) {
-                    HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
-                    if (th) {
-                        CONTEXT ctx{};
-                        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
-                        if (GetThreadContext(th, &ctx) && (ctx.Dr6 & 0xF)) {
-                            uintptr_t rip = (uintptr_t)ctx.Rip;
-                            std::lock_guard<std::mutex> lk(mtx_);
-                            bool found = false;
-                            for (auto& hhit : hits_)
-                                if (hhit.rip == rip) { hhit.count++; found = true; break; }
-                            if (!found && hits_.size() < 256)
-                                hits_.push_back({rip, ev.dwThreadId, 1});
-                        }
-                        ctx.Dr6 = 0;
-                        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                        SetThreadContext(th, &ctx);
-                        CloseHandle(th);
-                    }
-                    cont = DBG_CONTINUE;
-                } else if (code == EXCEPTION_BREAKPOINT) {
-                    cont = DBG_CONTINUE;             // initial loader breakpoint
-                } else {
-                    cont = DBG_EXCEPTION_NOT_HANDLED; // let the app handle its own
-                }
-                break;
-            }
-            case EXIT_PROCESS_DEBUG_EVENT:
-                alive = false;
-                break;
-            default:
-                break;
-        }
-        ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, cont);
-    }
-
-    disarm_all();
-    DebugActiveProcessStop(pid_);
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        status_ = alive ? "stopped" : "target exited";
-    }
-    running_ = false;
+    return "unknown debugger state";
 }
 
 } // namespace hx
