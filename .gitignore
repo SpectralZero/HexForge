@@ -26,3 +26,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 imgui.ini
+
+# ── Vendored third_party ──
+# Small, load-bearing trees are committed (see third_party/VENDORED.md).
+# Large/deferred vendors are fetched on demand by third_party/fetch.ps1.
+/third_party/luau/
+/third_party/reclass/
