@@ -1691,3 +1691,52 @@ engine 569/0; full build exit 0.
 
 Observational rows only (log/toast/layout, modifier hotkeys by hand, structStep
 semantics), plus timer scaling which needs a timer-hook design first.
+
+---
+
+## C.33 V0 vendoring: pinned trees, verified licences, two corrections
+
+Started the third_party spike. Nothing in the product uses a vendored tree yet;
+the default build is unchanged (verified: data suite 2135/0 after restoring
+`HF_VENDOR_SPIKE=OFF`).
+
+### Vendored (unmodified trees, `.git` removed, exact commits)
+
+| Tree | Commit | Licence | Reference for |
+|---|---|---|---|
+| safetyhook | f44cc07 | **BSL-1.0** | resume-address/IP reasoning in the engine hook path |
+| minhook | 1e2fe86 | **BSD-2-Clause** (+HDE notice) | thread enumerate/suspend error handling |
+| slimdetours | 0255fac | **MIT** | relocation engine vs `umf_trampoline_builder.c` |
+| asmjit | c5e044a | **Zlib** | emitter tables for retiring `umf_asm.c` |
+| imgui_club | b083116 | **MIT** | `imgui_memory_editor.h` for the hex tab |
+
+Deferred and git-ignored, fetched by `third_party/fetch.ps1`: luau (`48dedaf`,
+MIT, Phase F) and ReClass.NET (`a02fcb9`, MIT, Phase E reference only).
+
+### Corrections, verified against the actual files
+
+- **XEDParse is LGPL-3.0, not MIT.** Fetched, licence read, removed from the
+  tree. Not pasteable; static use would attach LGPL obligations to an exported
+  trainer.
+- **SafetyHook is BSL-1.0**, not MIT/BSD; `m417z/SlimDetours` 404s, the
+  maintained tree is `KNSoft/KNSoft.SlimDetours`.
+- asmjit's `asmjit/asmjit.h` is an upstream **0-byte** amalgamation placeholder;
+  the real include is `<asmjit/core.h>` + `<asmjit/x86.h>` (needs C++20 for
+  `std::endian`). Recorded so the next person does not "fix" the smoke test.
+
+### Guard rails
+
+`third_party/README.md` forbids editing vendored files and requires citing
+upstream path + commit + licence in any adapted code, and explains why the trees
+stay instead of being deleted after copying (MIT/BSD/Zlib/BSL require the notice
+to travel). `VENDORED.md` carries the licence table and tiers; `PROVENANCE.md`
+records what has actually been taken (nothing yet). `cmake/VendorSpike.cmake`
+behind `-DHF_VENDOR_SPIKE=ON` (default OFF) checks every tree is present with its
+licence at the pinned SHA and compiles two `EXCLUDE_FROM_ALL` OBJECT smoke
+targets; both compile in Debug, and the option is never installed.
+
+### Next
+
+V1: engine-side port, where the three HIGH findings live (thread freezer
+reporting success with nothing suspended, IP relocation only on exact match,
+`umf_trampoline_gc` freezing threads then taking the pool lock). No A3 work.
