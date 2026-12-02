@@ -18,11 +18,6 @@ find_package(Zydis CONFIG REQUIRED)
 find_package(Lua REQUIRED)
 find_package(imgui CONFIG REQUIRED)
 
-# ── Vendored-source verification (off by default, adds no product target) ──
-option(HF_VENDOR_SPIKE "Verify third_party pins/licences and compile header smoke tests" OFF)
-if(HF_VENDOR_SPIKE)
-    include(cmake/VendorSpike.cmake)
-endif()
 
 # ── UMF Runtime (DLL injected into target) ──
 add_library(umf_runtime SHARED

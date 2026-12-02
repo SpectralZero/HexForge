@@ -1740,3 +1740,80 @@ targets; both compile in Debug, and the option is never installed.
 V1: engine-side port, where the three HIGH findings live (thread freezer
 reporting success with nothing suspended, IP relocation only on exact match,
 `umf_trampoline_gc` freezing threads then taking the pool lock). No A3 work.
+
+---
+
+## C.34 V1: the three engine defects fixed in original code; vendored trees removed
+
+V0 put the reference trees on disk. V1 fixed the defects **without copying any of
+them**: the three fixes are ordinary Windows-internals code written against this
+tree's own structures. Nothing in the product links a vendored library, so
+`third_party/`, the CMake spike, and the licence manifests were deleted in the
+same session. There is no third-party code in the repository and no notice
+obligation to carry.
+
+### 1. `umf_freeze_all_threads` reported success it had not achieved
+
+Old behaviour: returned `true` even when it suspended nothing; silently skipped
+`OpenThread`/`SuspendThread` failures; stopped at `UMF_MAX_THREADS` without
+saying so. The caller then patched code with a live thread running.
+
+New behaviour:
+- a thread that exited during enumeration is verified dead with
+  `GetExitCodeThread` and ignored (it cannot execute anything);
+- a live thread that cannot be opened (`ERROR_ACCESS_DENIED`) or suspended
+  increments `failed`;
+- exceeding the thread array sets `truncated`;
+- returns `true` only for a complete freeze; the struct records exactly which
+  threads were suspended so `umf_resume_all_threads` always undoes exactly
+  those increments.
+
+Both callers (batch apply, trampoline GC) now refuse on an incomplete freeze.
+
+### 2. IP rescue skipped mid-instruction threads and ignored failure
+
+Old `relocate_threads_in_prologue` moved RIP only on an exact match against a
+recorded instruction start, and discarded `SetThreadContext`'s result. A thread
+parked mid-instruction resumed into the jump patch.
+
+New: returns `bool`; a thread inside `[t0,t1)` that is not at a recorded
+instruction start has **no safe relocation**, so the hook is refused; a failed
+context write is fatal. The batch marks the hook un-applied and the existing
+phase-3 path rolls back its trampoline.
+
+### 3. `umf_trampoline_gc` freeze-then-lock deadlock
+
+Old: freeze every thread, then acquire `pool->lock`. A thread frozen while
+holding that lock never releases it → the whole process deadlocks.
+
+New: acquire the exclusive lock **before** freezing, so no suspended thread can
+hold it, and the lock is taken outside the freeze window. Incomplete freeze ⇒
+reclaim nothing.
+
+### Tests — `tests/test_hook_races.c` (suite `hook_races`)
+
+| Check | Why it is deterministic |
+|---|---|
+| gc completes while a helper holds `pool->lock` for 250 ms | deadlocks under the old order; 5 s bound |
+| normal apply patches + restores a 5-byte `mov eax,imm32; ret` leaf | positive control proving the harness works |
+| thread parked at target+2 keeps the target unpatched and still returning its value | target built in `VirtualAlloc` memory, so +2 is mid-instruction in every build |
+| freeze suspends a live helper, reports `failed==0`/`truncated==false`, resume restarts it | helper blocks on an event |
+
+Engine suite **588/0** (was 569; +19), `hook_races` 19/0 three consecutive runs,
+full Debug build clean, data suite **2135/0**, controller **402/0**.
+
+### Vendor repos, for the record (not in the tree)
+
+If a future feature genuinely wants one, fetch at these pins, use it, delete it
+again:
+
+- safetyhook `f44cc07` (BSL-1.0)
+- minhook `1e2fe86` (BSD-2-Clause)
+- KNSoft.SlimDetours `0255fac` (MIT)
+- asmjit `c5e044a` (Zlib)
+- ocornut/imgui_club `b083116` (MIT)
+- luau `48dedaf` (MIT), ReClass.NET `a02fcb9` (MIT) — study only
+
+Corrections that outlived the deletion: XEDParse is LGPL-3.0 (was removed for
+that reason), SafetyHook has no suspend-all loop, and asmjit's `asmjit.h` is a
+0-byte placeholder (real includes: `core.h`, `x86.h`).
