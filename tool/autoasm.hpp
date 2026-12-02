@@ -19,7 +19,8 @@
 //   [DISABLE]
 //
 // Everything written outside a cave is captured first, so Disable restores the
-// original bytes exactly and frees the caves — no [DISABLE] body required.
+// original bytes exactly and retires published caves until target exit. No
+// [DISABLE] body is required; ordinary stack/RIP checks cannot prove safe free.
 //
 // Instruction encoding is done by the dependency-free encoder in
 // include/umf/umf_asm.h (unit-tested against Zydis), so this layer only deals
@@ -29,6 +30,7 @@
 #include "backend.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,31 +43,52 @@ struct AsmResult {
     std::vector<std::string> notes;    // symbols/patches, for the UI
 };
 
+inline constexpr size_t kMaxAsmSource = 1u << 20;
+inline constexpr size_t kMaxAsmLines = 65536;
+inline constexpr size_t kMaxAsmAllocBytes = 64u << 20;
+
+struct ScriptAllocation {
+    uintptr_t addr = 0;
+    size_t size = 0;                   // declared writable cave extent
+    size_t span = 0;                   // page-rounded ownership, including padding
+};
+
+struct ScriptPatchState;
+
 // A script that is currently applied; holds everything needed to undo it.
 struct ActiveScript {
     uint32_t pid = 0;                  // ownership: never restore into another process
+    uint64_t sessionID = 0;            // exact held attachment, not merely a reusable PID
+    uint64_t scriptID = 0;             // immutable live owner identity, never serialized
     std::string name;
     std::string source;
     std::vector<std::pair<uintptr_t, std::vector<uint8_t>>> restore;  // game bytes to put back
-    std::vector<uintptr_t> allocs;                                    // caves to free
+    std::vector<ScriptAllocation> allocs;                             // caves to release/retire after undo
     std::vector<std::string> notes;
+    std::shared_ptr<ScriptPatchState> patchState; // durable stopped publication/undo state
 };
 
+// Shared by script, trainer and Disasm patch sources. Includes allocated pages,
+// not just entry-site restores, so another owner cannot patch a soon-freed cave.
+std::string patch_conflict(uintptr_t at, size_t size, const std::vector<ActiveScript>& busy);
+
 // Assemble + apply the [ENABLE] section. On failure, rollback is attempted.
-// If rollback cannot complete, `out` retains the undo state and caves so the
+// If rollback or temporary-cave cleanup cannot complete, `out` retains state so the
 // caller can report the failure and retry Disable instead of losing ownership.
+// A nonempty owning `out` must be disabled before it can be reused.
 // With `dry` = true no existing target bytes are patched: temporary caves are allocated so
 // addresses are realistic, the script is fully assembled and validated, then the
 // caves are released again. Use it for a "Check" button.
 // `active` (optional) is the list of already-applied scripts. If the new script
-// would patch bytes another script already patched, it is refused — otherwise
+// would patch bytes/pages another script owns, it is refused — otherwise
 // disabling them out of order could leave a jump into freed memory.
 bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 ActiveScript& out, AsmResult& res, bool dry = false,
                 const std::vector<ActiveScript>* active = nullptr);
 
-// Restore original bytes (reverse order), then free caves. A failed restore
-// retains the remaining undo records and all caves; return false and retry later.
+// Restore original bytes (reverse order), then release unpublished caves or
+// retire published caves into Target's exact-process lifetime journal. A failed
+// restore retains remaining undo and all caves; return false and retry later.
 bool asm_disable(Target& t, ActiveScript& s, std::string* error = nullptr);
 
 // Assemble a block of plain instruction lines at `at` (no symbols/directives).

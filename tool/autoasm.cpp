@@ -11,12 +11,17 @@
 //   3. emit + write : caves are written first, then the game-code patches, with
 //                     the original bytes captured for an exact revert.
 #include "autoasm.hpp"
+#include "patch_admission.hpp"
 #include "umf/umf_asm.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -54,8 +59,21 @@ std::string strip_comment(const std::string& in) {
 
 bool ident_char(char c) { return isalnum((unsigned char)c) != 0 || c == '_'; }
 
+bool numeric_head(const std::string& s) {
+    return !s.empty() && (isdigit((unsigned char)s.front()) ||
+           std::all_of(s.begin(), s.end(), [](char c) { return isxdigit((unsigned char)c) != 0; }));
+}
+
+// Keep negative constants distinct from addresses until encoding their bits.
+struct Integer {
+    uint64_t magnitude = 0;
+    bool negative = false;
+    uint64_t bits() const { return negative ? 0ull - magnitude : magnitude; }
+    bool operator==(const Integer&) const = default;
+};
+
 // Parse an integer. default_hex picks the base when there is no 0x / h marker.
-bool num_parse(const std::string& in, bool default_hex, uint64_t& out) {
+bool parse_integer(const std::string& in, bool default_hex, Integer& out) {
     std::string s = trim_copy(in);
     if (s.empty()) return false;
     bool neg = false;
@@ -77,9 +95,18 @@ bool num_parse(const std::string& in, bool default_hex, uint64_t& out) {
         else if (isalpha((unsigned char)c)) d = tolower((unsigned char)c) - 'a' + 10;
         else return false;
         if (d >= base) return false;
+        if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) return false;
         v = v * (uint64_t)base + (uint64_t)d;
     }
-    out = neg ? (uint64_t)(0ull - v) : v;
+    if (neg && v > (uint64_t)INT64_MAX + 1) return false;
+    out = {v, neg && v != 0};
+    return true;
+}
+
+bool num_parse(const std::string& in, bool default_hex, uint64_t& out) {
+    Integer v;
+    if (!parse_integer(in, default_hex, v)) return false;
+    out = v.bits();
     return true;
 }
 
@@ -99,37 +126,58 @@ std::string hexs(uint64_t v) {
 
 struct Env {
     Target* t = nullptr;
-    std::unordered_map<std::string, uint64_t> sym;   // lowercase name -> value
+    std::unordered_map<std::string, Integer> sym;   // lowercase name -> value
+    const std::vector<ModuleEntry>* modules = nullptr;
+    std::unordered_set<std::string> fixedOrigins;
 };
 
-bool resolve_token(Env& env, const std::string& tok0, uint64_t& out, std::string& err) {
+bool resolve_module(Env& env, const std::string& name, uint64_t& base, std::string& error) {
+    if (!env.modules) { error = "module expressions require a complete held-session module snapshot"; return false; }
+    const auto wide = widen_u8(name);
+    if (wide.empty()) { error = "invalid module name"; return false; }
+    const ModuleEntry* match = nullptr;
+    for (const auto& module : *env.modules) {
+        if (_wcsicmp(module.name.c_str(), wide.c_str()) != 0 && _wcsicmp(module.path.c_str(), wide.c_str()) != 0) continue;
+        if (match) { error = "ambiguous loaded module name: " + name; return false; }
+        match = &module;
+    }
+    if (!match || !match->base || !match->size || match->size > UINTPTR_MAX - match->base) {
+        error = "module not loaded or invalid: " + name; return false;
+    }
+    base = match->base;
+    return true;
+}
+
+bool resolve_token(Env& env, const std::string& tok0, Integer& out, std::string& err,
+                   bool default_hex) {
     std::string tok = trim_copy(tok0);
     if (tok.empty()) { err = "empty term in address"; return false; }
     if (tok.front() == '"') {                       // "module.exe"
         size_t e = tok.find('"', 1);
-        std::string mod = (e == std::string::npos) ? tok.substr(1) : tok.substr(1, e - 1);
-        uint64_t b = env.t ? (uint64_t)env.t->module_base(widen_u8(mod)) : 0;
-        if (!b) { err = "module not loaded: " + mod; return false; }
-        out = b;
+        if (e != tok.size() - 1 || e == 1) { err = "invalid quoted module name"; return false; }
+        std::string mod = tok.substr(1, e - 1);
+        uint64_t b = 0;
+        if (!resolve_module(env, mod, b, err)) return false;
+        out = {b};
         return true;
     }
     auto it = env.sym.find(lower_copy(tok));
     if (it != env.sym.end()) { out = it->second; return true; }
     if (tok.find('.') != std::string::npos) {       // bare module name
-        uint64_t b = env.t ? (uint64_t)env.t->module_base(widen_u8(tok)) : 0;
-        if (b) { out = b; return true; }
-        err = "module not loaded: " + tok;
-        return false;
+        uint64_t b = 0;
+        if (!resolve_module(env, tok, b, err)) return false;
+        out = {b}; return true;
     }
-    if (num_parse(tok, true, out)) return true;     // addresses are hex by default
-    err = "unknown symbol: " + tok;
+    if (parse_integer(tok, default_hex, out)) return true;
+    err = "unknown symbol or invalid/overflowing integer: " + tok;
     return false;
 }
 
 // Evaluate one term of an address expression: a left-to-right chain of * and /
 // over resolvable tokens, so define(HALF, MAX/2) and BASE*4 work. There is no
 // operator precedence beyond that - keep expressions simple and explicit.
-bool eval_term(Env& env, const std::string& term, uint64_t& out, std::string& err) {
+bool eval_term(Env& env, const std::string& term, Integer& out, std::string& err,
+               bool default_hex) {
     std::vector<std::pair<char, std::string>> parts;   // (operator, token); first op = 0
     char op = 0;
     std::string cur;
@@ -145,16 +193,28 @@ bool eval_term(Env& env, const std::string& term, uint64_t& out, std::string& er
         cur += c;
     }
     parts.push_back({op, cur});
+    if (inq) { err = "unterminated quoted module name"; return false; }
 
-    uint64_t acc = 0;
+    Integer acc;
     for (size_t i = 0; i < parts.size(); ++i) {
-        uint64_t v;
-        if (!resolve_token(env, parts[i].second, v, err)) return false;
+        Integer v;
+        if (!resolve_token(env, parts[i].second, v, err, default_hex)) return false;
         if (i == 0) acc = v;
-        else if (parts[i].first == '*') acc *= v;
         else {
-            if (!v) { err = "division by zero in an address expression"; return false; }
-            acc /= v;
+            bool negative = acc.negative != v.negative;
+            if (parts[i].first == '*') {
+                if (v.magnitude && acc.magnitude > UINT64_MAX / v.magnitude) {
+                    err = "multiplication overflow in expression"; return false;
+                }
+                acc.magnitude *= v.magnitude;
+            } else {
+                if (!v.magnitude) { err = "division by zero in expression"; return false; }
+                acc.magnitude /= v.magnitude;
+            }
+            acc.negative = negative && acc.magnitude != 0;
+            if (acc.negative && acc.magnitude > (uint64_t)INT64_MAX + 1) {
+                err = "negative integer overflow in expression"; return false;
+            }
         }
     }
     out = acc;
@@ -163,30 +223,61 @@ bool eval_term(Env& env, const std::string& term, uint64_t& out, std::string& er
 
 // Resolve "module"+offset-style expressions (top-level + / -, with * and /
 // inside each term).
-bool resolve_expr(Env& env, const std::string& expr, uint64_t& out, std::string& err) {
-    uint64_t acc = 0;
+bool resolve_expr(Env& env, const std::string& expr, Integer& out, std::string& err,
+                  bool default_hex = true, bool allow_negative = false) {
+    Integer acc;
     int sign = 1;
     bool any = false, inq = false;
     std::string cur;
     auto flush = [&]() -> bool {
         std::string tk = trim_copy(cur);
         cur.clear();
-        if (tk.empty()) return true;
-        uint64_t v;
-        if (!eval_term(env, tk, v, err)) return false;
-        acc += (sign > 0) ? v : (uint64_t)(0ull - v);
+        if (tk.empty()) { err = "empty term in expression"; return false; }
+        Integer v;
+        if (!eval_term(env, tk, v, err, default_hex)) return false;
+        if (sign < 0 && v.magnitude) v.negative = !v.negative;
+        if (acc.negative == v.negative) {
+            if (acc.magnitude > UINT64_MAX - v.magnitude) {
+                err = "addition overflow in expression"; return false;
+            }
+            acc.magnitude += v.magnitude;
+        } else if (acc.magnitude >= v.magnitude) {
+            acc.magnitude -= v.magnitude;
+        } else {
+            acc.magnitude = v.magnitude - acc.magnitude;
+            acc.negative = v.negative;
+        }
+        if (!acc.magnitude) acc.negative = false;
+        if (acc.negative && (!allow_negative || acc.magnitude > (uint64_t)INT64_MAX + 1)) {
+            err = allow_negative ? "negative integer overflow in expression" : "address subtraction underflow";
+            return false;
+        }
         any = true;
         return true;
     };
+    bool unary = true;
     for (char c : expr) {
         if (c == '"') { inq = !inq; cur += c; continue; }
         if (!inq && (c == '+' || c == '-')) {
+            std::string term = trim_copy(cur);
+            if (!term.empty() && (term.back() == '*' || term.back() == '/')) {
+                cur += c; // unary sign on a multiplicative term, e.g. 2*-0x10
+                unary = false;
+                continue;
+            }
+            if (unary && trim_copy(cur).empty()) {
+                sign = c == '+' ? 1 : -1;
+                unary = false;
+                continue;
+            }
             if (!flush()) return false;
             sign = (c == '+') ? 1 : -1;
             continue;
         }
+        if (!isspace((unsigned char)c)) unary = false;
         cur += c;
     }
+    if (inq) { err = "unterminated quoted module name"; return false; }
     if (!flush()) return false;
     if (!any) { err = "empty address expression"; return false; }
     out = acc;
@@ -196,18 +287,20 @@ bool resolve_expr(Env& env, const std::string& expr, uint64_t& out, std::string&
 // Replace whole-word symbol references (and "module" literals) with 0x<hex>.
 // Declared-but-not-yet-known labels become `placeholder` so the line can still
 // be sized during the layout passes.
-std::string substitute_syms(Env& env, const std::string& line,
-                            const std::unordered_set<std::string>& labels,
-                            uint64_t placeholder) {
-    std::string out;
+bool substitute_syms(Env& env, const std::string& line,
+                     const std::unordered_set<std::string>& labels,
+                     uint64_t placeholder, std::string& out, std::string& err) {
+    out.clear();
     size_t i = 0;
     while (i < line.size() && !isspace((unsigned char)line[i])) out += line[i++];   // mnemonic
     while (i < line.size()) {
         char c = line[i];
         if (c == '"') {
             size_t e = line.find('"', i + 1);
-            std::string mod = (e == std::string::npos) ? line.substr(i + 1) : line.substr(i + 1, e - i - 1);
-            uint64_t b = env.t ? (uint64_t)env.t->module_base(widen_u8(mod)) : 0;
+            if (e == std::string::npos) { err = "unterminated quoted module name"; return false; }
+            std::string mod = line.substr(i + 1, e - i - 1);
+            uint64_t b = 0;
+            if (!resolve_module(env, mod, b, err)) return false;
             out += "0x" + hexs(b);
             i = (e == std::string::npos) ? line.size() : e + 1;
             continue;
@@ -218,7 +311,15 @@ std::string substitute_syms(Env& env, const std::string& line,
             std::string tok = line.substr(i, j - i);
             std::string key = lower_copy(tok);
             auto it = env.sym.find(key);
-            if (it != env.sym.end()) out += "0x" + hexs(it->second);
+            if (it != env.sym.end()) {
+                bool negative = it->second.negative;
+                size_t prev = out.find_last_not_of(" \t");
+                if (negative && prev != std::string::npos && (out[prev] == '+' || out[prev] == '-')) {
+                    out[prev] = out[prev] == '+' ? '-' : '+';
+                    negative = false;
+                }
+                out += std::string(negative ? "-0x" : "0x") + hexs(it->second.magnitude);
+            }
             else if (labels.count(key)) out += "0x" + hexs(placeholder);
             else out += tok;
             i = j;
@@ -227,7 +328,7 @@ std::string substitute_syms(Env& env, const std::string& line,
         out += c;
         i++;
     }
-    return out;
+    return true;
 }
 
 std::vector<std::string> split_operands(const std::string& rest) {
@@ -246,43 +347,36 @@ std::vector<std::string> split_operands(const std::string& rest) {
 
 // Fold "0x140001000+0x20" into a single number for non-memory operands (the
 // memory-operand parser handles +/- itself).
-std::string fold_arith(const std::string& line) {
+bool fold_arith(const std::string& line, std::string& out, std::string& err) {
     size_t sp = 0;
     while (sp < line.size() && !isspace((unsigned char)line[sp])) sp++;
     std::string mn = line.substr(0, sp);
+    const std::string key = lower_copy(mn);
+    const bool data = key == "db" || key == "dw" || key == "dd" || key == "dq";
     std::string rest = trim_copy(line.substr(sp));
-    if (rest.empty()) return line;
+    if (rest.empty()) { out = line; return true; }
     std::vector<std::string> ops = split_operands(rest);
     for (auto& o : ops) {
         std::string t = trim_copy(o);
-        if (t.find('[') != std::string::npos) continue;
-        if (t.find('+') == std::string::npos && t.find('-') == std::string::npos) continue;
-        uint64_t acc = 0;
-        int sign = 1;
-        bool ok = true, any = false;
-        std::string tok;
-        auto flush = [&]() {
-            std::string s = trim_copy(tok);
-            tok.clear();
-            if (s.empty()) return;
-            uint64_t v;
-            if (!num_parse(s, false, v)) { ok = false; return; }
-            acc += (sign > 0) ? v : (uint64_t)(0ull - v);
-            any = true;
-        };
-        for (char c : t) {
-            if (c == '+' || c == '-') { flush(); if (!ok) break; sign = (c == '+') ? 1 : -1; }
-            else tok += c;
+        if (t.find_first_of("[(") != std::string::npos || t.find_first_of("+-*/") == std::string::npos)
+            continue;
+        Env numeric;
+        Integer v;
+        if (!resolve_expr(numeric, t, v, err, false, true)) {
+            // A space-separated data list is not one expression. Let the
+            // encoder validate every token; do not lose `DQ 0x10 + 1` support.
+            if (data) { err.clear(); continue; }
+            return false;
         }
-        if (ok) flush();
-        if (ok && any) o = "0x" + hexs(acc);
+        o = std::string(v.negative ? "-0x" : "0x") + hexs(v.magnitude);
     }
     std::string res = mn;
     for (size_t k = 0; k < ops.size(); ++k) {
         res += (k ? ", " : " ");
         res += trim_copy(ops[k]);
     }
-    return res;
+    out = std::move(res);
+    return true;
 }
 
 bool is_call_directive(const std::string& line, const char* fn, std::string& inner) {
@@ -290,7 +384,7 @@ bool is_call_directive(const std::string& line, const char* fn, std::string& inn
     std::string pre = std::string(fn) + "(";
     if (lower_copy(t).compare(0, pre.size(), pre) != 0) return false;
     size_t close = t.rfind(')');
-    if (close == std::string::npos || close < pre.size()) return false;
+    if (close == std::string::npos || close < pre.size() || close != t.size() - 1) return false;
     inner = t.substr(pre.size(), close - pre.size());
     return true;
 }
@@ -322,18 +416,6 @@ bool is_ignored_directive(const std::string& line) {
     return false;
 }
 
-// Branch mnemonics whose operand is encoded relative to the instruction.
-bool is_rel_branch(const std::string& mn) {
-    static const char* kB[] = {
-        "jmp","call","jo","jno","jb","jnae","jc","jae","jnb","jnc","je","jz","jne","jnz",
-        "jbe","jna","ja","jnbe","js","jns","jp","jpe","jnp","jpo","jl","jnge","jge","jnl",
-        "jle","jng","jg","jnle",
-    };
-    std::string l = lower_copy(mn);
-    for (const char* b : kB) if (l == b) return true;
-    return false;
-}
-
 // pushad/popad are macros, not instructions: they expand to save/restore of
 // everything a cave could clobber - the x64 volatile integer registers, the
 // flags, and xmm0-5. This is the most common cave pattern; without it any
@@ -355,11 +437,602 @@ const char* const kPopAll[] = {
     "pop r11", "pop r10", "pop r9", "pop r8", "pop rdx", "pop rcx", "pop rax",
 };
 
+bool validate_source(const std::string& src, AsmResult& res) {
+    if (src.size() > kMaxAsmSource) {
+        res.error = "script exceeds the 1 MiB source budget";
+        return false;
+    }
+    if (src.find('\0') != std::string::npos) {
+        res.error = "script contains an embedded NUL";
+        return false;
+    }
+    size_t lines = (size_t)std::count(src.begin(), src.end(), '\n') +
+                   (!src.empty() && src.back() != '\n' ? 1 : 0);
+    if (lines > kMaxAsmLines) {
+        res.error = "script exceeds the 65536-line budget";
+        return false;
+    }
+    return true;
+}
+
+struct SrcLine { int no; std::string text; };
+
+struct ScriptModuleStamp {
+    ModuleEntry module;
+    MEMORY_BASIC_INFORMATION mapping{};
+    std::vector<uint8_t> headers;
+};
+
+struct ScriptAssertion {
+    int line = 0;
+    uintptr_t address = 0;
+    std::vector<uint8_t> expected, observed;
+    std::vector<bool> fixed;
+    std::vector<MEMORY_BASIC_INFORMATION> mappings;
+};
+
+struct ScriptAobBinding {
+    int line = 0;
+    std::string symbol, moduleName;
+    ModuleEntry module;
+    std::vector<uint8_t> bytes, observed;
+    std::vector<bool> fixed;
+    uintptr_t address = 0;
+};
+
+struct ScriptPrerequisites {
+    std::vector<ModuleEntry> modules;
+    std::vector<ScriptModuleStamp> stamps;
+    std::vector<ScriptAssertion> assertions;
+    std::vector<ScriptAobBinding> aobs;
+    std::unordered_set<int> definitions;
+};
+
+bool script_identifier(const std::string& name) {
+    return !name.empty() && (isalpha((unsigned char)name[0]) || name[0] == '_') &&
+        std::all_of(name.begin(), name.end(), ident_char);
+}
+
+bool same_mapping(const MEMORY_BASIC_INFORMATION& a, const MEMORY_BASIC_INFORMATION& b) {
+    return a.BaseAddress == b.BaseAddress && a.AllocationBase == b.AllocationBase &&
+        a.AllocationProtect == b.AllocationProtect && a.RegionSize == b.RegionSize &&
+        a.State == b.State && a.Protect == b.Protect && a.Type == b.Type;
+}
+
+bool readable_mapping(const MEMORY_BASIC_INFORMATION& mapping) {
+    const DWORD access = mapping.Protect & 0xff;
+    return mapping.State == MEM_COMMIT && !(mapping.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+        (access == PAGE_READONLY || access == PAGE_READWRITE || access == PAGE_WRITECOPY ||
+         access == PAGE_EXECUTE_READ || access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY);
+}
+
+bool script_pattern(const std::string& text, std::vector<uint8_t>& bytes, std::vector<bool>& fixed) {
+    bytes.clear(); fixed.clear();
+    for (size_t i = 0; i < text.size();) {
+        while (i < text.size() && isspace((unsigned char)text[i])) ++i;
+        if (i == text.size()) break;
+        const size_t begin = i;
+        while (i < text.size() && !isspace((unsigned char)text[i])) ++i;
+        const auto token = text.substr(begin, i - begin);
+        if (bytes.size() == 4096) return false;
+        if (token == "??" || token == "?") { bytes.push_back(0); fixed.push_back(false); }
+        else {
+            uint64_t value = 0;
+            if (token.size() != 2 || !std::all_of(token.begin(), token.end(), [](char c) { return isxdigit((unsigned char)c) != 0; }) ||
+                !num_parse(token, true, value) || value > 255) return false;
+            bytes.push_back((uint8_t)value); fixed.push_back(true);
+        }
+    }
+    return !bytes.empty() && std::any_of(fixed.begin(), fixed.end(), [](bool bit) { return bit; });
+}
+
+bool capture_module_stamp(const TargetSessionPin& session, const ModuleEntry& module,
+                          ScriptModuleStamp& stamp, std::string& error) {
+    if (!module.base || module.size < sizeof(IMAGE_DOS_HEADER) || module.size > UINTPTR_MAX - module.base ||
+        !session.query(module.base, stamp.mapping) || !readable_mapping(stamp.mapping) ||
+        stamp.mapping.Type != MEM_IMAGE || (uintptr_t)stamp.mapping.AllocationBase != module.base) {
+        error = "module image mapping is incomplete or changed"; return false;
+    }
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (!session.read(module.base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < (LONG)sizeof(dos) || (uint32_t)dos.e_lfanew > (1u << 20) ||
+        (uint32_t)dos.e_lfanew > module.size || sizeof(nt) > module.size - (uint32_t)dos.e_lfanew ||
+        !session.read(module.base + (uint32_t)dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt.FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage != module.size ||
+        !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections > 96) {
+        error = "module PE identity is not a complete supported AMD64 image"; return false;
+    }
+    const size_t extent = (size_t)dos.e_lfanew + sizeof(nt) + nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
+    if (extent > module.size || extent > nt.OptionalHeader.SizeOfHeaders || extent > (1u << 20)) {
+        error = "module header/section extent is invalid"; return false;
+    }
+    stamp.headers.resize(extent);
+    if (!session.read(module.base, stamp.headers.data(), stamp.headers.size()) ||
+        std::memcmp(stamp.headers.data(), &dos, sizeof(dos)) != 0 ||
+        std::memcmp(stamp.headers.data() + dos.e_lfanew, &nt, sizeof(nt)) != 0) {
+        error = "module headers changed or could not be read completely"; return false;
+    }
+    stamp.module = module;
+    return true;
+}
+
+bool assertion_snapshot(const TargetSessionPin& session, ScriptAssertion& assertion, std::string& error) {
+    if (!assertion.address || assertion.expected.size() > UINTPTR_MAX - assertion.address) {
+        error = "assertion address range overflows"; return false;
+    }
+    uintptr_t cursor = assertion.address;
+    const uintptr_t end = cursor + assertion.expected.size();
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION mapping{};
+        if (!session.query(cursor, mapping) || !readable_mapping(mapping) || !mapping.RegionSize ||
+            (uintptr_t)mapping.BaseAddress > cursor || mapping.RegionSize > UINTPTR_MAX - (uintptr_t)mapping.BaseAddress ||
+            (uintptr_t)mapping.BaseAddress + mapping.RegionSize <= cursor) {
+            error = "assertion spans an unreadable or incomplete mapping"; return false;
+        }
+        assertion.mappings.push_back(mapping);
+        cursor = std::min(end, (uintptr_t)mapping.BaseAddress + mapping.RegionSize);
+    }
+    assertion.observed.resize(assertion.expected.size());
+    if (!session.read(assertion.address, assertion.observed.data(), assertion.observed.size())) {
+        error = "assertion read was incomplete"; return false;
+    }
+    for (size_t i = 0; i < assertion.expected.size(); ++i)
+        if (assertion.fixed[i] && assertion.expected[i] != assertion.observed[i]) {
+            error = "assertion bytes do not match the held target"; return false;
+        }
+    return true;
+}
+
+bool scan_script_module(const TargetSessionPin& session, ScriptAobBinding& binding, std::string& error) {
+    constexpr size_t chunk = 64u << 10;
+    if (!binding.module.base || !binding.module.size || binding.module.size > (512u << 20) ||
+        binding.module.size > UINTPTR_MAX - binding.module.base) {
+        error = "AOB module is invalid or exceeds the 512 MiB scan budget"; return false;
+    }
+    std::vector<uint8_t> block, carry;
+    block.reserve(chunk + binding.bytes.size());
+    carry.reserve(binding.bytes.size());
+    const uintptr_t end = binding.module.base + binding.module.size;
+    uintptr_t cursor = binding.module.base;
+    binding.address = 0;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION mapping{};
+        if (!session.query(cursor, mapping) || !mapping.RegionSize || (uintptr_t)mapping.BaseAddress > cursor ||
+            mapping.RegionSize > UINTPTR_MAX - (uintptr_t)mapping.BaseAddress ||
+            (uintptr_t)mapping.BaseAddress + mapping.RegionSize <= cursor ||
+            (uintptr_t)mapping.AllocationBase != binding.module.base || mapping.Type != MEM_IMAGE) {
+            error = "AOB module mapping changed or could not be enumerated completely"; return false;
+        }
+        const uintptr_t mappingEnd = std::min(end, (uintptr_t)mapping.BaseAddress + mapping.RegionSize);
+        if (mapping.State != MEM_COMMIT) { carry.clear(); cursor = mappingEnd; continue; }
+        if (!readable_mapping(mapping)) { error = "AOB module includes an unreadable committed range"; return false; }
+        while (cursor < mappingEnd) {
+            const size_t count = (size_t)std::min<uintptr_t>(chunk, mappingEnd - cursor);
+            block.assign(carry.begin(), carry.end());
+            const size_t prefix = block.size();
+            block.resize(prefix + count);
+            if (!session.read(cursor, block.data() + prefix, count)) { error = "AOB module read was incomplete"; return false; }
+            for (size_t i = 0; i + binding.bytes.size() <= block.size(); ++i) {
+                bool matches = true;
+                for (size_t j = 0; j < binding.bytes.size(); ++j)
+                    if (binding.fixed[j] && block[i + j] != binding.bytes[j]) { matches = false; break; }
+                if (!matches) continue;
+                if (binding.address) { error = "AOB is ambiguous inside the requested module"; return false; }
+                binding.address = cursor - prefix + i;
+                binding.observed.assign(block.begin() + i, block.begin() + i + binding.bytes.size());
+            }
+            const size_t overlap = std::min(binding.bytes.size() - 1, block.size());
+            carry.assign(block.end() - overlap, block.end());
+            cursor += count;
+        }
+        MEMORY_BASIC_INFORMATION after{};
+        if (!session.query((uintptr_t)mapping.BaseAddress, after) || !same_mapping(mapping, after)) {
+            error = "AOB module mapping refreshed during scanning"; return false;
+        }
+    }
+    if (!binding.address) { error = "AOB was not found in the requested module"; return false; }
+    return true;
+}
+
+bool script_prerequisites(const TargetSessionPin& session, const std::vector<SrcLine>& lines,
+                          Env& env, ScriptPrerequisites& prerequisites, AsmResult& result) {
+    if (!session.modules(prerequisites.modules)) {
+        result.error = "could not capture a complete held-session module snapshot"; return false;
+    }
+    env.modules = &prerequisites.modules;
+    std::unordered_map<std::string, std::string> declarations;
+    auto declare = [&](const std::string& name, const char* role, int line) {
+        const auto key = lower_copy(name);
+        if (!script_identifier(name) || declarations.contains(key)) {
+            result.error = "invalid or duplicate script symbol: " + name; result.line = line; return false;
+        }
+        declarations.emplace(key, role);
+        return true;
+    };
+    for (const auto& line : lines) {
+        std::string inner;
+        for (const char* directive : {"assert", "aobscanmodule", "define", "alloc", "label"}) {
+            const auto prefix = std::string(directive) + "(";
+            if (lower_copy(line.text).starts_with(prefix) && !is_call_directive(line.text, directive, inner)) {
+                result.error = "malformed directive: " + std::string(directive); result.line = line.no; return false;
+            }
+        }
+        for (const char* directive : {"globalalloc", "fullaccess", "aobscan", "loadlibrary", "createthread"})
+            if (is_call_directive(line.text, directive, inner)) {
+                result.error = "unsupported directive: " + std::string(directive); result.line = line.no; return false;
+            }
+        for (const char* directive : {"alloc", "define", "aobscanmodule"})
+            if (is_call_directive(line.text, directive, inner)) {
+                auto args = split_args(inner);
+                if (args.empty() || !declare(args[0], directive, line.no)) return false;
+            }
+        if (is_call_directive(line.text, "label", inner))
+            for (const auto& name : split_args(inner)) if (!declare(name, "label", line.no)) return false;
+    }
+    for (const auto& line : lines) {
+        for (size_t cursor = 0; cursor < line.text.size();) {
+            const auto quote = line.text.find('"', cursor);
+            if (quote == std::string::npos) break;
+            const auto close = line.text.find('"', quote + 1);
+            uint64_t base = 0;
+            if (close == std::string::npos || !resolve_module(env, line.text.substr(quote + 1, close - quote - 1), base, result.error)) {
+                if (result.error.empty()) result.error = "unterminated module literal";
+                result.line = line.no; return false;
+            }
+            if (std::none_of(prerequisites.stamps.begin(), prerequisites.stamps.end(), [&](const auto& stamp) { return stamp.module.base == base; })) {
+                const auto module = std::find_if(prerequisites.modules.begin(), prerequisites.modules.end(), [&](const auto& entry) { return entry.base == base; });
+                ScriptModuleStamp stamp;
+                if (!capture_module_stamp(session, *module, stamp, result.error)) { result.line = line.no; return false; }
+                prerequisites.stamps.push_back(std::move(stamp));
+            }
+            cursor = close + 1;
+        }
+    }
+    auto resolveDefinitions = [&]() {
+    for (size_t pass = 0; pass < 8; ++pass) {
+        bool progress = false;
+        for (const auto& line : lines) {
+            std::string inner;
+            if (!is_call_directive(line.text, "define", inner) || prerequisites.definitions.contains(line.no)) continue;
+            auto args = split_args(inner);
+            if (args.size() != 2) { result.error = "usage: define(name, value)"; result.line = line.no; return false; }
+            Integer value;
+            std::string error;
+            if (!resolve_expr(env, args[1], value, error, true, true)) continue;
+            env.sym[lower_copy(args[0])] = value;
+            env.fixedOrigins.insert(lower_copy(args[0]));
+            prerequisites.definitions.insert(line.no);
+            progress = true;
+        }
+        if (!progress) break;
+    }
+    return true;
+    };
+    if (!resolveDefinitions()) return false;
+    for (const auto& line : lines) {
+        std::string inner;
+        if (!is_call_directive(line.text, "aobscanmodule", inner)) continue;
+        const auto args = split_args(inner);
+        if (args.size() != 3 || args[1].empty()) { result.error = "usage: aobscanmodule(symbol, module, bytes)"; result.line = line.no; return false; }
+        ScriptAobBinding binding;
+        binding.line = line.no; binding.symbol = lower_copy(args[0]); binding.moduleName = args[1];
+        if (binding.moduleName.front() == '"') {
+            if (binding.moduleName.size() < 3 || binding.moduleName.back() != '"') {
+                result.error = "invalid AOB module name"; result.line = line.no; return false;
+            }
+            binding.moduleName = binding.moduleName.substr(1, binding.moduleName.size() - 2);
+        }
+        uint64_t base = 0;
+        if (!resolve_module(env, binding.moduleName, base, result.error) || !script_pattern(args[2], binding.bytes, binding.fixed)) {
+            if (result.error.empty()) result.error = "AOB must contain 1..4096 complete byte/wildcard tokens and a fixed byte";
+            result.line = line.no; return false;
+        }
+        binding.module = *std::find_if(prerequisites.modules.begin(), prerequisites.modules.end(), [&](const auto& entry) { return entry.base == base; });
+        if (std::none_of(prerequisites.stamps.begin(), prerequisites.stamps.end(), [&](const auto& stamp) { return stamp.module.base == base; })) {
+            ScriptModuleStamp stamp;
+            if (!capture_module_stamp(session, binding.module, stamp, result.error)) { result.line = line.no; return false; }
+            prerequisites.stamps.push_back(std::move(stamp));
+        }
+        if (!scan_script_module(session, binding, result.error)) { result.line = line.no; return false; }
+        env.sym[binding.symbol] = {binding.address};
+        env.fixedOrigins.insert(binding.symbol);
+        prerequisites.aobs.push_back(std::move(binding));
+    }
+    if (!resolveDefinitions()) return false;
+    // Assertions are evaluated only after every fixed module/AOB/define binding,
+    // but before any runtime cave address can exist.
+    for (const auto& line : lines) {
+        std::string inner;
+        if (!is_call_directive(line.text, "assert", inner)) continue;
+        const auto args = split_args(inner);
+        ScriptAssertion assertion;
+        assertion.line = line.no;
+        Integer address;
+        if (args.size() != 2 || !resolve_expr(env, args[0], address, result.error) ||
+            !script_pattern(args[1], assertion.expected, assertion.fixed)) {
+            if (result.error.empty()) result.error = "usage: assert(fixedAddress, 1..4096 expected byte/wildcard tokens)";
+            result.line = line.no; return false;
+        }
+        assertion.address = address.magnitude;
+        if (!assertion_snapshot(session, assertion, result.error)) { result.line = line.no; return false; }
+        prerequisites.assertions.push_back(std::move(assertion));
+    }
+    return true;
+}
+
+bool recheck_script_prerequisites(const TargetSessionPin& session, const ScriptPrerequisites& prerequisites,
+                                 std::string& error) {
+    std::vector<ModuleEntry> modules;
+    if (!session.modules(modules)) { error = "module snapshot is no longer complete"; return false; }
+    for (const auto& stamp : prerequisites.stamps) {
+        const auto found = std::find_if(modules.begin(), modules.end(), [&](const auto& module) {
+            return module.base == stamp.module.base && module.size == stamp.module.size &&
+                _wcsicmp(module.name.c_str(), stamp.module.name.c_str()) == 0 &&
+                _wcsicmp(module.path.c_str(), stamp.module.path.c_str()) == 0;
+        });
+        MEMORY_BASIC_INFORMATION mapping{};
+        std::vector<uint8_t> bytes(stamp.headers.size());
+        if (found == modules.end() || !session.query(stamp.module.base, mapping) || !same_mapping(mapping, stamp.mapping) ||
+            !session.read(stamp.module.base, bytes.data(), bytes.size()) || bytes != stamp.headers) {
+            error = "bound module image, headers or mapping changed before publication"; return false;
+        }
+    }
+    for (const auto& assertion : prerequisites.assertions) {
+        for (const auto& expected : assertion.mappings) {
+            MEMORY_BASIC_INFORMATION mapping{};
+            if (!session.query((uintptr_t)expected.BaseAddress, mapping) || !same_mapping(mapping, expected)) {
+                error = "assertion mapping changed before publication"; return false;
+            }
+        }
+        std::vector<uint8_t> bytes(assertion.observed.size());
+        if (!session.read(assertion.address, bytes.data(), bytes.size()) || bytes != assertion.observed) {
+            error = "assertion snapshot changed before publication (line " + std::to_string(assertion.line) + ")"; return false;
+        }
+    }
+    for (const auto& expected : prerequisites.aobs) {
+        auto current = expected;
+        if (!scan_script_module(session, current, error) || current.address != expected.address || current.observed != expected.observed) {
+            if (error.empty()) error = "module AOB identity changed before publication";
+            return false;
+        }
+    }
+    return true;
+}
+
+PatchAdmissionMapping admission_mapping(const MEMORY_BASIC_INFORMATION& mapping) {
+    return {(uintptr_t)mapping.BaseAddress, mapping.RegionSize, (uintptr_t)mapping.AllocationBase,
+            mapping.AllocationProtect, mapping.Protect, mapping.State, mapping.Type};
+}
+
+struct ScriptAdmissionContext {
+    TargetSessionPin session;
+    TargetArchitecture architecture = TargetArchitecture::Unknown;
+    std::vector<ScriptAllocation> caves;
+};
+
+PatchAdmissionSource script_admission_source(const std::shared_ptr<ScriptAdmissionContext>& context) {
+    PatchAdmissionSource source;
+    source.owner = context;
+    source.session = [](void* opaque, PatchAdmissionSession& output) noexcept {
+        try {
+            const auto& context = *static_cast<ScriptAdmissionContext*>(opaque);
+            output = {context.session.pid(), context.session.identity(), context.session.liveness() == TargetLife::Running,
+                context.architecture == TargetArchitecture::X64 ? PatchAdmissionArchitecture::X64 : PatchAdmissionArchitecture::Unknown};
+            return output.running;
+        } catch (...) { return false; }
+    };
+    source.modules = [](void* opaque, size_t cap, std::vector<PatchAdmissionModule>& output) {
+        const auto& context = *static_cast<ScriptAdmissionContext*>(opaque);
+        std::vector<ModuleEntry> modules;
+        if (!context.session.modules(modules, nullptr, cap)) return false;
+        std::vector<PatchAdmissionModule> staged;
+        staged.reserve(modules.size());
+        for (const auto& module : modules) staged.push_back({module.base, module.size});
+        output = std::move(staged);
+        return true;
+    };
+    source.query = [](void* opaque, uintptr_t address, PatchAdmissionMapping& output) noexcept {
+        try {
+            MEMORY_BASIC_INFORMATION mapping{};
+            if (!static_cast<ScriptAdmissionContext*>(opaque)->session.query(address, mapping)) return false;
+            output = admission_mapping(mapping);
+            return true;
+        } catch (...) { return false; }
+    };
+    source.read = [](void* opaque, uintptr_t address, void* output, size_t size, size_t& actual) noexcept {
+        actual = 0;
+        try {
+            if (!static_cast<ScriptAdmissionContext*>(opaque)->session.read(address, output, size)) return false;
+            actual = size; return true;
+        } catch (...) { return false; }
+    };
+    source.validate_cave = [](void* opaque, const PatchAdmissionSession& identity, const PatchAdmissionCave& cave,
+                              PatchAdmissionCaveRequirement requirement) noexcept {
+        try {
+            const auto& context = *static_cast<ScriptAdmissionContext*>(opaque);
+            if (identity.pid != context.session.pid() || identity.id != context.session.identity() ||
+                context.session.liveness() != TargetLife::Running) return false;
+            const auto declared = std::find_if(context.caves.begin(), context.caves.end(), [&](const auto& allocation) {
+                return allocation.addr == cave.address && allocation.span == cave.span;
+            });
+            if (declared == context.caves.end() || !declared->size) return false;
+            for (const auto& allocation : context.session.exec_allocations()) {
+                if (allocation.addr != cave.address || allocation.span != cave.span || allocation.size != declared->size ||
+                    allocation.sessionID != identity.id) continue;
+                return requirement == PatchAdmissionCaveRequirement::OwnedUnpublished
+                    ? allocation.life == ExecAllocationLife::Unpublished
+                    : allocation.life != ExecAllocationLife::Unpublished;
+            }
+            return false;
+        } catch (...) { return false; }
+    };
+    return source;
+}
+
+struct ScriptPreparedPatch {
+    int line = 0;
+    uintptr_t address = 0;
+    std::vector<uint8_t> original, replacement;
+    std::shared_ptr<const PatchAdmissionCertificate> certificate;
+    bool attempted = false;
+};
+
+struct ScriptPreparedCave {
+    ScriptAllocation allocation;
+    std::vector<uint8_t> bytes;
+    size_t codeSize = 0;
+};
+
+bool relative_target(uintptr_t instruction, size_t length, const uint8_t* displacement, uintptr_t& target) {
+    int32_t offset = 0;
+    std::memcpy(&offset, displacement, sizeof(offset));
+    if (instruction > UINTPTR_MAX - length) return false;
+    const uintptr_t after = instruction + length;
+    const uint64_t magnitude = offset < 0 ? uint64_t(0) - (uint64_t)(int64_t)offset : (uint64_t)offset;
+    if (offset < 0) { if (magnitude > after) return false; target = after - magnitude; }
+    else { if (magnitude > UINTPTR_MAX - after) return false; target = after + magnitude; }
+    return true;
+}
+
+bool verify_leaf_cave(const ScriptPreparedCave& cave, uintptr_t returnAddress, std::string& error) {
+    uintptr_t target = 0;
+    if (cave.codeSize == 10 && cave.bytes[0] == 0xb8 && cave.bytes[5] == 0xe9 &&
+        relative_target(cave.allocation.addr + 5, 5, cave.bytes.data() + 6, target) && target == returnAddress) return true;
+    error = "unsupported cave: only a verified stack-unchanged leaf body and exact continuation are admitted";
+    return false;
+}
+
 } // namespace
+
+struct ScriptPatchState {
+    TargetSessionPin session;
+    PatchAdmissionSource source;
+    ScriptPrerequisites prerequisites;
+    std::vector<ScriptPreparedPatch> patches;
+    std::vector<ScriptPreparedCave> caves;
+    std::vector<uint8_t> scratch;
+    std::string identitySource;
+    uint64_t scriptID = 0;
+    std::weak_ptr<DebugController> controller;
+    std::mutex operation;
+    bool applied = false;
+    bool memoryAttempted = false;
+};
+
+namespace {
+std::atomic<uint64_t> nextScriptID{1};
+
+PatchAdmissionStoppedView script_stopped_view(const ScriptPatchState& state, const std::vector<DebugThreadView>& threads) {
+    PatchAdmissionStoppedView stopped;
+    stopped.sessionOwner = state.source.owner;
+    stopped.pid = state.session.pid();
+    stopped.sessionID = state.session.identity();
+    stopped.complete = !threads.empty() && threads.size() <= patch_admission_limits::max_threads &&
+        std::all_of(threads.begin(), threads.end(), [](const auto& thread) {
+            return thread.tid && (thread.context.ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL &&
+                thread.context.Rip && thread.context.Rip < (uintptr_t(1) << 47);
+        });
+    if (!stopped.complete) return stopped;
+    stopped.threads.reserve(threads.size());
+    for (const auto& thread : threads) stopped.threads.push_back({thread.tid, (uintptr_t)thread.context.Rip,
+        (thread.context.ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL && thread.context.Rip != 0});
+    return stopped;
+}
+
+bool patch_metadata_unchanged(ScriptPatchState& state, const ScriptPreparedPatch& patch, std::string& error) {
+    const auto& evidence = patch.certificate->data();
+    for (const auto& expected : evidence.imageMappings) {
+        MEMORY_BASIC_INFORMATION mapping{};
+        if (!state.session.query(expected.base, mapping) || admission_mapping(mapping) != expected) {
+            error = "owned patch image mapping changed; byte undo refused"; return false;
+        }
+    }
+    auto unchanged = [&](uintptr_t address, std::span<const uint8_t> expected) {
+        state.scratch.resize(expected.size());
+        return state.session.read(address, state.scratch.data(), state.scratch.size()) &&
+            std::equal(expected.begin(), expected.end(), state.scratch.begin());
+    };
+    if (!unchanged(evidence.pe.module.base, evidence.headers) ||
+        !unchanged(evidence.pe.module.base + evidence.pe.pdataRva, evidence.pdata) ||
+        !unchanged(evidence.pe.module.base + evidence.functionIdentity.unwindRva, evidence.leafUnwind)) {
+        error = "owned patch PE identity or function provenance changed; byte undo refused"; return false;
+    }
+    uint8_t continuation = 0;
+    if (!state.session.read(patch.address + 5, &continuation, 1) || continuation != 0xc3) {
+        error = "owned patch continuation changed; byte undo refused"; return false;
+    }
+    return true;
+}
+
+DebugWorkResult restore_script_state(const std::shared_ptr<ScriptPatchState>& state,
+                                    const std::vector<DebugThreadView>& threads, std::string& error) {
+    if (!script_stopped_view(*state, threads).complete) { error = "complete stopped thread evidence is unavailable"; return DebugWorkResult::RecoveryPending; }
+    std::string cleanup;
+    bool complete = state->session.retry_write_cleanup(&cleanup);
+    if (!complete && error.empty()) error = cleanup;
+    for (auto iterator = state->patches.rbegin(); iterator != state->patches.rend(); ++iterator) {
+        auto& patch = *iterator;
+        if (!patch.attempted) continue;
+        std::string failure;
+        if (std::any_of(threads.begin(), threads.end(), [&](const auto& thread) {
+            return thread.context.Rip > patch.address && thread.context.Rip < patch.address + 5;
+        })) {
+            complete = false; if (error.empty()) error = "stopped RIP is inside an owned patch instruction; byte undo retained"; continue;
+        }
+        if (!patch_metadata_unchanged(*state, patch, failure)) {
+            complete = false; if (error.empty()) error = std::move(failure); continue;
+        }
+        state->scratch.resize(patch.original.size());
+        if (!state->session.read(patch.address, state->scratch.data(), state->scratch.size())) {
+            complete = false; if (error.empty()) error = "owned patch readback failed; byte undo retained"; continue;
+        }
+        bool ownedBytes = true;
+        for (size_t i = 0; i < state->scratch.size(); ++i)
+            if (state->scratch[i] != patch.original[i] && state->scratch[i] != patch.replacement[i]) ownedBytes = false;
+        if (!ownedBytes) {
+            complete = false; if (error.empty()) error = "patch contains another writer's bytes; stale undo refused"; continue;
+        }
+        if (state->scratch != patch.original) state->session.write(patch.address, patch.original.data(), patch.original.size());
+        const bool clean = state->session.retry_write_cleanup(&failure);
+        state->scratch.resize(patch.original.size());
+        const bool restored = state->session.read(patch.address, state->scratch.data(), state->scratch.size()) && state->scratch == patch.original;
+        if (clean && restored) patch.attempted = false;
+        else { complete = false; if (error.empty()) error = failure.empty() ? "original patch bytes are not verified; stop retained" : std::move(failure); }
+    }
+    if (!state->session.retry_write_cleanup(&cleanup)) { complete = false; if (error.empty()) error = cleanup; }
+    if (std::any_of(state->patches.begin(), state->patches.end(), [](const auto& patch) { return patch.attempted; })) complete = false;
+    if (complete) state->applied = false;
+    return complete ? DebugWorkResult::Complete : DebugWorkResult::RecoveryPending;
+}
+} // namespace
+
+std::string patch_conflict(uintptr_t at, size_t size, const std::vector<ActiveScript>& busy) {
+    if (!at || !size || size > UINTPTR_MAX - at) return "invalid patch range";
+    for (const auto& owner : busy) {
+        for (const auto& r : owner.restore) {
+            if (!r.first || r.second.empty() || r.second.size() > UINTPTR_MAX - r.first)
+                return "invalid active patch range";
+            if (at < r.first + r.second.size() && r.first < at + size)
+                return "address is already patched by '" + owner.name + "'; disable it first";
+        }
+        for (const auto& a : owner.allocs) {
+            if (!a.addr || !a.size || a.span < a.size || a.span > UINTPTR_MAX - a.addr)
+                return "invalid active allocation range";
+            if (at < a.addr + a.span && a.addr < at + size)
+                return "address is already patched/allocated by '" + owner.name + "'; disable it first";
+        }
+    }
+    return {};
+}
 
 bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, AsmResult& res) {
     res = AsmResult{};
     out.clear();
+    if (!validate_source(src, res)) return false;
+    std::vector<uint8_t> encoded;
     std::string cur;
     std::vector<std::string> raw;
     for (char c : src) { if (c == '\n') { raw.push_back(cur); cur.clear(); } else cur += c; }
@@ -376,10 +1049,16 @@ bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, 
             res.line = (int)i + 1;
             return false;
         }
-        out.insert(out.end(), buf, buf + n);
+        if (n > UINTPTR_MAX - rip) {
+            res.error = "instruction address overflow";
+            res.line = (int)i + 1;
+            return false;
+        }
+        encoded.insert(encoded.end(), buf, buf + n);
         rip += n;
     }
-    if (out.empty()) { res.error = "nothing to assemble"; return false; }
+    if (encoded.empty()) { res.error = "nothing to assemble"; return false; }
+    out = std::move(encoded);
     res.ok = true;
     return true;
 }
@@ -387,11 +1066,49 @@ bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, 
 bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 ActiveScript& out, AsmResult& res, bool dry,
                 const std::vector<ActiveScript>* active) {
+    struct AsmDiag {
+        const AsmResult& result;
+        ~AsmDiag() {
+            if (result.ok || GetEnvironmentVariableW(L"HX_ASM_DIAG", nullptr, 0) == 0) return;
+            fprintf(stderr, "[asm-diag] %s (line %d)\n", result.error.c_str(), result.line);
+        }
+    } asmDiag{res};
     res = AsmResult{};
-    if (!t.attached()) { res.error = "attach to a target process first"; return false; }
+    if (!out.restore.empty() || !out.allocs.empty()) {
+        res.error = "output still owns patches or caves; Disable it before reusing it";
+        return false;
+    }
+    out = ActiveScript{};
+    auto session = t.pin_session();
+    if (!session) { res.error = "attach to a target process first"; return false; }
+    std::string architectureError;
+    if (t.architecture(&architectureError) != TargetArchitecture::X64) {
+        res.error = architectureError.empty() ? "script patches require a confirmed x64 target" : architectureError;
+        return false;
+    }
+    if (!validate_source(src, res)) return false;
+
+    ActiveScript act;
+    act.pid = session.pid();
+    act.sessionID = session.identity();
+    auto fail_cleanup = [&]() -> bool {
+        std::string error;
+        if (asm_disable(t, act, &error)) return true;
+        res.error += (res.error.empty() ? "" : "; ") + std::string("cleanup incomplete: ") + error;
+        out = std::move(act);
+        return false;
+    };
+
+    try {
+
+    ActiveScript lifetimeOwner;
+    lifetimeOwner.name = "target executable lifetime ownership";
+    for (const auto& cave : t.exec_allocations())
+        lifetimeOwner.allocs.push_back({cave.addr, cave.size, cave.span});
+    std::vector<ActiveScript> lifetimeBusy;
+    if (!lifetimeOwner.allocs.empty()) lifetimeBusy.push_back(std::move(lifetimeOwner));
 
     // ── collect the [ENABLE] lines (default to the whole text) ──
-    struct SrcLine { int no; std::string text; };
     std::vector<SrcLine> lines;
     {
         std::vector<std::string> raw;
@@ -410,12 +1127,24 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             // expand the pushad/popad macros in place, keeping the source line
             // number so any error still points at the macro the user wrote
             if (ls == "pushad" || ls == "pushaq") {
+                if (lines.size() > kMaxAsmLines - std::size(kPushAll)) {
+                    res.error = "expanded script exceeds the 65536-line budget";
+                    res.line = (int)i + 1; return false;
+                }
                 for (const char* e : kPushAll) lines.push_back({(int)i + 1, e});
                 continue;
             }
             if (ls == "popad" || ls == "popaq") {
+                if (lines.size() > kMaxAsmLines - std::size(kPopAll)) {
+                    res.error = "expanded script exceeds the 65536-line budget";
+                    res.line = (int)i + 1; return false;
+                }
                 for (const char* e : kPopAll) lines.push_back({(int)i + 1, e});
                 continue;
+            }
+            if (lines.size() == kMaxAsmLines) {
+                res.error = "expanded script exceeds the 65536-line budget";
+                res.line = (int)i + 1; return false;
             }
             lines.push_back({(int)i + 1, s});
         }
@@ -423,22 +1152,61 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
     if (lines.empty()) { res.error = "nothing to assemble (the [ENABLE] section is empty)"; return false; }
 
     Env env{&t, {}};
-    ActiveScript act;
-    act.pid = t.pid();
+    ScriptPrerequisites prerequisites;
+    if (!script_prerequisites(session, lines, env, prerequisites, res)) return false;
     act.name = name;
     act.source = src;
-    std::vector<std::pair<uintptr_t, size_t>> caves;
+    act.allocs.reserve(lines.size()); // ownership insertion cannot throw after allocation
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const size_t page = si.dwPageSize;
 
-    auto fail_cleanup = [&]() {
-        for (uintptr_t a : act.allocs) t.free_exec(a);
-        act.allocs.clear();
-    };
+    // ── parse/resolve, then allocate, then write ──
+    // Layout never touches the target's address space. During the first pass a
+    // cave symbol resolves to a plausible placeholder, so every patch span is
+    // known before any cave is reserved; ownership is checked on that layout, and
+    // only then are caves allocated and the layout rebuilt with real addresses.
+    // All admitted instruction forms are fixed-size, so the rebuilt spans must be
+    // identical — a difference is refused rather than patched.
+    struct Item { int no; uint64_t addr; std::vector<uint8_t> bytes; int cave; };
+    struct Seg { int no; uint64_t addr; std::vector<uint8_t> bytes; int cave; std::vector<uint8_t> orig; };
+    struct PendingCave { std::string key; uint64_t size; size_t span; uint64_t nearHint; int line; };
+    const Env resolvedEnv = env;
+    std::vector<PendingCave> pendingCaves;
+    struct ResolvedSpan { uint64_t addr; size_t size; int cave; };
+    std::vector<ResolvedSpan> resolvedSpans;
+    // Placeholder base: the first resolvable numeric/module origin, so rel32
+    // distances stay in range while laying out. Pure-cave scripts fall back to a
+    // small page-aligned address because all of their references are relative.
+    uint64_t placeholderBase = 0;
+    for (const auto& L : lines) {
+        if (L.text.size() < 2 || L.text.back() != ':') continue;
+        std::string head = trim_copy(L.text.substr(0, L.text.size() - 1));
+        if (head.empty()) continue;
+        bool ident_only = true;
+        for (char c : head) if (!ident_char(c)) { ident_only = false; break; }
+        if (ident_only && !numeric_head(head)) continue;
+        Integer value;
+        std::string error;
+        if (resolve_expr(env, head, value, error) && !value.negative) { placeholderBase = value.magnitude; break; }
+    }
+    if (!placeholderBase) placeholderBase = 0x10000;
+
+    std::vector<Item> items;
+    std::vector<Seg> segs;
+    for (int phase = 0; phase < 2; ++phase) {
+    env = resolvedEnv;
+    act.notes.clear();
+    items.clear();
+    segs.clear();
 
     // ── 1. directives ──
     std::unordered_set<std::string> labels;
+    size_t reserved = 0;
+    size_t nextCave = 0;
     for (auto& L : lines) {
         std::string inner;
-        for (const char* directive : { "assert", "globalalloc", "fullaccess", "aobscanmodule", "loadlibrary", "createthread" }) {
+        for (const char* directive : { "globalalloc", "fullaccess", "aobscan", "loadlibrary", "createthread" }) {
             if (is_call_directive(L.text, directive, inner)) {
                 res.error = std::string("unsupported directive: ") + directive;
                 res.line = L.no;
@@ -448,7 +1216,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         }
         if (is_call_directive(L.text, "alloc", inner)) {
             auto a = split_args(inner);
-            if (a.size() < 2 || a[0].empty()) {
+            if (a.size() < 2 || a.size() > 3 || a[0].empty()) {
                 res.error = "usage: alloc(name, size[, nearAddress])";
                 res.line = L.no; fail_cleanup(); return false;
             }
@@ -457,24 +1225,40 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 res.error = "alloc size must be between 1 and 16777216";
                 res.line = L.no; fail_cleanup(); return false;
             }
-            uint64_t nearAddr = 0;
+            size_t span = ((size_t)size + page - 1) / page * page;
+            if (span > kMaxAsmAllocBytes - reserved) {
+                res.error = "caves exceed the 64 MiB aggregate reservation budget";
+                res.line = L.no; fail_cleanup(); return false;
+            }
+            std::string key = lower_copy(a[0]);
+            if (env.sym.count(key)) {
+                res.error = "symbol is already defined: " + a[0];
+                res.line = L.no; fail_cleanup(); return false;
+            }
+            Integer nearAddr;
             if (a.size() >= 3 && !a[2].empty()) {
                 std::string e;
                 if (!resolve_expr(env, a[2], nearAddr, e)) {
                     res.error = e; res.line = L.no; fail_cleanup(); return false;
                 }
             }
-            uintptr_t p = t.alloc_exec((uintptr_t)nearAddr, (size_t)size);
-            if (!p) {
-                res.error = "could not allocate a code cave in the target (VirtualAllocEx failed)";
-                res.line = L.no; fail_cleanup(); return false;
+            if (phase == 0) {
+                // Resolve only: no target memory is touched until ownership passes.
+                uint64_t placeholder = placeholderBase + 0x10000000ull + static_cast<uint64_t>(pendingCaves.size()) * page;
+                pendingCaves.push_back({key, size, span, nearAddr.magnitude, L.no});
+                env.sym[key] = {placeholder};
+                act.notes.push_back("alloc " + a[0] + " (" + std::to_string(size) + " bytes)");
+            } else {
+                if (nextCave >= pendingCaves.size() || act.allocs.size() != pendingCaves.size()) {
+                    res.error = "cave allocation order changed between passes";
+                    res.line = L.no; fail_cleanup(); return false;
+                }
+                env.sym[key] = {act.allocs[nextCave].addr};
+                act.notes.push_back("alloc " + a[0] + " = " + hexs(act.allocs[nextCave].addr) + " (" +
+                                    std::to_string(size) + " bytes)");
+                ++nextCave;
             }
-            std::vector<uint8_t> pad((size_t)size, 0x90);        // NOP-fill, never random
-            t.write(p, pad.data(), pad.size());
-            env.sym[lower_copy(a[0])] = (uint64_t)p;
-            act.allocs.push_back(p);
-            caves.push_back({p, (size_t)size});
-            act.notes.push_back("alloc " + a[0] + " = " + hexs(p) + " (" + std::to_string(size) + " bytes)");
+            reserved += span;
             continue;
         }
         if (is_call_directive(L.text, "label", inner)) {
@@ -483,17 +1267,24 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             continue;
         }
         if (is_call_directive(L.text, "define", inner)) {
+            if (prerequisites.definitions.contains(L.no)) continue;
             auto a = split_args(inner);
-            if (a.size() < 2) {
+            if (a.size() != 2 || a[0].empty()) {
                 res.error = "usage: define(name, value)";
                 res.line = L.no; fail_cleanup(); return false;
             }
-            uint64_t v;
+            std::string key = lower_copy(a[0]);
+            if (env.sym.count(key)) {
+                res.error = "symbol is already defined: " + a[0];
+                res.line = L.no; fail_cleanup(); return false;
+            }
+            Integer v;
             std::string e;
-            if (!resolve_expr(env, a[1], v, e)) {
+            if (!resolve_expr(env, a[1], v, e, true, true)) {
                 res.error = e; res.line = L.no; fail_cleanup(); return false;
             }
-            env.sym[lower_copy(a[0])] = v;
+            env.sym[key] = v;
+            env.fixedOrigins.insert(key);
             continue;
         }
     }
@@ -506,23 +1297,25 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         bool ident_only = true;
         for (char c : head) if (!ident_char(c)) { ident_only = false; break; }
         uint64_t dummy;
-        if (ident_only && !num_parse(head, true, dummy)) labels.insert(lower_copy(head));
+        if (ident_only && !numeric_head(head) && !num_parse(head, true, dummy))
+            labels.insert(lower_copy(head));
     }
 
     // ── 2. layout (repeat until the symbol table stabilizes) ──
-    struct Item { int no; uint64_t addr; std::vector<uint8_t> bytes; };
-    std::vector<Item> items;
     bool converged = false;
     for (int iter = 0; iter < 8 && !converged; ++iter) {
         auto before = env.sym;
         items.clear();
         uint64_t cur = 0;
+        int curCave = -1;
         bool haveCur = false;
         for (auto& L : lines) {
             std::string inner;
             if (is_call_directive(L.text, "alloc", inner) ||
                 is_call_directive(L.text, "label", inner) ||
                 is_call_directive(L.text, "define", inner) ||
+                is_call_directive(L.text, "assert", inner) ||
+                is_call_directive(L.text, "aobscanmodule", inner) ||
                 is_ignored_directive(L.text))
                 continue;
 
@@ -535,15 +1328,26 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 for (char c : head) if (!ident_char(c)) { ident_only = false; break; }
                 uint64_t numv;
                 bool isnum = num_parse(head, true, numv);
-                if (ident_only && !isnum) {
+                if (ident_only && !isnum && !numeric_head(head)) {
                     std::string key = lower_copy(head);
                     auto it = env.sym.find(key);
-                    bool is_cave = false;
+                    int cave = -1;
                     if (it != env.sym.end())
-                        for (auto& cr : caves)
-                            if (it->second == (uint64_t)cr.first) { is_cave = true; break; }
-                    if (is_cave) {
-                        cur = it->second;           // entering a code cave
+                        for (size_t i = 0; i < act.allocs.size(); ++i)
+                            if (!it->second.negative && it->second.magnitude == act.allocs[i].addr) {
+                                cave = (int)i; break;
+                            }
+                    // Before allocation a cave symbol still names a cave, by key.
+                    if (cave < 0)
+                        for (size_t i = 0; i < pendingCaves.size(); ++i)
+                            if (pendingCaves[i].key == key) { cave = (int)i; break; }
+                    if (cave >= 0 || env.fixedOrigins.contains(key)) {
+                        if (it == env.sym.end() || it->second.negative || !it->second.magnitude) {
+                            res.error = "fixed origin is not a valid address: " + head;
+                            res.line = L.no; fail_cleanup(); return false;
+                        }
+                        cur = it->second.magnitude; // entering a code cave
+                        curCave = cave;
                         haveCur = true;
                     } else {
                         if (!haveCur) {
@@ -551,15 +1355,20 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                                         "(like \"game.exe\"+1A2B3C: or newmem:) before it";
                             res.line = L.no; fail_cleanup(); return false;
                         }
-                        env.sym[key] = cur;         // label marks the current address
+                        env.sym[key] = {cur};       // label marks the current address
                     }
                 } else {
-                    uint64_t a;
+                    Integer a;
                     std::string e;
                     if (!resolve_expr(env, head, a, e)) {
                         res.error = e; res.line = L.no; fail_cleanup(); return false;
                     }
-                    cur = a;
+                    cur = a.magnitude;
+                    curCave = -1;
+                    for (size_t i = 0; i < act.allocs.size(); ++i) {
+                        const auto& cr = act.allocs[i];
+                        if (cur >= cr.addr && cur < cr.addr + cr.span) { curCave = (int)i; break; }
+                    }
                     haveCur = true;
                 }
                 continue;
@@ -570,7 +1379,12 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 res.line = L.no; fail_cleanup(); return false;
             }
 
-            std::string sub = fold_arith(substitute_syms(env, L.text, labels, cur));
+            std::string sub, substituted, error;
+            if (!substitute_syms(env, L.text, labels, cur, substituted, error) ||
+                !fold_arith(substituted, sub, error)) {
+                res.error = error;
+                res.line = L.no; fail_cleanup(); return false;
+            }
             uint8_t buf[32];
             char err[192];
             size_t n = umf_asm_encode(sub.c_str(), cur, buf, sizeof(buf), err, sizeof(err));
@@ -579,24 +1393,13 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                             "  ->  " + L.text;
                 res.line = L.no; fail_cleanup(); return false;
             }
-            // A relative branch must actually be able to reach its target.
-            {
-                size_t sp = 0;
-                while (sp < sub.size() && !isspace((unsigned char)sub[sp])) sp++;
-                std::string mn = sub.substr(0, sp);
-                std::string op = trim_copy(sub.substr(sp));
-                uint64_t tgt;
-                if (is_rel_branch(mn) && !op.empty() && op.find('[') == std::string::npos &&
-                    num_parse(op, false, tgt)) {
-                    int64_t rel = (int64_t)tgt - (int64_t)(cur + n);
-                    if (rel < INT32_MIN || rel > INT32_MAX) {
-                        res.error = "branch target is more than 2GB away; allocate the cave near the "
-                                    "patch site: alloc(newmem, 256, <site address>)";
-                        res.line = L.no; fail_cleanup(); return false;
-                    }
-                }
+            // rel32 reach is checked by the encoder. Check all other address
+            // advances too, before a wrapped cursor can become an origin/label.
+            if (!cur || n > UINTPTR_MAX - cur) {
+                res.error = "invalid or overflowing instruction range";
+                res.line = L.no; fail_cleanup(); return false;
             }
-            items.push_back({L.no, cur, std::vector<uint8_t>(buf, buf + n)});
+            items.push_back({L.no, cur, std::vector<uint8_t>(buf, buf + n), curCave});
             cur += n;
         }
         if (env.sym == before) converged = true;
@@ -619,114 +1422,300 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         return false;
     }
 
-    // ── 3. merge into contiguous segments, classify, write ──
-    struct Seg { uint64_t addr; std::vector<uint8_t> bytes; bool cave; };
-    std::vector<Seg> segs;
+    // Validate individual intervals before merging, including page-rounded slack.
+    // A cursor that entered a cave keeps that owner even at its logical end.
+    std::vector<const Item*> sorted;
+    sorted.reserve(items.size());
+    for (const auto& it : items) sorted.push_back(&it);
+    std::sort(sorted.begin(), sorted.end(), [](const Item* a, const Item* b) { return a->addr < b->addr; });
+    for (size_t i = 1; i < sorted.size(); ++i) {
+        if (sorted[i - 1]->addr + sorted[i - 1]->bytes.size() > sorted[i]->addr) {
+            res.error = "overlapping writes within this script at " + hexs(sorted[i]->addr);
+            res.line = sorted[i]->no; fail_cleanup(); return false;
+        }
+    }
     for (auto& it : items) {
-        if (!segs.empty() && segs.back().addr + segs.back().bytes.size() == it.addr)
+        uint64_t end = it.addr + it.bytes.size(); // checked during layout
+        for (size_t i = 0; i < act.allocs.size(); ++i) {
+            const auto& cr = act.allocs[i];
+            if (it.cave != (int)i && !(it.addr < cr.addr + cr.span && cr.addr < end)) continue;
+            if (it.addr < cr.addr || end > cr.addr + cr.size) {
+                res.error = "write exceeds the declared cave bounds at " + hexs(it.addr);
+                res.line = it.no; fail_cleanup(); return false;
+            }
+            it.cave = (int)i;
+        }
+    }
+
+    // Merge only adjacent writes with the same owner, preserving source order.
+    for (auto& it : items) {
+        if (!segs.empty() && segs.back().cave == it.cave &&
+            segs.back().addr + segs.back().bytes.size() == it.addr)
             segs.back().bytes.insert(segs.back().bytes.end(), it.bytes.begin(), it.bytes.end());
         else
-            segs.push_back({it.addr, it.bytes, false});
+            segs.push_back({it.no, it.addr, std::move(it.bytes), it.cave, {}});
     }
-    for (auto& s : segs)
-        for (auto& cr : caves)
-            if (s.addr >= (uint64_t)cr.first && s.addr + s.bytes.size() <= (uint64_t)cr.first + cr.second) {
-                s.cave = true;
-                break;
-            }
 
-    // Refuse to patch bytes another active script already patched. Otherwise the
-    // second script would capture the first one's detour as its "original", and
-    // disabling them out of order would restore a jump into a freed cave.
-    if (active) {
-        for (const auto& s : segs) {
-            if (s.cave) continue;
-            uint64_t aLo = s.addr, aHi = s.addr + s.bytes.size();
-            for (const auto& other : *active) {
-                for (const auto& r : other.restore) {
-                    uint64_t bLo = (uint64_t)r.first, bHi = bLo + r.second.size();
-                    if (aLo < bHi && bLo < aHi) {
-                        res.error = "address " + hexs(s.addr) + " is already patched by the active "
-                                    "script '" + other.name + "' - disable that one first";
-                        fail_cleanup();
-                        return false;
-                    }
+    // Ownership first: a rejected patch must not reserve a cave. Cave-internal
+    // segments are excluded because their placeholder/cave addresses are ours by
+    // construction (VirtualAllocEx never hands back live or retained memory).
+    if (phase == 0) {
+        if (active) {
+            for (const auto& s : segs) {
+                if (s.cave >= 0) continue;
+                std::string conflict = patch_conflict((uintptr_t)s.addr, s.bytes.size(), *active);
+                if (!conflict.empty()) {
+                    res.error = conflict;
+                    res.line = s.no; fail_cleanup(); return false;
                 }
             }
         }
+        for (const auto& s : segs) {
+            if (s.cave >= 0) continue;
+            std::string conflict = patch_conflict((uintptr_t)s.addr, s.bytes.size(), lifetimeBusy);
+            if (!conflict.empty()) {
+                res.error = conflict;
+                res.line = s.no; fail_cleanup(); return false;
+            }
+        }
+        // Record the exact shape, then reserve every cave in source order.
+        resolvedSpans.clear();
+        for (const auto& s : segs) resolvedSpans.push_back({s.addr, s.bytes.size(), s.cave});
+        for (const auto& cave : pendingCaves) {
+            uintptr_t at = t.alloc_exec((uintptr_t)cave.nearHint, (size_t)cave.size);
+            if (!at) {
+                res.error = "could not allocate a code cave in the target (VirtualAllocEx failed)";
+                res.line = cave.line; fail_cleanup(); return false;
+            }
+            act.allocs.push_back({at, (size_t)cave.size, cave.span});
+        }
+    } else {
+        // The real addresses must not change any span: every admitted form is
+        // fixed-size, so a difference means the layout is not trustworthy.
+        if (segs.size() != resolvedSpans.size()) {
+            res.error = "instruction layout changed after cave allocation";
+            fail_cleanup(); return false;
+        }
+        for (size_t i = 0; i < segs.size(); ++i) {
+            if (segs[i].bytes.size() != resolvedSpans[i].size || segs[i].cave != resolvedSpans[i].cave ||
+                (segs[i].cave < 0 && segs[i].addr != resolvedSpans[i].addr)) {
+                res.error = "instruction layout changed after cave allocation";
+                fail_cleanup(); return false;
+            }
+        }
     }
+    } // end parse/allocate phases
 
-    // Dry run: everything above validated the script for real (allocations,
-    // labels, branch reach, encodings) without touching the target. Report what
-    // it *would* do, release the caves, and stop here.
+    // Prepare all originals and host bookkeeping before publishing any code.
+    act.restore.reserve(segs.size());
+    for (auto& s : segs) {
+        if (s.cave < 0) {
+            s.orig.resize(s.bytes.size());
+            if (!t.read((uintptr_t)s.addr, s.orig.data(), s.orig.size())) {
+                res.error = "could not read the original bytes at " + hexs(s.addr);
+                res.line = s.no; fail_cleanup(); return false;
+            }
+        }
+        act.notes.push_back(std::string(dry ? "would " : "") + (s.cave >= 0 ? "fill cave " : "patch ") +
+                            hexs(s.addr) + "  " + std::to_string(s.bytes.size()) + " bytes");
+    }
+    res.notes = act.notes;
+
+    auto state = std::make_shared<ScriptPatchState>();
+    state->session = session;
+    state->identitySource = src;
+    state->scriptID = nextScriptID.fetch_add(1, std::memory_order_relaxed);
+    act.scriptID = state->scriptID;
+    auto context = std::make_shared<ScriptAdmissionContext>();
+    context->session = session;
+    context->architecture = TargetArchitecture::X64; // Confirmed for this pinned immutable process above.
+    context->caves = act.allocs;
+    state->source = script_admission_source(context);
+    state->caves.reserve(act.allocs.size());
+    for (const auto& a : act.allocs) state->caves.push_back({a, std::vector<uint8_t>(a.size, 0x90), 0});
+    for (const auto& s : segs) {
+        if (s.cave >= 0) {
+            size_t off = (size_t)(s.addr - act.allocs[s.cave].addr);
+            auto& cave = state->caves[s.cave];
+            std::copy(s.bytes.begin(), s.bytes.end(), cave.bytes.begin() + off);
+            cave.codeSize = std::max(cave.codeSize, off + s.bytes.size());
+        }
+    }
+    size_t evidenceBytes = 0, scratchSize = 8;
+    std::vector<bool> usedCaves(act.allocs.size());
+    for (const auto& s : segs) {
+        if (s.cave >= 0) continue;
+        PatchAdmissionRequest request{(uintptr_t)s.addr, s.bytes, {}};
+        if (s.bytes.size() == 5 && s.bytes[0] == 0xe9) {
+            uintptr_t target = 0;
+            if (relative_target((uintptr_t)s.addr, 5, s.bytes.data() + 1, target)) {
+                for (size_t i = 0; i < act.allocs.size(); ++i) if (act.allocs[i].addr == target) {
+                    request.cave = {target, act.allocs[i].span};
+                    if (!verify_leaf_cave(state->caves[i], (uintptr_t)s.addr + 5, res.error)) {
+                        res.line = s.no; fail_cleanup(); return false;
+                    }
+                    usedCaves[i] = true;
+                }
+            }
+        }
+        const auto admitted = admit_patch(state->source, request);
+        if (!admitted) {
+            res.error = admitted.status.reason;
+            res.line = s.no; fail_cleanup(); return false;
+        }
+        const auto& evidence = admitted.certificate->data();
+        if (s.orig.size() != 5 || !std::equal(s.orig.begin(), s.orig.end(), evidence.originalBody.begin())) {
+            res.error = "original code changed while preparing admission"; res.line = s.no; fail_cleanup(); return false;
+        }
+        const size_t bytes = evidence.headers.size() + evidence.pdata.size() +
+            (evidence.imageMappings.size() + evidence.caveMappings.size()) * sizeof(PatchAdmissionMapping);
+        if (bytes > kMaxAsmAllocBytes - evidenceBytes) {
+            res.error = "script admission evidence exceeds the 64 MiB budget"; res.line = s.no; fail_cleanup(); return false;
+        }
+        evidenceBytes += bytes;
+        scratchSize = std::max({scratchSize, evidence.headers.size(), evidence.pdata.size()});
+        state->patches.push_back({s.no, (uintptr_t)s.addr, s.orig, s.bytes, admitted.certificate, false});
+    }
+    if (state->patches.empty() || std::any_of(usedCaves.begin(), usedCaves.end(), [](bool used) { return !used; })) {
+        res.error = "script must publish verified image entries, and every cave must have an admitted entry/continuation";
+        fail_cleanup(); return false;
+    }
+    for (const auto& cave : state->caves) scratchSize = std::max(scratchSize, cave.bytes.size());
+    state->scratch.reserve(scratchSize);
+    state->prerequisites = std::move(prerequisites);
     if (dry) {
-        for (auto& s : segs)
-            act.notes.push_back(std::string(s.cave ? "would fill cave  " : "would patch ") +
-                                hexs(s.addr) + "  " + std::to_string(s.bytes.size()) + " bytes");
-        fail_cleanup();
+        // A preview must still prove admission, which needs real cave addresses,
+        // so it allocates exactly like an apply and then releases everything. It
+        // never writes bytes and never publishes. Ownership was already checked
+        // before the allocation, so a conflicting preview reserves nothing.
+        if (!fail_cleanup()) return false;
+        res.notes.push_back("Admission preview only; apply rechecks the exact bytes, module/AOB/assertions and stopped RIPs.");
         res.ok = true;
-        res.notes = act.notes;
         return true;
     }
-
-    auto rollback = [&] {
-        std::string error;
-        if (!asm_disable(t, act, &error)) {
-            res.error += "; rollback incomplete: " + error;
-            out = std::move(act);
+    act.patchState = state;
+    for (const auto& patch : state->patches) act.restore.push_back({patch.address, patch.original});
+    auto controller = t.reserve_debugger(res.error);
+    if (!controller) { fail_cleanup(); return false; }
+    state->controller = controller;
+    const bool applied = controller->run_stopped([state](const auto& threads, std::string& error) {
+        const auto stopped = script_stopped_view(*state, threads);
+        if (!stopped.complete || !recheck_script_prerequisites(state->session, state->prerequisites, error)) return DebugWorkResult::Refused;
+        for (const auto& patch : state->patches) {
+            const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Original);
+            if (!checked) { error = checked.reason; return DebugWorkResult::Refused; }
         }
-    };
-
-    // Caves first: the game must never jump into a half-written cave.
-    for (int phase = 0; phase < 2; ++phase) {
-        for (auto& s : segs) {
-            if (s.cave != (phase == 0)) continue;
-            if (!s.cave) {
-                std::vector<uint8_t> orig(s.bytes.size());
-                if (!t.read((uintptr_t)s.addr, orig.data(), orig.size())) {
-                    res.error = "could not read the original bytes at " + hexs(s.addr);
-                    rollback();
-                    return false;
-                }
-                act.restore.push_back({(uintptr_t)s.addr, orig});
+        for (const auto& cave : state->caves) {
+            state->memoryAttempted = true;
+            const bool written = state->session.write(cave.allocation.addr, cave.bytes.data(), cave.bytes.size());
+            state->scratch.resize(cave.bytes.size());
+            if (!written || !state->session.read(cave.allocation.addr, state->scratch.data(), state->scratch.size()) || state->scratch != cave.bytes) {
+                error = "cave initialization/readback failed before publication";
+                return restore_script_state(state, threads, error) == DebugWorkResult::Complete ? DebugWorkResult::Refused : DebugWorkResult::RecoveryPending;
             }
-            if (!t.write((uintptr_t)s.addr, s.bytes.data(), s.bytes.size())) {
-                res.error = "write failed at " + hexs(s.addr) + " (page protection or a detached target)";
-                rollback();
-                return false;
-            }
-            act.notes.push_back(std::string(s.cave ? "cave  " : "patch ") + hexs(s.addr) +
-                                "  " + std::to_string(s.bytes.size()) + " bytes");
         }
-    }
+        for (auto& patch : state->patches) {
+            patch.attempted = true; // Before every false/short/zero-reported publication.
+            state->memoryAttempted = true;
+            const bool written = state->session.write(patch.address, patch.replacement.data(), patch.replacement.size());
+            state->scratch.resize(patch.replacement.size());
+            const bool verified = state->session.read(patch.address, state->scratch.data(), state->scratch.size()) && state->scratch == patch.replacement;
+            if (!written || !verified) {
+                error = "verified entry publication/readback failed; original-byte rollback required";
+                return restore_script_state(state, threads, error) == DebugWorkResult::Complete ? DebugWorkResult::Refused : DebugWorkResult::RecoveryPending;
+            }
+        }
+        state->applied = true;
+        return DebugWorkResult::Complete;
+    }, [state](const auto& threads, std::string& error) { return restore_script_state(state, threads, error); }, res.error);
+    if (!applied) { fail_cleanup(); return false; }
 
     res.ok = true;
-    res.notes = act.notes;
     out = std::move(act);
     return true;
+    } catch (const std::bad_alloc&) {
+        // Do not allocate another diagnostic while handling allocation failure.
+        res.ok = false;
+        res.error = "out of memory";
+        res.notes.clear();
+        if (!asm_disable(t, act)) out = std::move(act);
+        return false;
+    }
 }
 
 bool asm_disable(Target& t, ActiveScript& s, std::string* error) {
     if (error) error->clear();
-    if ((!s.restore.empty() || !s.allocs.empty()) && (!t.attached() || (s.pid && s.pid != t.pid()))) {
-        if (error) *error = "script belongs to a different or detached process";
+    auto session = t.pin_session();
+    if ((!s.restore.empty() || !s.allocs.empty()) &&
+        (!session || !s.sessionID || s.sessionID != session.identity() || s.pid != session.pid())) {
+        if (error) *error = "script belongs to a different, reopened or detached process session";
         return false;
     }
-    while (!s.restore.empty()) {
-        const auto& r = s.restore.back();
-        if (!t.write(r.first, r.second.data(), r.second.size())) {
-            if (error) *error = "restore failed at " + hexs(r.first) + "; caves retained for retry";
+    if (session && session.liveness() == TargetLife::Exited) {
+        s.restore.clear(); // only this exact held process's exit discharges inaccessible undo
+        s.allocs.clear();
+        s.patchState.reset();
+        return true;
+    }
+    if (s.patchState) {
+        const auto state = s.patchState;
+        std::lock_guard lock(state->operation);
+        if (s.scriptID != state->scriptID || s.source != state->identitySource ||
+            state->session.identity() != session.identity() || state->session.pid() != session.pid()) {
+            if (error) *error = "script owner identity changed; captured undo must not be reused";
             return false;
         }
-        s.restore.pop_back();
+        if (auto previous = state->controller.lock(); previous && previous->status().pending()) {
+            if (!previous->retry(error)) return false;
+        }
+        const bool needsUndo = std::any_of(state->patches.begin(), state->patches.end(), [](const auto& patch) { return patch.attempted; });
+        if (needsUndo) {
+            std::string failure;
+            auto controller = t.reserve_debugger(failure);
+            if (!controller) { if (error) *error = std::move(failure); return false; }
+            state->controller = controller;
+            if (!controller->run_stopped([state](const auto& threads, std::string& failure) {
+                const auto stopped = script_stopped_view(*state, threads);
+                if (!stopped.complete) { failure = "complete stopped thread evidence is unavailable"; return DebugWorkResult::Refused; }
+                for (auto& patch : state->patches) {
+                    if (!patch.attempted) continue;
+                    if (!patch_metadata_unchanged(*state, patch, failure)) return DebugWorkResult::Refused;
+                    std::array<uint8_t, 6> bytes{};
+                    if (state->session.read(patch.address, bytes.data(), bytes.size()) && bytes == patch.certificate->data().originalBody) {
+                        patch.attempted = false; // Verified original state needs no byte replay.
+                        continue;
+                    }
+                    const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Installed);
+                    if (!checked) { failure = checked.reason; return DebugWorkResult::Refused; }
+                }
+                return restore_script_state(state, threads, failure);
+            }, [state](const auto& threads, std::string& failure) { return restore_script_state(state, threads, failure); }, failure)) {
+                if (error) *error = std::move(failure);
+                return false;
+            }
+        }
+        if (state->memoryAttempted) {
+            if (!session.retry_write_cleanup(error)) return false;
+        } else if (t.write_cleanup_status().pending()) {
+            if (error) *error = "existing memory cleanup belongs to another operation; retry it separately";
+            return false;
+        }
+        s.restore.clear();
+    } else if (!s.restore.empty()) {
+        if (error) *error = "uncertified byte undo cannot be replayed; original/installed instruction ownership is missing";
+        return false;
+    } else if (!s.allocs.empty() && t.write_cleanup_status().pending()) {
+        if (error) *error = "existing memory cleanup must finish before releasing staged caves";
+        return false;
     }
     while (!s.allocs.empty()) {
-        if (!t.free_exec(s.allocs.back())) {
-            if (error) *error = "could not free cave at " + hexs(s.allocs.back());
+        if (!t.release_exec(s.allocs.back().addr)) {
+            if (error) *error = "could not release/retire cave at " + hexs(s.allocs.back().addr);
             return false;
         }
         s.allocs.pop_back();
     }
+    s.patchState.reset();
     return true;
 }
 
