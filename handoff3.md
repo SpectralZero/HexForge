@@ -1659,6 +1659,11 @@ Non-negotiable, in order:
 
 ## 17. Manual validation debt
 
+Step-by-step instructions for a non-engineer tester are in `manual_tests.md` at the
+workspace root. It covers every open row below, splitting multi-behaviour rows
+(25, 29, 24, 30) into separate tests, and marks 21.2/21.7 BLOCKED for a
+non-engineer. Fill it in by hand and return it.
+
 Descriptions are taken from `TEST_REPORT.md` (lines cited). None of these were
 executed; all are **OPEN** as of 2026-12-02. Rows 21.2 / 21.7 / 23–25 that involve
 Find Writes now also require acknowledging the §9.8 opt-in before the watch will
