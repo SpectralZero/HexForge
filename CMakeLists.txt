@@ -186,12 +186,30 @@ target_link_libraries(umf_host PRIVATE umf_runtime)
 add_dependencies(umf_host umf_runtime)
 
 # ── Hexforge native tool (Win32 + Dear ImGui + D3D11): external memory + injection ──
+enable_language(ASM_MASM)
+set_source_files_properties(tests/patch_fixture.asm PROPERTIES
+    VS_SETTINGS "ObjectFileName=$(IntDir)patch_fixture.asm.obj"
+)
+add_executable(hexforge_patch_fixture
+    tests/patch_fixture.cpp
+    tests/patch_fixture.asm
+)
+if(MSVC)
+    target_link_options(hexforge_patch_fixture PRIVATE /INCREMENTAL:NO)
+endif()
+
 add_executable(hexforge_tool WIN32
     tool/app.cpp
     tool/backend.cpp
+    tool/debug_controller.cpp
     tool/trainer.cpp
+    tests/test_trainer.cpp
+    tests/test_backend.cpp
+    tests/test_debug_controller.cpp
+    tests/test_debugger_native.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
+    tool/patch_admission.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -213,6 +231,7 @@ endif()
 add_executable(hexforge_trainer WIN32
     tool/trainer_runner.cpp
     tool/backend.cpp
+    tool/debug_controller.cpp
     tool/trainer.cpp
     tool/autoasm.cpp
     src/mem/umf_asm.c
@@ -229,7 +248,78 @@ if(MSVC)
     target_link_options(hexforge_trainer PRIVATE
         "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
 endif()
-add_dependencies(hexforge_tool hexforge_trainer)
+add_dependencies(hexforge_tool hexforge_trainer hexforge_patch_fixture)
+
+# Shared data regressions also run headlessly against the test process itself.
+# The product's elevated GUI/selftest remains a separate integration gate.
+add_executable(hexforge_data_test
+    tests/test_trainer.cpp
+    tests/test_backend.cpp
+    tests/test_debug_controller.cpp
+    tests/test_debugger_native.cpp
+    tool/trainer.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    src/mem/umf_asm.c
+)
+target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN)
+target_include_directories(hexforge_data_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32)
+add_dependencies(hexforge_data_test hexforge_patch_fixture)
+
+# B4: measured scan baseline plus the AVX2-vs-scalar equivalence proof.
+# Scans this process's own memory; never reserves a debugger.
+add_executable(hexforge_scan_bench
+    tests/bench_scan.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    src/mem/umf_asm.c
+)
+target_include_directories(hexforge_scan_bench PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(hexforge_scan_bench PRIVATE Zydis::Zydis advapi32)
+
+# Deterministic ownership failures run independently of real process fixtures.
+add_executable(hexforge_controller_test
+    tests/test_debug_controller.cpp
+    tool/debug_controller.cpp
+)
+target_compile_definitions(hexforge_controller_test PRIVATE HX_CONTROLLER_TEST_MAIN)
+
+add_executable(hexforge_debugger_native_test
+    tests/test_debugger_native.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    tool/patch_admission.cpp
+    src/mem/umf_asm.c
+)
+target_compile_definitions(hexforge_debugger_native_test PRIVATE HX_NATIVE_DEBUGGER_TEST_MAIN)
+target_include_directories(hexforge_debugger_native_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(hexforge_debugger_native_test PRIVATE advapi32)
+add_dependencies(hexforge_debugger_native_test hexforge_patch_fixture)
+
+add_executable(hexforge_injection_test
+    tests/test_injection.cpp
+    tests/test_backend.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    tool/trainer.cpp
+    src/mem/umf_asm.c
+)
+target_include_directories(hexforge_injection_test PRIVATE include)
+target_compile_definitions(hexforge_injection_test PRIVATE HX_INJECTION_TEST_MAIN)
+target_link_libraries(hexforge_injection_test PRIVATE Zydis::Zydis user32 advapi32)
+
+add_executable(hexforge_patch_admission_test
+    tests/test_patch_admission.cpp
+    tool/patch_admission.cpp
+)
+target_compile_definitions(hexforge_patch_admission_test PRIVATE HX_PATCH_ADMISSION_TEST_MAIN)
+target_sources(hexforge_trainer PRIVATE tool/patch_admission.cpp)
+target_sources(hexforge_data_test PRIVATE tool/patch_admission.cpp)
+target_sources(hexforge_injection_test PRIVATE tool/patch_admission.cpp)
 
 # ── Install ──
 install(TARGETS umf_runtime umf_launcher RUNTIME DESTINATION bin)
