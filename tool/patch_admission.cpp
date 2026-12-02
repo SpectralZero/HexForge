@@ -1,0 +1,615 @@
+#include "patch_admission.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <utility>
+
+namespace hx {
+namespace {
+
+static_assert(sizeof(uintptr_t) == 8, "Restricted patch admission requires a native x64 build.");
+
+constexpr uintptr_t kUserEnd = uintptr_t{1} << 47;
+constexpr uint32_t kCommit = 0x1000;
+constexpr uint32_t kReserve = 0x2000;
+constexpr uint32_t kImage = 0x1000000;
+constexpr uint32_t kPrivate = 0x20000;
+constexpr uint32_t kGuard = 0x100;
+constexpr uint32_t kCode = 0x20;
+constexpr uint32_t kInitializedData = 0x40;
+constexpr uint32_t kDiscardable = 0x02000000;
+constexpr uint32_t kExecute = 0x20000000;
+constexpr uint32_t kRead = 0x40000000;
+constexpr uint32_t kWrite = 0x80000000;
+constexpr size_t kDosSize = 64;
+constexpr size_t kNtPrefixSize = 24;
+constexpr size_t kOptionalSize = 240;
+constexpr size_t kSectionSize = 40;
+constexpr size_t kRuntimeFunctionSize = 12;
+
+PatchAdmissionStatus accepted() noexcept { return {PatchAdmissionCode::Accepted, nullptr}; }
+PatchAdmissionStatus refuse(PatchAdmissionCode code, const char* reason) noexcept { return {code, reason}; }
+
+bool range_end(uintptr_t address, size_t size, uintptr_t& end) noexcept {
+    if (!address || address >= kUserEnd || !size || size > kUserEnd - address) return false;
+    end = address + size;
+    return true;
+}
+
+bool rva_fits(uint32_t rva, size_t size, size_t imageSize) noexcept {
+    return size != 0 && rva < imageSize && size <= imageSize - rva;
+}
+
+bool power_of_two(uint32_t value) noexcept { return value && !(value & (value - 1)); }
+
+uint16_t u16(const uint8_t* bytes) noexcept {
+    return static_cast<uint16_t>(bytes[0] | (uint16_t{bytes[1]} << 8));
+}
+
+uint32_t u32(const uint8_t* bytes) noexcept {
+    return uint32_t{bytes[0]} | (uint32_t{bytes[1]} << 8) |
+           (uint32_t{bytes[2]} << 16) | (uint32_t{bytes[3]} << 24);
+}
+
+uint64_t u64(const uint8_t* bytes) noexcept { return u32(bytes) | (uint64_t{u32(bytes + 4)} << 32); }
+
+bool valid_protection(uint32_t protection) noexcept {
+    switch (protection & 0xff) {
+    case 0x01: case 0x02: case 0x04: case 0x08:
+    case 0x10: case 0x20: case 0x40: case 0x80: return true;
+    default: return false;
+    }
+}
+
+bool readable(uint32_t protection) noexcept {
+    if (protection & kGuard) return false;
+    switch (protection & 0xff) {
+    case 0x02: case 0x04: case 0x08: case 0x20: case 0x40: case 0x80: return true;
+    default: return false;
+    }
+}
+
+bool executable(uint32_t protection) noexcept {
+    return readable(protection) && ((protection & 0xff) == 0x20 ||
+           (protection & 0xff) == 0x40 || (protection & 0xff) == 0x80);
+}
+
+PatchAdmissionStatus check_session(const PatchAdmissionSource& source,
+                                  const PatchAdmissionSession* expected,
+                                  PatchAdmissionSession& session) noexcept {
+    if (!source.owner || !source.session || !source.modules || !source.query || !source.read)
+        return refuse(PatchAdmissionCode::InvalidSource, "complete pinned read-only source required");
+    if (!source.session(source.owner.get(), session) || !session.running || !session.pid || !session.id)
+        return refuse(PatchAdmissionCode::SessionUnavailable, "held session is not confirmed running");
+    if (expected && (session.pid != expected->pid || session.id != expected->id))
+        return refuse(PatchAdmissionCode::SessionMismatch, "held PID/session changed");
+    if (session.architecture != PatchAdmissionArchitecture::X64)
+        return refuse(PatchAdmissionCode::UnsupportedArchitecture, "confirmed x64 session required");
+    return accepted();
+}
+
+PatchAdmissionStatus select_module(const PatchAdmissionSource& source, uintptr_t origin,
+                                  PatchAdmissionModule& selected) {
+    std::vector<PatchAdmissionModule> modules;
+    if (!source.modules(source.owner.get(), patch_admission_limits::max_modules, modules))
+        return refuse(PatchAdmissionCode::ReadFailure, "bounded module enumeration failed");
+    if (modules.size() > patch_admission_limits::max_modules)
+        return refuse(PatchAdmissionCode::BoundsExceeded, "module count exceeds bound");
+    bool found = false;
+    for (const auto& module : modules) {
+        uintptr_t end = 0;
+        if (module.size > patch_admission_limits::max_image_size || !range_end(module.base, module.size, end))
+            return refuse(PatchAdmissionCode::BoundsExceeded, "invalid module address/size");
+        if (origin < module.base || origin >= end) continue;
+        if (found) return refuse(PatchAdmissionCode::AmbiguousModule, "overlapping module candidates");
+        selected = module;
+        found = true;
+    }
+    return found ? accepted() : refuse(PatchAdmissionCode::MissingModule, "origin is not in an enumerated PE image");
+}
+
+PatchAdmissionStatus capture_mappings(const PatchAdmissionSource& source, PatchAdmissionSpan span,
+                                     uint32_t type, std::vector<PatchAdmissionMapping>& result) {
+    uintptr_t end = 0;
+    if (!range_end(span.address, span.size, end))
+        return refuse(PatchAdmissionCode::BoundsExceeded, "mapping span wraps or exceeds low canonical user space");
+    std::vector<PatchAdmissionMapping> mappings;
+    for (uintptr_t address = span.address; address < end;) {
+        if (mappings.size() == patch_admission_limits::max_mappings)
+            return refuse(PatchAdmissionCode::BoundsExceeded, "mapping scan exceeds bound");
+        PatchAdmissionMapping mapping;
+        uintptr_t next = 0;
+        if (!source.query(source.owner.get(), address, mapping))
+            return refuse(PatchAdmissionCode::ReadFailure, "mapping query failed");
+        if (!range_end(mapping.base, mapping.size, next) || mapping.base != address || next > end ||
+            mapping.allocationBase != span.address || mapping.type != type ||
+            !valid_protection(mapping.allocationProtection) ||
+            (mapping.state != kCommit && mapping.state != kReserve) ||
+            (mapping.state == kCommit && !valid_protection(mapping.protection)) ||
+            (mapping.state == kReserve && mapping.protection != 0))
+            return refuse(PatchAdmissionCode::InvalidMapping, "mapping identity, coverage or protection is invalid");
+        if (type == kPrivate && (mapping.state != kCommit || !executable(mapping.protection)))
+            return refuse(PatchAdmissionCode::CaveRefused, "whole owned cave must be committed readable executable memory");
+        mappings.push_back(mapping);
+        address = next;
+    }
+    result = std::move(mappings);
+    return accepted();
+}
+
+PatchAdmissionStatus image_access(const PatchAdmissionCertificateData& data, uint32_t rva,
+                                 size_t size, bool code) noexcept {
+    if (!rva_fits(rva, size, data.pe.module.size))
+        return refuse(PatchAdmissionCode::InvalidPeImage, "image RVA/size is out of bounds");
+    const uintptr_t address = data.pe.module.base + rva;
+    const uintptr_t end = address + size;
+    auto it = std::upper_bound(data.imageMappings.begin(), data.imageMappings.end(), address,
+        [](uintptr_t at, const PatchAdmissionMapping& mapping) { return at < mapping.base; });
+    if (it == data.imageMappings.begin())
+        return refuse(PatchAdmissionCode::InvalidMapping, "image range has no captured mapping");
+    --it;
+    for (uintptr_t cursor = address; cursor < end; ++it) {
+        if (it == data.imageMappings.end() || it->base > cursor || cursor >= it->base + it->size ||
+            it->state != kCommit || !readable(it->protection) || (code && !executable(it->protection)))
+            return refuse(PatchAdmissionCode::InvalidMapping, "used image range is not committed/readable/executable as required");
+        cursor = (std::min)(end, it->base + it->size);
+    }
+    return accepted();
+}
+
+PatchAdmissionStatus exact_read(const PatchAdmissionSource& source, uintptr_t address,
+                               void* output, size_t size) noexcept {
+    uintptr_t end = 0;
+    if (!output || !range_end(address, size, end))
+        return refuse(PatchAdmissionCode::BoundsExceeded, "read span wraps or is invalid");
+    size_t got = 0;
+    if (!source.read(source.owner.get(), address, output, size, got) || got != size)
+        return refuse(PatchAdmissionCode::ReadFailure, "read did not report complete exact transfer");
+    return accepted();
+}
+
+PatchAdmissionStatus image_read(const PatchAdmissionSource& source, const PatchAdmissionCertificateData& data,
+                               uint32_t rva, void* output, size_t size, bool code = false) noexcept {
+    auto status = image_access(data, rva, size, code);
+    return status ? exact_read(source, data.pe.module.base + rva, output, size) : status;
+}
+
+struct Section {
+    uint32_t rva = 0;
+    uint32_t virtualSize = 0;
+    uint32_t extent = 0;
+    uint32_t flags = 0;
+    uint32_t rawAddress = 0;
+    uint32_t rawSize = 0;
+};
+
+bool code_section(const Section& section) noexcept {
+    return (section.flags & (kCode | kExecute | kRead)) == (kCode | kExecute | kRead) &&
+           !(section.flags & kDiscardable);
+}
+
+bool metadata_section(const Section& section) noexcept {
+    return (section.flags & (kInitializedData | kRead)) == (kInitializedData | kRead) &&
+           !(section.flags & (kExecute | kWrite | kDiscardable));
+}
+
+bool find_section(const std::vector<Section>& sections, uint32_t rva, size_t size,
+                  uint16_t& index) noexcept {
+    auto it = std::upper_bound(sections.begin(), sections.end(), rva,
+        [](uint32_t at, const Section& section) { return at < section.rva; });
+    if (it == sections.begin()) return false;
+    --it;
+    const uint32_t offset = rva - it->rva;
+    if (!size || offset >= it->virtualSize || size > it->virtualSize - offset ||
+        offset >= it->rawSize || size > it->rawSize - offset) return false;
+    index = static_cast<uint16_t>(it - sections.begin());
+    return true;
+}
+
+PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vector<Section>& sections) {
+    const auto* headers = data.headers.data();
+    const size_t nt = data.pe.ntHeaderOffset;
+    const auto* optional = headers + nt + kNtPrefixSize;
+    const uint32_t sectionAlignment = u32(optional + 32);
+    const uint32_t fileAlignment = u32(optional + 36);
+    const uint64_t preferredBase = u64(optional + 24);
+    if (u16(optional) != 0x20b || u32(optional + 108) != 16 ||
+        !power_of_two(sectionAlignment) || sectionAlignment < 4096 || sectionAlignment > 65536 ||
+        !power_of_two(fileAlignment) || fileAlignment < 512 || fileAlignment > sectionAlignment ||
+        !preferredBase || preferredBase >= kUserEnd || (preferredBase & 0xffff) ||
+        data.pe.sizeOfImage != data.pe.module.size || data.pe.sizeOfImage % sectionAlignment ||
+        data.pe.sizeOfHeaders % fileAlignment)
+        return refuse(PatchAdmissionCode::InvalidPeImage, "unsupported/malformed PE32+ optional header or image size");
+
+    uint64_t previousEnd = (uint64_t{data.pe.sizeOfHeaders} + sectionAlignment - 1) &
+                           ~(uint64_t{sectionAlignment} - 1);
+    sections.reserve(data.pe.sectionCount);
+    for (size_t i = 0; i < data.pe.sectionCount; ++i) {
+        const auto* raw = headers + data.pe.sectionTableOffset + i * kSectionSize;
+        Section section{u32(raw + 12), u32(raw + 8), 0, u32(raw + 36), u32(raw + 20), u32(raw + 16)};
+        section.extent = (std::max)(section.virtualSize, section.rawSize);
+        if (!section.virtualSize || !section.extent || section.rva % sectionAlignment ||
+            section.rva < previousEnd || !rva_fits(section.rva, section.extent, data.pe.sizeOfImage) ||
+            (!section.rawSize && section.rawAddress) ||
+            (section.rawSize && (section.rawSize % fileAlignment || section.rawAddress % fileAlignment ||
+                                section.rawAddress < data.pe.sizeOfHeaders ||
+                                section.rawSize > UINT32_MAX - section.rawAddress)))
+            return refuse(PatchAdmissionCode::InvalidPeImage, "malformed/overlapping PE section ranges");
+        for (const auto& previous : sections) {
+            if (section.rawSize && previous.rawSize &&
+                section.rawAddress < uint64_t{previous.rawAddress} + previous.rawSize &&
+                previous.rawAddress < uint64_t{section.rawAddress} + section.rawSize)
+                return refuse(PatchAdmissionCode::InvalidPeImage, "overlapping section file provenance");
+        }
+        previousEnd = (uint64_t{section.rva} + section.extent + sectionAlignment - 1) &
+                      ~(uint64_t{sectionAlignment} - 1);
+        if (previousEnd > data.pe.sizeOfImage)
+            return refuse(PatchAdmissionCode::InvalidPeImage, "section alignment extends past SizeOfImage");
+        sections.push_back(section);
+    }
+    if (previousEnd != data.pe.sizeOfImage)
+        return refuse(PatchAdmissionCode::InvalidPeImage, "SizeOfImage does not describe the checked sections");
+    const uint32_t entry = u32(optional + 16);
+    uint16_t entrySection = 0;
+    if (entry && (!find_section(sections, entry, 1, entrySection) || !code_section(sections[entrySection])))
+        return refuse(PatchAdmissionCode::InvalidPeImage, "PE entrypoint is outside a code section");
+    for (size_t i = 0; i < 16; ++i) {
+        const uint32_t rva = u32(optional + 112 + i * 8);
+        const uint32_t size = u32(optional + 116 + i * 8);
+        if (!rva && !size) continue;
+        if (!rva || !size || (i == 4 ? ((rva & 7) || size > UINT32_MAX - rva) :
+                                                !rva_fits(rva, size, data.pe.sizeOfImage)))
+            return refuse(PatchAdmissionCode::InvalidPeImage, "data directory address/size is invalid");
+    }
+    data.pe.pdataRva = u32(optional + 112 + 3 * 8);
+    data.pe.pdataSize = u32(optional + 116 + 3 * 8);
+    return accepted();
+}
+
+PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const PatchAdmissionSession& session,
+                                  uintptr_t origin, PatchAdmissionCertificateData& data) {
+    data.session = session;
+    auto status = select_module(source, origin, data.pe.module);
+    if (!status) return status;
+    status = capture_mappings(source, {data.pe.module.base, data.pe.module.size}, kImage, data.imageMappings);
+    if (!status) return status;
+
+    std::array<uint8_t, kDosSize> dos{};
+    status = image_read(source, data, 0, dos.data(), dos.size());
+    if (!status) return status;
+    const uint32_t nt = u32(dos.data() + 60);
+    if (u16(dos.data()) != 0x5a4d || nt < kDosSize || (nt & 3) ||
+        nt > patch_admission_limits::max_headers - kNtPrefixSize - kOptionalSize)
+        return refuse(PatchAdmissionCode::InvalidPeImage, "DOS signature/e_lfanew is invalid or unbounded");
+    std::array<uint8_t, kNtPrefixSize> prefix{};
+    status = image_read(source, data, nt, prefix.data(), prefix.size());
+    if (!status) return status;
+    const uint16_t sectionCount = u16(prefix.data() + 6);
+    if (u32(prefix.data()) != 0x4550 || u16(prefix.data() + 4) != 0x8664 ||
+        u16(prefix.data() + 20) != kOptionalSize || !(u16(prefix.data() + 22) & 2))
+        return refuse(PatchAdmissionCode::InvalidPeImage, "ordinary executable AMD64 PE32+ image required");
+    if (!sectionCount || sectionCount > patch_admission_limits::max_sections)
+        return refuse(PatchAdmissionCode::BoundsExceeded, "PE section count is zero or exceeds bound");
+    std::array<uint8_t, kOptionalSize> optional{};
+    status = image_read(source, data, nt + kNtPrefixSize, optional.data(), optional.size());
+    if (!status) return status;
+    const uint32_t headerSize = u32(optional.data() + 60);
+    const size_t sectionOffset = size_t{nt} + kNtPrefixSize + kOptionalSize;
+    const size_t minimumHeaders = sectionOffset + sectionCount * kSectionSize;
+    if (headerSize < minimumHeaders || headerSize > patch_admission_limits::max_headers ||
+        headerSize > data.pe.module.size)
+        return refuse(PatchAdmissionCode::BoundsExceeded, "PE headers/section table are not completely bounded");
+    data.headers.resize(headerSize);
+    status = image_read(source, data, 0, data.headers.data(), data.headers.size());
+    if (!status) return status;
+    if (std::memcmp(data.headers.data(), dos.data(), dos.size()) ||
+        std::memcmp(data.headers.data() + nt, prefix.data(), prefix.size()) ||
+        std::memcmp(data.headers.data() + nt + kNtPrefixSize, optional.data(), optional.size()))
+        return refuse(PatchAdmissionCode::ChangedMetadata, "PE headers changed during complete read");
+    data.pe.machine = u16(prefix.data() + 4);
+    data.pe.timeDateStamp = u32(prefix.data() + 8);
+    data.pe.sizeOfImage = u32(optional.data() + 56);
+    data.pe.checksum = u32(optional.data() + 64);
+    data.pe.sizeOfHeaders = headerSize;
+    data.pe.ntHeaderOffset = nt;
+    data.pe.sectionTableOffset = static_cast<uint32_t>(sectionOffset);
+    data.pe.sectionCount = sectionCount;
+    std::vector<Section> sections;
+    status = parse_headers(data, sections);
+    if (!status) return status;
+    if (!data.pe.pdataRva || !data.pe.pdataSize)
+        return refuse(PatchAdmissionCode::MissingFunction, "bounded PE exception directory required");
+    if ((data.pe.pdataRva & 3) || data.pe.pdataSize % kRuntimeFunctionSize)
+        return refuse(PatchAdmissionCode::InvalidRuntimeFunctions, "exception directory is not aligned complete RUNTIME_FUNCTION entries");
+    const size_t count = data.pe.pdataSize / kRuntimeFunctionSize;
+    if (count > patch_admission_limits::max_runtime_functions)
+        return refuse(PatchAdmissionCode::BoundsExceeded, "exception directory count exceeds bound");
+    uint16_t pdataSection = 0;
+    if (!find_section(sections, data.pe.pdataRva, data.pe.pdataSize, pdataSection) ||
+        !metadata_section(sections[pdataSection]))
+        return refuse(PatchAdmissionCode::InvalidRuntimeFunctions, "exception directory lacks read-only initialized section provenance");
+    data.pdata.resize(data.pe.pdataSize);
+    status = image_read(source, data, data.pe.pdataRva, data.pdata.data(), data.pdata.size());
+    if (!status) return status;
+
+    const uint32_t originRva = static_cast<uint32_t>(origin - data.pe.module.base);
+    uint32_t previousBegin = 0;
+    uint32_t previousEnd = 0;
+    bool found = false;
+    bool interior = false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto* entry = data.pdata.data() + i * kRuntimeFunctionSize;
+        const uint32_t begin = u32(entry);
+        const uint32_t end = u32(entry + 4);
+        const uint32_t unwind = u32(entry + 8);
+        uint16_t codeSection = 0;
+        uint16_t unwindSection = 0;
+        if (!begin || begin >= end || !rva_fits(begin, size_t{end} - begin, data.pe.sizeOfImage) ||
+            !unwind || (unwind & 3) || !find_section(sections, begin, size_t{end} - begin, codeSection) ||
+            !code_section(sections[codeSection]) || !find_section(sections, unwind, 4, unwindSection) ||
+            !metadata_section(sections[unwindSection]))
+            return refuse(PatchAdmissionCode::InvalidRuntimeFunctions, "RUNTIME_FUNCTION range/unwind RVA/section provenance is invalid");
+        if (i && begin < previousBegin)
+            return refuse(PatchAdmissionCode::InvalidRuntimeFunctions, "exception directory is not sorted by BeginAddress");
+        if (i && begin < previousEnd)
+            return refuse(PatchAdmissionCode::AmbiguousRuntimeFunction, "overlapping/duplicate RUNTIME_FUNCTION entries");
+        previousBegin = begin;
+        previousEnd = end;
+        if (originRva > begin && originRva < end) interior = true;
+        if (begin != originRva) continue;
+        if (found) return refuse(PatchAdmissionCode::AmbiguousRuntimeFunction, "multiple function origins");
+        found = true;
+        data.functionIdentity = {begin, end, unwind, static_cast<uint32_t>(i),
+                                 codeSection, pdataSection, unwindSection};
+    }
+    if (!found)
+        return refuse(interior ? PatchAdmissionCode::OriginNotFunctionStart : PatchAdmissionCode::MissingFunction,
+                      "origin is not a unique RUNTIME_FUNCTION BeginAddress");
+    if (data.functionIdentity.endRva - data.functionIdentity.beginRva != data.originalBody.size())
+        return refuse(PatchAdmissionCode::UnsupportedBody, "entire RUNTIME_FUNCTION must be the six-byte supported leaf body");
+    status = image_read(source, data, data.functionIdentity.unwindRva, data.leafUnwind.data(), data.leafUnwind.size());
+    if (!status) return status;
+    if (data.leafUnwind != std::array<uint8_t, 4>{1, 0, 0, 0})
+        return refuse(PatchAdmissionCode::UnsupportedUnwind, "only version-1 flag-free zero-prologue zero-code frameless leaf unwind is supported");
+    data.function = {origin, data.originalBody.size()};
+    data.patch = {origin, 5};
+    return image_read(source, data, originRva, data.originalBody.data(), data.originalBody.size(), true);
+}
+
+PatchAdmissionStatus compare_metadata(const PatchAdmissionCertificateData& expected,
+                                     const PatchAdmissionCertificateData& actual) noexcept {
+    if (expected.imageMappings != actual.imageMappings)
+        return refuse(PatchAdmissionCode::ChangedMapping, "PE image mapping changed");
+    if (expected.pe != actual.pe || expected.functionIdentity != actual.functionIdentity ||
+        expected.function != actual.function || expected.patch != actual.patch ||
+        expected.headers != actual.headers || expected.pdata != actual.pdata || expected.leafUnwind != actual.leafUnwind)
+        return refuse(PatchAdmissionCode::ChangedMetadata, "PE identity/header/section/pdata/unwind evidence changed");
+    return accepted();
+}
+
+PatchAdmissionStatus confirm_reads(const PatchAdmissionSource& source, const PatchAdmissionCertificateData& data) {
+    PatchAdmissionSession current;
+    auto status = check_session(source, &data.session, current);
+    if (!status) return status;
+    PatchAdmissionModule module;
+    status = select_module(source, data.function.address, module);
+    if (!status) return status;
+    if (module != data.pe.module)
+        return refuse(PatchAdmissionCode::ChangedMetadata, "enumerated module identity changed");
+    std::vector<uint8_t> copy(data.headers.size());
+    status = image_read(source, data, 0, copy.data(), copy.size());
+    if (!status) return status;
+    if (copy != data.headers) return refuse(PatchAdmissionCode::ChangedMetadata, "loaded PE headers/sections changed");
+    copy.resize(data.pdata.size());
+    status = image_read(source, data, data.pe.pdataRva, copy.data(), copy.size());
+    if (!status) return status;
+    if (copy != data.pdata) return refuse(PatchAdmissionCode::ChangedMetadata, "complete exception directory changed");
+    std::array<uint8_t, 4> unwind{};
+    status = image_read(source, data, data.functionIdentity.unwindRva, unwind.data(), unwind.size());
+    if (!status) return status;
+    if (unwind != data.leafUnwind) return refuse(PatchAdmissionCode::ChangedMetadata, "leaf unwind changed");
+    std::array<uint8_t, 6> body{};
+    status = image_read(source, data, data.functionIdentity.beginRva, body.data(), body.size(), true);
+    if (!status) return status;
+    if (body != data.originalBody) return refuse(PatchAdmissionCode::ChangedBytes, "complete function bytes changed");
+    std::vector<PatchAdmissionMapping> mappings;
+    status = capture_mappings(source, {data.pe.module.base, data.pe.module.size}, kImage, mappings);
+    if (!status) return status;
+    if (mappings != data.imageMappings)
+        return refuse(PatchAdmissionCode::ChangedMapping, "PE image mapping changed during verification");
+    return check_session(source, &data.session, current);
+}
+
+bool jump_target(uintptr_t origin, const uint8_t* instruction, uintptr_t& target) noexcept {
+    uintptr_t next = 0;
+    if (!range_end(origin, 5, next)) return false;
+    const uint32_t raw = u32(instruction + 1);
+    const int64_t displacement = raw < 0x80000000u ? int64_t{raw} : int64_t{raw} - (int64_t{1} << 32);
+    if (displacement < 0) {
+        const auto distance = static_cast<uintptr_t>(-displacement);
+        if (distance >= next) return false;
+        target = next - distance;
+    } else {
+        const auto distance = static_cast<uintptr_t>(displacement);
+        if (distance >= kUserEnd - next) return false;
+        target = next + distance;
+    }
+    return target != 0 && target < kUserEnd;
+}
+
+PatchAdmissionStatus check_cave(const PatchAdmissionSource& source, const PatchAdmissionCertificateData& data,
+                              PatchAdmissionCaveRequirement requirement,
+                              std::vector<PatchAdmissionMapping>& mappings) {
+    uintptr_t caveEnd = 0;
+    uintptr_t imageEnd = 0;
+    if (!data.cave.span || data.cave.span > patch_admission_limits::max_cave_size ||
+        !range_end(data.cave.address, data.cave.span, caveEnd) ||
+        !range_end(data.pe.module.base, data.pe.module.size, imageEnd))
+        return refuse(PatchAdmissionCode::BoundsExceeded, "owned cave address/span is invalid or unbounded");
+    if (data.cave.address < imageEnd && data.pe.module.base < caveEnd)
+        return refuse(PatchAdmissionCode::CaveRefused, "owned cave must not overlap the PE image");
+    if (!source.validate_cave || !source.validate_cave(source.owner.get(), data.session, data.cave, requirement))
+        return refuse(PatchAdmissionCode::CaveRefused, "caller did not validate exact-session cave ownership/lifecycle/span");
+    auto status = capture_mappings(source, {data.cave.address, data.cave.span}, kPrivate, mappings);
+    if (!status) return status;
+    if (!source.validate_cave(source.owner.get(), data.session, data.cave, requirement))
+        return refuse(PatchAdmissionCode::CaveRefused, "cave ownership/lifecycle changed during mapping verification");
+    return accepted();
+}
+
+PatchAdmissionStatus install_body(const PatchAdmissionRequest& request, PatchAdmissionCertificateData& data) noexcept {
+    auto status = verify_patch_admission_body(data.originalBody, data.originalBoundaries);
+    if (!status) return status;
+    if (request.replacement.size() != 5)
+        return refuse(PatchAdmissionCode::UnsupportedPatch, "patch must replace exactly the first five-byte instruction");
+    data.installedBody = data.originalBody;
+    std::copy(request.replacement.begin(), request.replacement.end(), data.installedBody.begin());
+    if (data.installedBody[0] == 0xb8) {
+        if (request.cave.address || request.cave.span)
+            return refuse(PatchAdmissionCode::InvalidRequest, "mov replacement does not use a cave");
+        data.kind = PatchAdmissionKind::MovEaxImmediate;
+        return verify_patch_admission_body(data.installedBody, data.installedBoundaries);
+    }
+    if (data.installedBody[0] != 0xe9)
+        return refuse(PatchAdmissionCode::UnsupportedPatch, "only unprefixed mov-eax imm32 or rel32 jmp is supported; NOP/far/inline-pointer patches are refused");
+    uintptr_t destination = 0;
+    if (!jump_target(request.origin, data.installedBody.data(), destination) || destination != request.cave.address)
+        return refuse(PatchAdmissionCode::UnsupportedPatch, "rel32 target does not equal the caller-owned cave entry");
+    data.kind = PatchAdmissionKind::JumpRel32;
+    data.cave = request.cave;
+    data.installedBoundaries.offsets = {0, 5, 6};
+    return accepted();
+}
+
+bool same_owner(const std::shared_ptr<void>& a, const std::shared_ptr<void>& b) noexcept {
+    return a && b && a.get() == b.get() && !a.owner_before(b) && !b.owner_before(a);
+}
+
+PatchAdmissionStatus check_threads(const PatchAdmissionCertificateData& data,
+                                  const PatchAdmissionStoppedView& stopped,
+                                  PatchAdmissionByteState expectedState) {
+    if (!stopped.complete || stopped.pid != data.session.pid || stopped.sessionID != data.session.id ||
+        stopped.threads.empty() || stopped.threads.size() > patch_admission_limits::max_threads)
+        return refuse(PatchAdmissionCode::InvalidStop, "complete nonempty bounded exact-session stopped thread set required");
+    std::vector<uint32_t> tids;
+    tids.reserve(stopped.threads.size());
+    const uintptr_t functionEnd = data.function.address + data.function.size;
+    const uintptr_t caveEnd = data.cave.address + data.cave.span;
+    for (const auto& thread : stopped.threads) {
+        if (!thread.tid || !thread.ripKnown || !thread.rip || thread.rip >= kUserEnd)
+            return refuse(PatchAdmissionCode::InvalidStop, "every thread needs a known canonical x64 RIP and nonzero TID");
+        tids.push_back(thread.tid);
+        if (data.kind == PatchAdmissionKind::JumpRel32 && expectedState == PatchAdmissionByteState::Original &&
+            thread.rip >= data.cave.address && thread.rip < caveEnd)
+            return refuse(PatchAdmissionCode::UnsafeInstructionPointer, "thread RIP is in the undecoded owned cave span");
+        if (thread.rip < data.function.address || thread.rip >= functionEnd) continue;
+        const uint32_t offset = static_cast<uint32_t>(thread.rip - data.function.address);
+        if (std::find(data.originalBoundaries.offsets.begin(), data.originalBoundaries.offsets.end(), offset) ==
+                data.originalBoundaries.offsets.end() ||
+            std::find(data.installedBoundaries.offsets.begin(), data.installedBoundaries.offsets.end(), offset) ==
+                data.installedBoundaries.offsets.end())
+            return refuse(PatchAdmissionCode::UnsafeInstructionPointer, "thread RIP is not an original AND installed instruction boundary");
+    }
+    std::sort(tids.begin(), tids.end());
+    if (std::adjacent_find(tids.begin(), tids.end()) != tids.end())
+        return refuse(PatchAdmissionCode::InvalidStop, "duplicate thread IDs do not prove a complete stopped set");
+    return accepted();
+}
+
+} // namespace
+
+PatchAdmissionStatus verify_patch_admission_body(std::span<const uint8_t> body,
+                                                PatchAdmissionBoundaries& output) noexcept {
+    // Decode the complete supported grammar, including the unchanged terminal
+    // continuation. Immediate bytes are never scanned as opcodes or boundaries.
+    if (body.size() != 6 || body[0] != 0xb8 || body[5] != 0xc3)
+        return refuse(PatchAdmissionCode::UnsupportedBody, "complete unprefixed mov eax, imm32; ret body required");
+    output.offsets = {0, 5, 6};
+    return accepted();
+}
+
+PatchAdmissionCertificate::PatchAdmissionCertificate(PatchAdmissionSource source, PatchAdmissionCertificateData data)
+    : source_(std::move(source)), data_(std::move(data)) {}
+
+PatchAdmissionResult admit_patch(const PatchAdmissionSource& source, const PatchAdmissionRequest& request) noexcept {
+    try {
+        uintptr_t end = 0;
+        if (!range_end(request.origin, 6, end))
+            return {refuse(PatchAdmissionCode::InvalidRequest, "patch origin is invalid or wraps"), {}};
+        if (request.replacement.size() != 5)
+            return {refuse(PatchAdmissionCode::UnsupportedPatch, "patch span must be exactly five bytes"), {}};
+        PatchAdmissionSession session;
+        auto status = check_session(source, nullptr, session);
+        if (!status) return {status, {}};
+        PatchAdmissionCertificateData data;
+        status = inspect_image(source, session, request.origin, data);
+        if (!status) return {status, {}};
+        status = install_body(request, data);
+        if (!status) return {status, {}};
+        if (data.kind == PatchAdmissionKind::JumpRel32) {
+            status = check_cave(source, data, PatchAdmissionCaveRequirement::OwnedUnpublished, data.caveMappings);
+            if (!status) return {status, {}};
+        }
+        status = confirm_reads(source, data);
+        if (!status) return {status, {}};
+        if (data.kind == PatchAdmissionKind::JumpRel32) {
+            std::vector<PatchAdmissionMapping> mappings;
+            status = check_cave(source, data, PatchAdmissionCaveRequirement::OwnedUnpublished, mappings);
+            if (!status) return {status, {}};
+            if (mappings != data.caveMappings)
+                return {refuse(PatchAdmissionCode::ChangedMapping, "owned cave mapping changed"), {}};
+        }
+        PatchAdmissionSession current;
+        status = check_session(source, &session, current);
+        if (!status) return {status, {}};
+        return {accepted(), std::shared_ptr<const PatchAdmissionCertificate>(new PatchAdmissionCertificate(source, std::move(data)))};
+    } catch (const std::bad_alloc&) {
+        return {refuse(PatchAdmissionCode::ResourceFailure, "read-only admission exhausted bounded allocation resources"), {}};
+    } catch (...) {
+        return {refuse(PatchAdmissionCode::ReadFailure, "read-only source threw during admission"), {}};
+    }
+}
+
+PatchAdmissionStatus recheck_patch_admission(const PatchAdmissionCertificate& certificate,
+    const PatchAdmissionStoppedView& stopped, PatchAdmissionByteState expectedState) noexcept {
+    try {
+        const auto& source = certificate.source_;
+        const auto& data = certificate.data_;
+        if (!same_owner(source.owner, stopped.sessionOwner) ||
+            (expectedState != PatchAdmissionByteState::Original && expectedState != PatchAdmissionByteState::Installed))
+            return refuse(PatchAdmissionCode::InvalidStop, "same held session owner and explicit expected byte state required");
+        auto status = check_threads(data, stopped, expectedState);
+        if (!status) return status;
+        PatchAdmissionSession current;
+        status = check_session(source, &data.session, current);
+        if (!status) return status;
+        PatchAdmissionCertificateData actual;
+        status = inspect_image(source, current, data.function.address, actual);
+        if (!status) return status;
+        status = compare_metadata(data, actual);
+        if (!status) return status;
+        const auto& expected = expectedState == PatchAdmissionByteState::Original ? data.originalBody : data.installedBody;
+        if (actual.originalBody != expected)
+            return refuse(PatchAdmissionCode::ChangedBytes, "exact original/installed full function bytes are not present");
+        status = confirm_reads(source, actual);
+        if (!status) return status;
+        if (data.kind == PatchAdmissionKind::JumpRel32) {
+            const auto requirement = expectedState == PatchAdmissionByteState::Original ?
+                PatchAdmissionCaveRequirement::OwnedUnpublished : PatchAdmissionCaveRequirement::OwnedRetainedImmutable;
+            std::vector<PatchAdmissionMapping> mappings;
+            status = check_cave(source, data, requirement, mappings);
+            if (!status) return status;
+            if (mappings != data.caveMappings)
+                return refuse(PatchAdmissionCode::ChangedMapping, "owned cave mapping changed before apply/undo");
+        }
+        return check_session(source, &data.session, current);
+    } catch (const std::bad_alloc&) {
+        return refuse(PatchAdmissionCode::ResourceFailure, "read-only recheck exhausted bounded allocation resources");
+    } catch (...) {
+        return refuse(PatchAdmissionCode::ReadFailure, "read-only source threw during certificate recheck");
+    }
+}
+
+} // namespace hx

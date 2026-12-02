@@ -1,0 +1,240 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace hx {
+
+namespace patch_admission_limits {
+inline constexpr size_t max_modules = 512;
+inline constexpr size_t max_image_size = 1024 * 1024 * 1024;
+inline constexpr size_t max_headers = 64 * 1024;
+inline constexpr size_t max_sections = 96;
+inline constexpr size_t max_runtime_functions = 65536;
+inline constexpr size_t max_mappings = 4096;
+inline constexpr size_t max_cave_size = 1024 * 1024;
+inline constexpr size_t max_threads = 4096;
+} // namespace patch_admission_limits
+
+enum class PatchAdmissionArchitecture { Unknown, X86, X64 };
+
+struct PatchAdmissionSession {
+    uint32_t pid = 0;
+    uint64_t id = 0;
+    bool running = false;
+    PatchAdmissionArchitecture architecture = PatchAdmissionArchitecture::Unknown;
+    bool operator==(const PatchAdmissionSession&) const = default;
+};
+
+struct PatchAdmissionSpan {
+    uintptr_t address = 0;
+    size_t size = 0;
+    bool operator==(const PatchAdmissionSpan&) const = default;
+};
+
+struct PatchAdmissionModule {
+    uintptr_t base = 0;
+    size_t size = 0;
+    bool operator==(const PatchAdmissionModule&) const = default;
+};
+
+// The exact VirtualQueryEx fields, not a coalesced region list. Values use the
+// Win32 PAGE_*, MEM_* definitions; no Windows/runtime/decoder header is needed.
+struct PatchAdmissionMapping {
+    uintptr_t base = 0;
+    size_t size = 0;
+    uintptr_t allocationBase = 0;
+    uint32_t allocationProtection = 0;
+    uint32_t protection = 0;
+    uint32_t state = 0;
+    uint32_t type = 0;
+    bool operator==(const PatchAdmissionMapping&) const = default;
+};
+
+// Entry is the reservation base. Span is the entire owned reservation, not just
+// emitted code bytes. Cave instructions and publication safety are NOT proved.
+struct PatchAdmissionCave {
+    uintptr_t address = 0;
+    size_t span = 0;
+    bool operator==(const PatchAdmissionCave&) const = default;
+};
+
+enum class PatchAdmissionCaveRequirement { OwnedUnpublished, OwnedRetainedImmutable };
+
+// All callbacks are read-only and must operate on the exact held session owned
+// by owner, never reopen a PID. owner must retain the handle/pin and callback
+// state. modules must enforce the supplied cap before allocating/enumerating.
+// read must report the actual transfer count on success. Every false result and
+// every true short read is refused. A cave validator must check ownership/lifecycle,
+// including its full address/span; executable mappings are also checked here.
+struct PatchAdmissionSource {
+    std::shared_ptr<void> owner;
+    bool (*session)(void*, PatchAdmissionSession&) noexcept = nullptr;
+    bool (*modules)(void*, size_t, std::vector<PatchAdmissionModule>&) = nullptr;
+    bool (*query)(void*, uintptr_t, PatchAdmissionMapping&) noexcept = nullptr;
+    bool (*read)(void*, uintptr_t, void*, size_t, size_t&) noexcept = nullptr;
+    bool (*validate_cave)(void*, const PatchAdmissionSession&, const PatchAdmissionCave&,
+                          PatchAdmissionCaveRequirement) noexcept = nullptr;
+};
+
+struct PatchAdmissionRequest {
+    uintptr_t origin = 0;
+    std::span<const uint8_t> replacement;
+    PatchAdmissionCave cave;
+};
+
+enum class PatchAdmissionCode {
+    Accepted,
+    InvalidSource,
+    InvalidRequest,
+    SessionUnavailable,
+    SessionMismatch,
+    UnsupportedArchitecture,
+    ReadFailure,
+    BoundsExceeded,
+    InvalidMapping,
+    ChangedMapping,
+    MissingModule,
+    AmbiguousModule,
+    InvalidPeImage,
+    MissingFunction,
+    OriginNotFunctionStart,
+    InvalidRuntimeFunctions,
+    AmbiguousRuntimeFunction,
+    UnsupportedUnwind,
+    UnsupportedBody,
+    UnsupportedPatch,
+    CaveRefused,
+    ChangedMetadata,
+    ChangedBytes,
+    InvalidStop,
+    UnsafeInstructionPointer,
+    ResourceFailure,
+};
+
+struct PatchAdmissionStatus {
+    PatchAdmissionCode code = PatchAdmissionCode::InvalidRequest;
+    const char* reason = "no admission result";
+    explicit operator bool() const noexcept { return code == PatchAdmissionCode::Accepted; }
+};
+
+// Offsets enumerate instruction starts and the exclusive function-end sentinel.
+// For this restricted grammar these are derived from bytes as {0, 5, 6}.
+struct PatchAdmissionBoundaries {
+    std::array<uint32_t, 3> offsets{};
+    bool operator==(const PatchAdmissionBoundaries&) const = default;
+};
+
+struct PatchAdmissionPeIdentity {
+    PatchAdmissionModule module;
+    uint16_t machine = 0;
+    uint32_t sizeOfImage = 0;
+    uint32_t timeDateStamp = 0;
+    uint32_t checksum = 0;
+    uint32_t sizeOfHeaders = 0;
+    uint32_t ntHeaderOffset = 0;
+    uint32_t sectionTableOffset = 0;
+    uint16_t sectionCount = 0;
+    uint32_t pdataRva = 0;
+    uint32_t pdataSize = 0;
+    bool operator==(const PatchAdmissionPeIdentity&) const = default;
+};
+
+struct PatchAdmissionFunctionIdentity {
+    uint32_t beginRva = 0;
+    uint32_t endRva = 0;
+    uint32_t unwindRva = 0;
+    uint32_t pdataEntryIndex = 0;
+    uint16_t codeSectionIndex = 0;
+    uint16_t pdataSectionIndex = 0;
+    uint16_t unwindSectionIndex = 0;
+    bool operator==(const PatchAdmissionFunctionIdentity&) const = default;
+};
+
+enum class PatchAdmissionKind { MovEaxImmediate, JumpRel32 };
+enum class PatchAdmissionByteState { Original, Installed };
+
+struct PatchAdmissionCertificateData {
+    PatchAdmissionSession session;
+    PatchAdmissionPeIdentity pe;
+    PatchAdmissionFunctionIdentity functionIdentity;
+    PatchAdmissionSpan function;
+    PatchAdmissionSpan patch;
+    PatchAdmissionKind kind = PatchAdmissionKind::MovEaxImmediate;
+    PatchAdmissionCave cave;
+    std::array<uint8_t, 6> originalBody{};
+    std::array<uint8_t, 6> installedBody{};
+    PatchAdmissionBoundaries originalBoundaries;
+    PatchAdmissionBoundaries installedBoundaries;
+    // Exact loaded header/section table and COMPLETE bounded exception directory.
+    std::vector<uint8_t> headers;
+    std::vector<uint8_t> pdata;
+    std::array<uint8_t, 4> leafUnwind{};
+    std::vector<PatchAdmissionMapping> imageMappings;
+    std::vector<PatchAdmissionMapping> caveMappings;
+};
+
+struct PatchAdmissionThread {
+    uint32_t tid = 0;
+    uintptr_t rip = 0;
+    bool ripKnown = false;
+};
+
+// The caller must supply this only inside its exact-session stopped barrier,
+// with the COMPLETE thread set and validated x64 control contexts. This module
+// does not acquire a debugger, stop threads, mutate contexts, or certify a stop.
+struct PatchAdmissionStoppedView {
+    std::shared_ptr<void> sessionOwner;
+    uint32_t pid = 0;
+    uint64_t sessionID = 0;
+    bool complete = false;
+    std::vector<PatchAdmissionThread> threads;
+};
+
+class PatchAdmissionCertificate;
+struct PatchAdmissionResult {
+    PatchAdmissionStatus status;
+    std::shared_ptr<const PatchAdmissionCertificate> certificate;
+    explicit operator bool() const noexcept { return static_cast<bool>(status) && certificate != nullptr; }
+};
+
+// Pure independent byte grammar: exactly one unprefixed B8 imm32 and C3, with a
+// complete linear body. Output is unchanged on refusal; no encoder lengths/AOBs.
+PatchAdmissionStatus verify_patch_admission_body(std::span<const uint8_t> body,
+                                                PatchAdmissionBoundaries& output) noexcept;
+
+// Read-only preparation, not authority to publish. Requires a unique validated
+// AMD64 RUNTIME_FUNCTION covering the entire supported body and leaf unwind.
+// Used ranges must fit both virtual and initialized raw section extents.
+PatchAdmissionResult admit_patch(const PatchAdmissionSource& source,
+                                 const PatchAdmissionRequest& request) noexcept;
+
+class PatchAdmissionCertificate {
+public:
+    const PatchAdmissionCertificateData& data() const noexcept { return data_; }
+    std::shared_ptr<void> session_owner() const noexcept { return source_.owner; }
+
+private:
+    friend PatchAdmissionResult admit_patch(const PatchAdmissionSource&, const PatchAdmissionRequest&) noexcept;
+    friend PatchAdmissionStatus recheck_patch_admission(const PatchAdmissionCertificate&,
+        const PatchAdmissionStoppedView&, PatchAdmissionByteState) noexcept;
+    PatchAdmissionCertificate(PatchAdmissionSource source, PatchAdmissionCertificateData data);
+    PatchAdmissionSource source_;
+    PatchAdmissionCertificateData data_;
+};
+
+// Call immediately before apply (Original) or undo (Installed), still under the
+// same barrier. Revalidates the pinned session, PE evidence, exact six-byte state,
+// all captured mappings, cave ownership, and RIPs in BOTH boundary enumerations.
+// Original-state RIPs in an unpublished cave are refused. Installed-state undo
+// permits cave RIPs only with retained immutable ownership: entry-only undo must
+// NOT mutate/free the cave. Success proves no writes/cache flush/permission or
+// lifetime work; caller owns transaction rollback and publication integration.
+PatchAdmissionStatus recheck_patch_admission(const PatchAdmissionCertificate& certificate,
+    const PatchAdmissionStoppedView& stopped, PatchAdmissionByteState expectedState) noexcept;
+
+} // namespace hx
