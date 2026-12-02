@@ -9,6 +9,7 @@
 #include "ipc.hpp"
 #include "trainer.hpp"
 #include "autoasm.hpp"
+#include "struct_codegen.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -51,6 +52,8 @@ static UINT                     g_resizeW = 0, g_resizeH = 0;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 // ── logging + crash handling ─────────────────────────────────────────────────
+static std::wstring widen(const std::string& s);   // defined with the path helpers
+
 static std::wstring exe_dir() {
     wchar_t p[MAX_PATH];
     GetModuleFileNameW(nullptr, p, MAX_PATH);
@@ -3332,6 +3335,56 @@ static bool load_struct_layout(App& app, const std::string& path) {
     return load_struct_layout_text(app, text);
 }
 
+// Emit a compilable C++ header for the current layout and save it next to the
+// executable. The header asserts every offset and the total size at compile
+// time, so a wrong offset becomes a build error instead of a silent misread.
+// Refuses (and says why) rather than writing code that could not compile.
+static void struct_export_cpp(App& app) {
+    hx::StructSpec spec;
+    if (app.structClass.empty()) {
+        char name[64];
+        snprintf(name, sizeof(name), "Struct_%s", app.structAddr[0] ? app.structAddr : "unknown");
+        spec.name = name;
+    } else {
+        spec.name = app.structClass;
+    }
+    // The class name from RTTI can contain characters that are not identifiers
+    // (namespaces, templates, '<'); reduce it to a safe identifier.
+    std::string safe;
+    for (char c : spec.name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_';
+        safe.push_back(ok ? c : '_');
+    }
+    if (safe.empty() || (safe[0] >= '0' && safe[0] <= '9')) safe = "S_" + safe;
+    spec.name = safe;
+
+    spec.fields.reserve(app.structFields.size());
+    for (const auto& f : app.structFields) {
+        if (f.type < 0 || f.type >= kFieldTypeCount) continue;
+        hx::StructFieldSpec fs;
+        fs.offset = f.offset;
+        fs.type = kFieldTypes[f.type].name;
+        fs.name = f.name;
+        spec.fields.push_back(std::move(fs));
+    }
+
+    auto result = hx::generate_struct_header(spec);
+    if (!result.ok) {
+        app.addlog("C++ export refused: " + result.error);
+        app.structStatus = "export refused: " + result.error;
+        return;
+    }
+    const std::string file = "hexforge_struct_" + spec.name + ".h";
+    std::string error;
+    if (!hx::save_file(exe_dir() + widen(file), result.header, &error)) {
+        app.addlog("C++ export failed: " + error);
+        return;
+    }
+    app.structStatus = "wrote " + file + " (" + std::to_string(result.size) + " bytes)";
+    app.addlog("struct C++ header written: " + file);
+}
+
 static void drawStruct(App& app) {
     bool attached = app.target.attached();
 
@@ -3378,6 +3431,14 @@ static void drawStruct(App& app) {
                           "then load them onto any object of that type next session.");
     ImGui::SameLine();
     if (ImGui::Button("+ field")) struct_add_field(app);
+    ImGui::SameLine();
+    if (app.structFields.empty()) ImGui::BeginDisabled();
+    if (ImGui::Button("Export C++")) struct_export_cpp(app);
+    if (app.structFields.empty()) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Write a compilable header with static_assert(offsetof(...)) for every\n"
+                          "field and sizeof(), next to the executable. Refuses overlapping or\n"
+                          "misaligned layouts instead of emitting code that cannot compile.");
     ImGui::SameLine();
     if (ImGui::Button("Clear")) clear_struct_layout(app);
 

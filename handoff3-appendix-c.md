@@ -1817,3 +1817,76 @@ again:
 Corrections that outlived the deletion: XEDParse is LGPL-3.0 (was removed for
 that reason), SafetyHook has no suspend-all loop, and asmjit's `asmjit.h` is a
 0-byte placeholder (real includes: `core.h`, `x86.h`).
+
+---
+
+## C.35 Phase E (first slice): struct header codegen with compile-time offset asserts
+
+Phase E's gate is "generated `offsetof`/`sizeof` assertions compile; layout
+cycle/overlap refusal". That is now implemented and enforced.
+
+### Generator (`tool/struct_codegen.cpp`, `tool/struct_codegen.hpp`)
+
+Pure function `generate_struct_header(StructSpec) -> {ok, refusal, error, header,
+size}`, with no target handle, no I/O and no globals, so the gate is testable
+without a live process.
+
+Emits a `#pragma once` header containing the struct (with explicit `pad_<offset>`
+arrays for gaps), then one `static_assert(offsetof(T, field) == N)` per field and
+`static_assert(sizeof(T) == N)`. A wrong offset becomes a compile error instead
+of a silent misread.
+
+Refuses, each with a specific reason and the offending field name:
+
+| Refusal | Cause |
+|---|---|
+| `no fields` / `too many fields` | empty list / > 16384 |
+| `invalid struct name` / `invalid field name` | not a C++ identifier, empty, or > 64 chars |
+| `duplicate field name` | two fields share a name |
+| `unknown field type` | not in the vocabulary |
+| `negative offset` | offset < 0 |
+| `unaligned offset` | offset violates the type's natural alignment (non-packed) |
+| `fields out of order` | a field starts before the previous one |
+| `overlapping fields` | a field starts inside the previous field |
+| `size smaller than the last field` | declared size < last field end, or not an alignment multiple |
+| `size too large` | > 1 MiB |
+
+Packed specs skip the alignment checks and emit `#pragma pack(push,1)`. Unnamed
+fields get deterministic `field_<hex offset>` identifiers.
+
+### The compile proof
+
+`tests/generated/player_sample_golden.h` is the generator's **exact output** for
+the spec in `tests/test_struct_codegen.hpp`, and it is `#include`d into the data
+test binary. So its `static_assert`s are evaluated by the compiler on every
+build — if the layout promise ever breaks, the build breaks, not a runtime check.
+
+The test then asserts the generator still produces that byte-identical header, so
+the emitter cannot drift away from the compiled artifact.
+
+### Tests (24 checks in the data suite)
+
+- golden header compiles; `sizeof == 72` and offsets restated at runtime;
+- emitted header byte-identical to the compiled golden file; deterministic;
+- every refusal above, with the offending field named;
+- packed spec permits an unaligned `uint64` and emits the pack pragma;
+- unnamed fields emit `field_<offset>`;
+- type vocabulary reports size/alignment and rejects unknown names.
+
+### UI
+
+`drawStruct` gains **Export C++**: sanitises the RTTI class name into an
+identifier, builds the spec from the live field list, and writes
+`hexforge_struct_<Name>.h` next to the executable (the existing save pattern). A
+refused layout logs and shows the reason instead of writing code that cannot
+compile.
+
+### Gates
+
+Data suite **2158/0** (was 2135; +23 runnable + the compiled asserts), controller
+402/0, engine 588/0, full Debug build clean.
+
+### Still open in E
+
+XREFs persisted by module+RVA, and wider verified relocation forms. The struct
+codegen half of the gate is met.

@@ -205,10 +205,12 @@ add_executable(hexforge_tool WIN32
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
+    tool/struct_codegen.cpp
     tests/test_trainer.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
+    tests/test_struct_codegen.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
     tool/patch_admission.cpp
@@ -235,6 +237,7 @@ add_executable(hexforge_trainer WIN32
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
+    tool/struct_codegen.cpp
     tool/autoasm.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
@@ -259,13 +262,15 @@ add_executable(hexforge_data_test
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
+    tests/test_struct_codegen.cpp
     tool/trainer.cpp
+    tool/struct_codegen.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
     src/mem/umf_asm.c
 )
-target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN)
+target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN HX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(hexforge_data_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32)
 add_dependencies(hexforge_data_test hexforge_patch_fixture)
@@ -308,6 +313,7 @@ add_executable(hexforge_injection_test
     tool/debug_controller.cpp
     tool/autoasm.cpp
     tool/trainer.cpp
+    tool/struct_codegen.cpp
     src/mem/umf_asm.c
 )
 target_include_directories(hexforge_injection_test PRIVATE include)

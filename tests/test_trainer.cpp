@@ -314,6 +314,7 @@ int main() {
         if (!n || n == MAX_PATH || slash == directory.npos) check(false, "could not obtain complete test directory");
         else {
             test_trainer(target, directory.substr(0, slash + 1), check);
+            test_struct_codegen(directory.substr(0, slash + 1), check);
             test_backend(check);
             test_debug_controller(check);
             test_debugger_native(check);

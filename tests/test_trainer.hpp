@@ -7,3 +7,7 @@ namespace hx { class Target; }
 
 void test_trainer(hx::Target& target, const std::wstring& directory,
                   const std::function<void(bool, const std::string&)>& check);
+
+// Phase E struct header generator gate (tests/test_struct_codegen.cpp).
+void test_struct_codegen(const std::wstring& directory,
+                         const std::function<void(bool, const std::string&)>& check);
