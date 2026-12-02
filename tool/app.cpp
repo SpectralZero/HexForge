@@ -9,6 +9,10 @@
 #include "ipc.hpp"
 #include "trainer.hpp"
 #include "autoasm.hpp"
+#include "../tests/test_trainer.hpp"
+#include "../tests/test_backend.hpp"
+#include "../tests/test_debug_controller.hpp"
+#include "../tests/test_debugger_native.hpp"
 
 #include <Zydis/Zydis.h>
 #include <dbghelp.h>
@@ -30,6 +34,12 @@
 #include <thread>
 #include <atomic>
 #include <ctime>
+#include <cctype>
+#include <climits>
+#include <cmath>
+#include <memory>
+#include <new>
+#include <string_view>
 
 // ── D3D11 plumbing ───────────────────────────────────────────────────────────
 static ID3D11Device*            g_device = nullptr;
@@ -128,6 +138,8 @@ static void CleanupDeviceD3D() {
     if (g_device) { g_device->Release(); g_device = nullptr; }
 }
 
+static bool prepare_app_close() noexcept;
+
 static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return true;
     switch (msg) {
@@ -136,6 +148,9 @@ static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_HOTKEY:
             on_hotkey(wp);
+            return 0;
+        case WM_CLOSE:
+            if (prepare_app_close()) DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -162,6 +177,99 @@ static std::wstring u2w(const std::string& s) {
     std::wstring w((size_t)n, 0);
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
     return w;
+}
+
+static bool input_error(std::string* error, const std::string& message) {
+    if (error) *error = message;
+    return false;
+}
+
+static std::string_view trim_input(std::string_view s) {
+    while (!s.empty() && isspace((unsigned char)s.front())) s.remove_prefix(1);
+    while (!s.empty() && isspace((unsigned char)s.back())) s.remove_suffix(1);
+    return s;
+}
+
+static bool text_equal_ci(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    return true;
+}
+
+static bool decode_utf8(std::string_view text, std::wstring& out) {
+    if (text.empty() || text.size() > INT_MAX || text.find('\0') != std::string_view::npos) return false;
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), nullptr, 0);
+    if (!count) return false;
+    std::wstring staged((size_t)count, 0);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), staged.data(), count) != count) return false;
+    out.swap(staged);
+    return true;
+}
+
+static bool process_name_equal(std::string_view a, std::string_view b) {
+    std::wstring wa, wb;
+    return decode_utf8(a, wa) && decode_utf8(b, wb) &&
+           CompareStringOrdinal(wa.data(), (int)wa.size(), wb.data(), (int)wb.size(), TRUE) == CSTR_EQUAL;
+}
+
+static bool fits_ui_text(std::string_view text, size_t capacity) {
+    return text.size() < capacity && text.find('\0') == std::string_view::npos;
+}
+
+static bool ui_buffer_text(const char* buffer, size_t capacity, std::string_view& out) {
+    const char* end = (const char*)memchr(buffer, 0, capacity);
+    if (!end) return false;
+    out = std::string_view(buffer, (size_t)(end - buffer));
+    return true;
+}
+
+template<size_t N>
+static bool copy_ui_text(char (&buffer)[N], std::string_view text) {
+    if (!fits_ui_text(text, N)) return false;
+    if (!text.empty()) memmove(buffer, text.data(), text.size());
+    buffer[text.size()] = 0;
+    return true;
+}
+
+// Check the one-past end as well as the starting address, before any memory IO.
+static bool checked_span(uintptr_t base, size_t offset, size_t extent, uintptr_t& out) {
+    if (!base || !extent || offset > UINTPTR_MAX - base) return false;
+    uintptr_t address = base + offset;
+    if (extent > UINTPTR_MAX - address) return false;
+    out = address;
+    return true;
+}
+
+static bool parse_hex_uint(std::string_view text, uint64_t& out) {
+    text = trim_input(text);
+    if (text.empty() || text.front() == '+' || text.front() == '-') return false;
+    return hx::parse_uint64(text, 16, out);
+}
+
+// Walk complete physical rows, including the final row without a newline.
+template<class Row>
+static bool parse_text_rows(std::string_view text, size_t maxText, size_t maxRows,
+                            size_t maxRowBytes, Row&& row, std::string* error) {
+    if (text.size() > maxText) return input_error(error, "text exceeds the file budget");
+    if (text.find('\0') != std::string_view::npos) return input_error(error, "embedded NUL in text");
+    size_t pos = 0, line = 0;
+    while (pos < text.size()) {
+        if (++line > maxRows) return input_error(error, "too many physical rows");
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view s = text.substr(pos, end - pos);
+        pos = end == text.size() ? end : end + 1;
+        if (s.size() > maxRowBytes) return input_error(error, "physical row exceeds the byte budget");
+        if (!s.empty() && s.back() == '\r') s.remove_suffix(1);
+        if (s.find('\r') != std::string_view::npos)
+            return input_error(error, "embedded carriage return in a row");
+        if (!row(s)) {
+            if (error) *error = "line " + std::to_string(line) + ": " + *error;
+            return false;
+        }
+    }
+    return true;
 }
 // Common file dialog; defined further down but needed by several tabs above it.
 static std::string pick_file(bool save, const wchar_t* filter, const wchar_t* defExt);
@@ -201,10 +309,27 @@ static const FieldTypeDef kFieldTypes[] = {
 };
 static const int kFieldTypeCount = (int)(sizeof(kFieldTypes) / sizeof(kFieldTypes[0]));
 
-static int field_type_by_name(const char* n) {
+static int field_type_by_name(std::string_view n) {
     for (int i = 0; i < kFieldTypeCount; ++i)
-        if (_stricmp(kFieldTypes[i].name, n) == 0) return i;
-    return 0;
+        if (text_equal_ci(kFieldTypes[i].name, n)) return i;
+    return -1;
+}
+
+static bool valid_field_type(int type) { return type >= 0 && type < kFieldTypeCount; }
+
+static bool struct_field_span(uintptr_t base, int offset, int type, uintptr_t& address) {
+    return valid_field_type(type) && offset >= 0 &&
+           checked_span(base, (size_t)offset, (size_t)kFieldTypes[type].size, address);
+}
+
+// Only these six interpretations have an exact representation in TrainerDoc.
+static bool struct_trainer_type(int type, int& out, std::string* error = nullptr) {
+    if (!valid_field_type(type)) return input_error(error, "invalid Struct field type");
+    for (int i = 0; i < 6; ++i) {
+        if (!strcmp(kFieldTypes[type].name, hx::scan_type_name(i))) { out = i; return true; }
+    }
+    return input_error(error, std::string("Trainer does not support the exact Struct type ") +
+                              kFieldTypes[type].name);
 }
 
 struct StructField {
@@ -238,6 +363,8 @@ struct App {
 
     // live single-address write (poke) opened from a scanner result
     uintptr_t editAddr = 0;
+    hx::ScanType editType = hx::ScanType::I32;
+    uint32_t editPid = 0;
     char editBuf[64] = "";
     bool wantEditPopup = false;
 
@@ -279,6 +406,16 @@ struct App {
     // Resolution is cached, not recomputed every frame: with thousands of chains
     // that would be thousands of ReadProcessMemory calls per frame.
     std::vector<uintptr_t> ptrResolved;
+    // Revalidation job: pinned session, cancellable, explicit outcome. Separate
+    // from the scan worker so a scan and a revalidation cannot both own the UI.
+    std::thread ptrRevalThread;
+    std::atomic<bool> ptrRevalidating{false};
+    std::atomic<bool> ptrRevalCancel{false};
+    std::atomic<float> ptrRevalProgress{0.0f};
+    std::mutex ptrRevalMtx;
+    std::vector<uintptr_t> ptrRevalPending;
+    hx::RevalidateReport ptrRevalReport;
+    std::atomic<bool> ptrRevalDone{false};
     bool ptrOnlyWorking = false;
     int ptrCheatType = 2;
     uintptr_t ptrScanTarget = 0;
@@ -337,7 +474,12 @@ struct App {
     std::string structClass;             // RTTI class name, when detectable
     std::string structStatus;
     int structEdit = -1;                 // field index being value-edited
-    char structEditBuf[64] = "";
+    uintptr_t structEditBase = 0;
+    uintptr_t structEditAddr = 0;
+    int structEditOffset = 0;
+    int structEditType = -1;
+    uint32_t structEditPid = 0;
+    char structEditBuf[128] = "";
 
 
     // modules: selected module + its exports
@@ -351,6 +493,11 @@ struct App {
     char watchAddr[32] = "";
     int watchSize = 4;
     bool watchWrite = true;
+    // Find Writes is the only feature that arms a CPU hardware breakpoint (DR0)
+    // and therefore the only one exposed to the Windows debug-detach window
+    // (LLVM PR #115712). It is opt-in: the operator must acknowledge the
+    // documented failure mode before a watch can start.
+    bool watchRiskAck = false;
 
     // quick watch list (live, not exported)
     std::vector<Cheat> watches;
@@ -374,6 +521,7 @@ struct App {
     std::unordered_set<uint32_t> runtimePids;
 
     std::vector<Cheat> cheats;
+    std::string trainerTarget;       // loaded table identity, independent of the current attachment
     char trainerFile[64] = "cheats.hexforge";
     char trainerTitle[64] = "My Trainer";
     char trainerGithub[160] = "";
@@ -419,33 +567,277 @@ static hx::ScanType scanTypeOf(int i) { return hx::scan_type_of(i); }
 static std::string fmtValueAt(hx::Target& t, uintptr_t addr, hx::ScanType ty) {
     return hx::fmt_value_at(t, addr, ty);
 }
-static void writeTyped(App& app, uintptr_t addr, hx::ScanType ty, double v) {
-    hx::write_typed(app.target, addr, ty, v);
+
+static void cancel_scalar_edit(App& app) {
+    app.editAddr = 0;
+    app.editPid = 0;
+    app.editBuf[0] = 0;
+    app.wantEditPopup = false;
+}
+
+static void cancel_struct_edit(App& app) {
+    app.structEdit = -1;
+    app.structEditBase = app.structEditAddr = 0;
+    app.structEditOffset = 0;
+    app.structEditType = -1;
+    app.structEditPid = 0;
+    app.structEditBuf[0] = 0;
+}
+
+static bool valid_scan_type(hx::ScanType type) {
+    switch (type) {
+        case hx::ScanType::I8: case hx::ScanType::I16: case hx::ScanType::I32:
+        case hx::ScanType::I64: case hx::ScanType::F32: case hx::ScanType::F64: return true;
+        default: return false;
+    }
+}
+
+template<class T>
+static T unpack_value(const uint8_t* bytes) {
+    T value;
+    memcpy(&value, bytes, sizeof(value));
+    return value;
+}
+
+static std::string scalar_edit_text(const hx::Target& target, uintptr_t addr, hx::ScanType type) {
+    uintptr_t at = 0;
+    uint8_t bytes[8] = {};
+    if (!valid_scan_type(type) || !checked_span(addr, 0, hx::type_size(type), at) ||
+        !target.read(at, bytes, hx::type_size(type))) return "??";
+    char text[64] = {};
+    switch (type) {
+        case hx::ScanType::I8: snprintf(text, sizeof(text), "%d", unpack_value<int8_t>(bytes)); break;
+        case hx::ScanType::I16: snprintf(text, sizeof(text), "%d", unpack_value<int16_t>(bytes)); break;
+        case hx::ScanType::I32: snprintf(text, sizeof(text), "%d", unpack_value<int32_t>(bytes)); break;
+        case hx::ScanType::I64: snprintf(text, sizeof(text), "%lld", (long long)unpack_value<int64_t>(bytes)); break;
+        case hx::ScanType::F32: snprintf(text, sizeof(text), "%.9g", unpack_value<float>(bytes)); break;
+        case hx::ScanType::F64: snprintf(text, sizeof(text), "%.17g", unpack_value<double>(bytes)); break;
+        default: return "??";
+    }
+    return text;
+}
+
+static void open_scalar_edit(App& app, uintptr_t addr, hx::ScanType type) {
+    uintptr_t at = 0;
+    if (!valid_scan_type(type) || !checked_span(addr, 0, hx::type_size(type), at)) {
+        app.addlog("value edit refused: invalid type or address span");
+        return;
+    }
+    std::string text = scalar_edit_text(app.target, addr, type);
+    if (!copy_ui_text(app.editBuf, text)) { app.addlog("value edit refused: text is too long"); return; }
+    app.editAddr = addr;
+    app.editType = type;
+    app.editPid = app.target.pid();
+    app.wantEditPopup = true;
+}
+
+static bool writeTyped(App& app, uintptr_t addr, hx::ScanType ty, std::string_view text) {
+    std::string error;
+    bool ok = hx::write_typed(app.target, addr, ty, text, &error);
+    char address[32];
+    snprintf(address, sizeof(address), "%llX", (unsigned long long)addr);
+    app.addlog(ok ? "wrote live " + std::string(address) + " = " + std::string(text)
+                  : "value write failed @ " + std::string(address) + ": " + error);
+    if (!ok) app.toast("value write failed - see Log");
+    return ok;
+}
+
+static bool write_scalar_edit(App& app) {
+    uintptr_t at = 0;
+    if (!app.target.attached() || app.editPid != app.target.pid() || !valid_scan_type(app.editType) ||
+        !checked_span(app.editAddr, 0, hx::type_size(app.editType), at)) {
+        app.addlog("value write failed: stale target, type, or address context");
+        cancel_scalar_edit(app);
+        return false;
+    }
+    if (!writeTyped(app, at, app.editType, app.editBuf)) return false;
+    cancel_scalar_edit(app);
+    return true;
+}
+
+static bool write_scalar_batch(const hx::Target& target, const std::vector<uintptr_t>& addresses,
+                               hx::ScanType type, std::string_view text, size_t& successes,
+                               size_t& failures, std::string* error = nullptr) {
+    successes = failures = 0;
+    uint8_t bytes[8] = {};
+    if (!valid_scan_type(type)) return input_error(error, "invalid scalar type");
+    if (!hx::parse_typed_value(type, text, bytes, error)) return false;
+    const size_t size = hx::type_size(type);
+    for (uintptr_t address : addresses) {
+        uintptr_t at = 0;
+        if (checked_span(address, 0, size, at) && target.write(at, bytes, size)) ++successes;
+        else ++failures;
+    }
+    if (failures && error) *error = "one or more address spans or writes failed";
+    return true;
+}
+
+static bool import_aa_editor(App& app, std::string_view source, std::string_view name,
+                             std::string* error = nullptr) {
+    auto fail = [&](const std::string& why) {
+        app.aaStatus = "editor import failed: " + why;
+        app.aaErr = true;
+        app.aaErrLine = 0;
+        app.addlog(app.aaStatus);
+        return input_error(error, why);
+    };
+    if (!fits_ui_text(source, sizeof(app.aaCode)))
+        return fail("source must be NUL-free and at most 65535 bytes (the shared assembler limit remains 1 MiB)");
+    if (!fits_ui_text(name, sizeof(app.aaName)))
+        return fail("script name must be NUL-free and at most 63 bytes");
+    try {
+        // Inputs may alias the old editor. Stage both before publishing either.
+        std::string nextSource(source), nextName(name);
+        copy_ui_text(app.aaCode, nextSource);
+        copy_ui_text(app.aaName, nextName);
+    } catch (const std::bad_alloc&) { return fail("not enough memory to import the editor text"); }
+    app.aaErr = false;
+    app.aaErrLine = 0;
+    return true;
+}
+
+static bool replace_cheat_source(Cheat& cheat, std::string_view source, std::string* error = nullptr) {
+    if (cheat.kind != 2) return input_error(error, "not an auto-assembler cheat");
+    if (hx::code_cheat_owns_memory(cheat)) return input_error(error, "disable the active or recovery-pending script before replacing its source");
+    if (source.size() > hx::kMaxAsmSource || source.find('\0') != std::string_view::npos)
+        return input_error(error, "replacement source is over the shared 1 MiB limit or contains NUL");
+    try {
+        std::string staged(source);
+        cheat.script.swap(staged);
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to replace the source"); }
+    return true;
 }
 // Apply a freeze honoring its freeze mode: locked / no-less-than / no-more-than.
 static void apply_freeze(App& app, Cheat& c) {
     hx::apply_value_cheat(app.target, c, true);
 }
 
-static void set_cheat_value(App& app, Cheat& c) {
-    if (!hx::apply_value_cheat(app.target, c)) {
+static bool trainer_target_matches(const App& app, std::string* error = nullptr) {
+    if (app.trainerTarget.empty()) return true; // legacy table without target metadata
+    if (app.target.attached() && process_name_equal(app.trainerTarget, app.attachedName)) return true;
+    return input_error(error, "trainer targets " + app.trainerTarget + "; attach that process before applying its cheats");
+}
+
+static bool set_cheat_value(App& app, Cheat& c) {
+    if (!trainer_target_matches(app, &c.rtError) || !hx::apply_value_cheat(app.target, c)) {
         app.addlog(std::string("set refused: ") + c.label + " - " + c.rtError);
         app.toast("value write refused - see Log");
-        return;
+        return false;
     }
     app.addlog(std::string("set: ") + c.label + " = " + c.value);
+    return true;
 }
 
 static App* g_app = nullptr;
 static HWND g_hwnd = nullptr;
 static const int HK_BASE = 0xB000;
 
+static bool prepare_app_close() noexcept {
+    if (!g_app) return true;
+    try {
+    App& app = *g_app;
+    // Workers are cancelled/joined outside Target locks before dropping their
+    // process lease. A failed cleanup leaves the UI and owner alive for retry.
+    app.scanCancel = true;
+    app.ptrCancel = true;
+    if (app.scanThread.joinable()) app.scanThread.join();
+    if (app.ptrThread.joinable()) app.ptrThread.join();
+    app.ptrRevalCancel = true;
+    if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
+    std::string error;
+    bool stopped = app.watch.stop(&error);
+    if (stopped) stopped = app.target.retry_debugger_cleanup(&error);
+    std::string debuggerError = stopped ? std::string() : error;
+    bool undone = hx::disable_code_cheats(app.target, app.cheats, &error);
+    for (size_t i = app.aaActive.size(); i-- > 0;) {
+        std::string why;
+        if (hx::asm_disable(app.target, app.aaActive[i], &why))
+            app.aaActive.erase(app.aaActive.begin() + i);
+        else {
+            undone = false;
+            if (error.empty()) error = why;
+        }
+    }
+    if (app.target.liveness() == hx::TargetLife::Exited) app.patches.clear();
+    else for (size_t i = app.patches.size(); i-- > 0;) {
+        const auto& patch = app.patches[i];
+        if (app.target.write(patch.addr, patch.orig.data(), patch.orig.size()))
+            app.patches.erase(app.patches.begin() + i);
+        else {
+            undone = false;
+            if (error.empty()) error = "Disasm original-byte restoration failed";
+        }
+    }
+    bool recoveriesClean = true;
+    for (const auto& recovery : hx::process_activity_recoveries()) {
+        std::string why;
+        if (!hx::retry_process_activity(recovery.recoveryID, &why)) {
+            recoveriesClean = false;
+            app.addlog("close delayed: remote execution recovery " + std::to_string(recovery.recoveryID) + " - " + why);
+        }
+    }
+    for (const auto& recovery : hx::orphaned_debugger_recoveries()) {
+        std::string why;
+        if (!hx::retry_orphaned_debugger_recovery(recovery.recoveryID, &why)) {
+            recoveriesClean = false;
+            app.addlog("close delayed: retained debugger recovery " + std::to_string(recovery.recoveryID) + " - " + why);
+        }
+    }
+    for (const auto& recovery : hx::orphaned_target_recoveries()) {
+        std::string why;
+        if (!hx::retry_orphaned_target_recovery(recovery.recoveryID, &why)) {
+            recoveriesClean = false;
+            app.addlog("close delayed: retained target recovery " + std::to_string(recovery.recoveryID) + " - " + why);
+        }
+    }
+    if (!stopped) {
+        app.addlog("close delayed: debugger recovery remains owned - " + debuggerError);
+        app.toast("close delayed - retry debugger cleanup");
+        return false;
+    }
+    if (!undone) {
+        app.addlog("close delayed: code undo remains owned - " + error);
+        app.toast("close delayed - retry code undo");
+        return false;
+    }
+    if (!recoveriesClean) {
+        app.toast("close delayed - retained recovery needs cleanup");
+        return false;
+    }
+    if (!app.target.detach(&error)) {
+        app.addlog("close delayed: target cleanup or executable lifetime remains owned - " + error);
+        app.toast("close delayed - inspect retained cleanup in Log");
+        return false;
+    }
+    cancel_scalar_edit(app);
+    cancel_struct_edit(app);
+    return true;
+    } catch (...) {
+        // Window-message boundaries must not unwind and destroy the owner on
+        // allocation/join failure. The close remains refused for a later retry.
+        return false;
+    }
+}
+
 static void sync_hotkeys(App& app) {
     if (!g_hwnd) return;
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
-    for (size_t i = 0; i < app.cheats.size() && i < 64; ++i)
-        if (app.cheats[i].hotkey)
-            RegisterHotKey(g_hwnd, HK_BASE + (int)i, 0, app.cheats[i].hotkey);
+    std::vector<int> keys;
+    keys.reserve(app.cheats.size());
+    for (const auto& c : app.cheats) keys.push_back(c.hotkey);
+    for (size_t i = 0; i < app.cheats.size() && i < 64; ++i) {
+        if (!app.cheats[i].hotkey) continue;
+        const int owner = hx::hotkey_owner(keys, i);
+        if (owner >= 0) {
+            app.addlog(std::string("hotkey conflict: ") + app.cheats[i].label + " and " +
+                       std::string(app.cheats[(size_t)owner].label) + " both use " +
+                       hx::hk_name(app.cheats[i].hotkey) + "; only the first is bound");
+            continue;
+        }
+        if (!RegisterHotKey(g_hwnd, HK_BASE + (int)i, 0, app.cheats[i].hotkey))
+            app.addlog(std::string("hotkey unavailable: ") + hx::hk_name(app.cheats[i].hotkey) +
+                       " for " + app.cheats[i].label + " is already owned by another application");
+    }
 }
 
 static void on_hotkey(WPARAM id) {
@@ -460,40 +852,69 @@ static void on_hotkey(WPARAM id) {
     }
 }
 
-static void start_first_scan(App& app, bool unknown) {
-    if (app.scanning.load()) return;
+static bool start_first_scan(App& app, bool unknown, int typeIndex = -1, const char* input = nullptr) {
+    if (app.scanning.load()) return false;
+    if (typeIndex == -1) typeIndex = app.scanType;
+    if (!input) input = app.scanValue;
+    hx::ScanValue value;
+    std::string error;
+    const size_t inputLength = unknown ? 0 : strnlen_s(input, sizeof(app.scanValue));
+    const std::string_view text(input, inputLength);
+    if (typeIndex < 0 || typeIndex >= 6 ||
+        (!unknown && (inputLength == sizeof(app.scanValue) ||
+                      !hx::parse_scan_value(scanTypeOf(typeIndex), text, value, &error)))) {
+        app.addlog("first scan refused: " + (error.empty() ? std::string("invalid scan type or input length") : error));
+        app.toast("invalid scan input - see Log");
+        return false;
+    }
     if (app.scanThread.joinable()) app.scanThread.join();
+    app.scanType = typeIndex;
+    if (!unknown && input != app.scanValue) copy_ui_text(app.scanValue, text);
     app.scanCancel = false;
     app.scanProgress = 0.0f;
     app.scanPage = 0;
     app.scanning = true;
-    int type = app.scanType;
-    double v = strtod(app.scanValue, nullptr);
+    hx::ScanType type = scanTypeOf(typeIndex);
     bool wo = app.writableOnly;
-    app.scanThread = std::thread([&app, unknown, type, v, wo] {
+    app.scanThread = std::thread([&app, unknown, type, value, wo] {
         size_t n = unknown
-            ? app.target.first_scan_unknown(scanTypeOf(type), wo, &app.scanCancel, &app.scanProgress)
-            : app.target.first_scan(scanTypeOf(type), v, wo, &app.scanCancel, &app.scanProgress);
+            ? app.target.first_scan_unknown(type, wo, &app.scanCancel, &app.scanProgress)
+            : app.target.first_scan(type, value, wo, &app.scanCancel, &app.scanProgress);
         app.scanStatus = std::to_string(n) + (app.scanCancel.load() ? " matches (cancelled)" : " matches");
         app.hasScanned = true;
         app.scanning = false;
     });
+    return true;
 }
 
-static void start_next_scan(App& app) {
-    if (app.scanning.load()) return;
+static bool start_next_scan(App& app, int compare = -1, const char* input = nullptr) {
+    if (app.scanning.load()) return false;
+    if (compare == -1) compare = app.scanCompare;
+    if (!input) input = app.scanValue;
+    hx::ScanValue value;
+    std::string error;
+    const size_t inputLength = compare == 0 ? strnlen_s(input, sizeof(app.scanValue)) : 0;
+    const std::string_view text(input, inputLength);
+    if (compare < 0 || compare >= 5 ||
+        (compare == 0 && (inputLength == sizeof(app.scanValue) ||
+                         !hx::parse_scan_value(app.target.scan_type(), text, value, &error)))) {
+        app.addlog("next scan refused: " + (error.empty() ? std::string("invalid comparison or input length") : error));
+        app.toast("invalid scan input - see Log");
+        return false;
+    }
     if (app.scanThread.joinable()) app.scanThread.join();
+    app.scanCompare = compare;
+    if (compare == 0 && input != app.scanValue) copy_ui_text(app.scanValue, text);
     app.scanCancel = false;
     app.scanProgress = 0.0f;
     app.scanPage = 0;
     app.scanning = true;
-    int cmp = app.scanCompare;
-    double v = strtod(app.scanValue, nullptr);
-    app.scanThread = std::thread([&app, cmp, v] {
-        size_t n = app.target.next_scan((hx::ScanCompare)cmp, v, &app.scanCancel, &app.scanProgress);
+    app.scanThread = std::thread([&app, compare, value] {
+        size_t n = app.target.next_scan((hx::ScanCompare)compare, value, &app.scanCancel, &app.scanProgress);
         app.scanStatus = std::to_string(n) + (app.scanCancel.load() ? " matches (cancelled)" : " matches");
         app.scanning = false;
     });
+    return true;
 }
 
 static void start_aob_scan(App& app) {
@@ -654,10 +1075,17 @@ static void drawTargets(App& app) {
     if (ImGui::Button("Attach", ImVec2(110, 0))) {
         std::string err;
         bool ownedCode = !app.aaActive.empty() || !app.patches.empty();
-        for (const auto& c : app.cheats) if (hx::is_code_cheat(c) && c.rtApplied) ownedCode = true;
-        if (app.target.alive() && (app.target.pid() == app.selectedPid || ownedCode || app.watch.running())) {
+        for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) ownedCode = true;
+        hx::TargetLife life = app.target.liveness(&err);
+        if (life == hx::TargetLife::QueryFailed) {
+            app.addlog("switch refused: current process liveness is unknown - " + err);
+        } else if (life != hx::TargetLife::Exited &&
+                   ((life == hx::TargetLife::Running && app.target.pid() == app.selectedPid) || ownedCode ||
+                    app.watch.pending() || app.target.debugger_status().pending())) {
             app.addlog(app.target.pid() == app.selectedPid ? "already attached to this process" :
                        "disable active code patches and stop Find Writes before switching processes");
+        } else if (app.ptrRevalidating.load() || app.ptrScanning.load()) {
+            app.addlog("switch refused: a pointer job is still running - cancel it first");
         } else if (app.target.attach(app.selectedPid, err)) {
             app.addlog("attached to pid " + std::to_string(app.selectedPid) + " (" + app.selectedName + ")");
             app.attachedName = app.selectedName;
@@ -668,6 +1096,8 @@ static void drawTargets(App& app) {
             hx::reset_code_cheat_state(app.cheats);
             app.aaActive.clear();
             app.patches.clear();
+            cancel_scalar_edit(app);
+            cancel_struct_edit(app);
         } else {
             app.addlog("attach failed: " + err);
         }
@@ -710,21 +1140,19 @@ static void drawScanner(App& app) {
 
         if (!attached || scanning) ImGui::BeginDisabled();
         if (ImGui::Button("First Scan", ImVec2(110, 0))) {
-            start_first_scan(app, false);
-            app.addlog("first scan started (" + std::string(types[app.scanType]) + " = " + app.scanValue + ")");
+            if (start_first_scan(app, false))
+                app.addlog("first scan started (" + std::string(types[app.scanType]) + " = " + app.scanValue + ")");
         }
         ImGui::SameLine();
         if (ImGui::Button("First Scan (unknown)", ImVec2(160, 0))) {
-            start_first_scan(app, true);
-            app.addlog("unknown-value first scan started");
+            if (start_first_scan(app, true)) app.addlog("unknown-value first scan started");
         }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120);
         ImGui::Combo("##cmp", &app.scanCompare, cmps, 5);
         ImGui::SameLine();
         if (ImGui::Button("Next Scan", ImVec2(110, 0))) {
-            start_next_scan(app);
-            app.addlog("next scan (" + std::string(cmps[app.scanCompare]) + ")");
+            if (start_next_scan(app)) app.addlog("next scan (" + std::string(cmps[app.scanCompare]) + ")");
         }
         ImGui::SameLine();
         if (ImGui::Button("Reset")) {
@@ -761,6 +1189,7 @@ static void drawScanner(App& app) {
 
     ImGui::Separator();
 
+    scanning = app.scanning.load();
     if (scanning) {
         ImGui::Text("Scanning... (window stays responsive)");
         ImGui::ProgressBar(app.scanProgress.load(), ImVec2(-1, 0));
@@ -777,11 +1206,15 @@ static void drawScanner(App& app) {
     bool noResults = resultCount == 0;
     if (!attached || noResults) ImGui::BeginDisabled();
     if (ImGui::Button("Apply to all results")) {
-        double v = strtod(app.setValue, nullptr);
-        auto all = app.target.results_snapshot(100000);
-        for (uintptr_t a : all)
-            writeTyped(app, a, scanTypeOf(app.scanType), v);
-        app.addlog("wrote value to " + std::to_string(all.size()) + " addresses");
+        auto all = app.target.results_snapshot(resultCount);
+        size_t successes = 0, failures = 0;
+        std::string error;
+        if (!write_scalar_batch(app.target, all, scanTypeOf(app.scanType), app.setValue,
+                                successes, failures, &error))
+            app.addlog("bulk value write failed before writing any addresses: " + error);
+        else
+            app.addlog("bulk value write: " + std::to_string(successes) + " succeeded, " +
+                       std::to_string(failures) + " failed" + (failures ? " - " + error : ""));
     }
     if (!attached || noResults) ImGui::EndDisabled();
     ImGui::TextDisabled("Writes go straight into the game (no trainer needed): a row's [Set] pokes the 'new value' into that one address; right-click -> Edit value to type a value; [Apply to all] writes every result.");
@@ -836,10 +1269,7 @@ static void drawScanner(App& app) {
                     app.watches.push_back(w);
                 }
                 if (ImGui::MenuItem("Edit value (write live)")) {
-                    app.editAddr = res[i];
-                    snprintf(app.editBuf, sizeof(app.editBuf), "%s",
-                             fmtValueAt(app.target, res[i], scanTypeOf(app.scanType)).c_str());
-                    app.wantEditPopup = true;
+                    open_scalar_edit(app, res[i], scanTypeOf(app.scanType));
                 }
                 if (ImGui::MenuItem("Browse in Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)res[i]); app.pendingTab = "Hex"; }
                 if (ImGui::MenuItem("Disassemble")) { snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)res[i]); app.pendingTab = "Disasm"; }
@@ -852,8 +1282,7 @@ static void drawScanner(App& app) {
             ImGui::TableSetColumnIndex(2);
             ImGui::PushID((int)(app.scanPage * kPageSize + i));
             if (ImGui::SmallButton("Set")) {
-                writeTyped(app, res[i], scanTypeOf(app.scanType), strtod(app.setValue, nullptr));
-                app.addlog("set " + std::string(a) + " = " + app.setValue);
+                writeTyped(app, res[i], scanTypeOf(app.scanType), app.setValue);
             }
             ImGui::SameLine();
             if (ImGui::SmallButton("+cheat")) add_cheat_from(app, res[i], app.scanType);
@@ -869,19 +1298,18 @@ static void drawScanner(App& app) {
     // straight into the running game so you can test a value with no trainer.
     if (app.wantEditPopup) { ImGui::OpenPopup("poke_value"); app.wantEditPopup = false; }
     if (ImGui::BeginPopup("poke_value")) {
-        ImGui::Text("Write live to %016llX", (unsigned long long)app.editAddr);
-        ImGui::SetNextItemWidth(180);
-        bool enter = ImGui::InputText("value", app.editBuf, sizeof(app.editBuf),
-                                      ImGuiInputTextFlags_EnterReturnsTrue);
-        if (ImGui::Button("Write") || enter) {
-            writeTyped(app, app.editAddr, scanTypeOf(app.scanType), strtod(app.editBuf, nullptr));
-            char ab[20];
-            snprintf(ab, sizeof(ab), "%llX", (unsigned long long)app.editAddr);
-            app.addlog("wrote live " + std::string(ab) + " = " + app.editBuf);
-            ImGui::CloseCurrentPopup();
+        if (!app.editAddr) ImGui::CloseCurrentPopup();
+        else {
+            ImGui::Text("Write live to %016llX", (unsigned long long)app.editAddr);
+            ImGui::SetNextItemWidth(180);
+            bool enter = ImGui::InputText("value", app.editBuf, sizeof(app.editBuf),
+                                          ImGuiInputTextFlags_EnterReturnsTrue);
+            if (ImGui::Button("Write") || enter) {
+                if (write_scalar_edit(app)) ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Close")) { cancel_scalar_edit(app); ImGui::CloseCurrentPopup(); }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 }
@@ -1147,16 +1575,74 @@ static void drawModules(App& app) {
 // loading a .ptrmap, and from the Revalidate button. Doing this per frame would
 // mean thousands of ReadProcessMemory calls per frame once a scan returns
 // thousands of chains.
-static void ptr_revalidate(App& app) {
-    app.ptrResolved.assign(app.ptrChains.size(), 0);
-    if (!app.target.attached()) return;
+static void prepare_ptr_cache(const hx::Target& target, const std::vector<hx::PtrChain>& chains,
+                              std::vector<uintptr_t>& resolved, std::string& status) {
+    std::vector<uintptr_t> next(chains.size(), 0);
     size_t ok = 0;
-    for (size_t i = 0; i < app.ptrChains.size(); ++i) {
-        app.ptrResolved[i] = app.target.resolve_chain(app.ptrChains[i]);
-        if (app.ptrResolved[i]) ok++;
+    if (target.attached()) for (size_t i = 0; i < chains.size(); ++i) {
+        next[i] = target.resolve_chain(chains[i]);
+        if (next[i]) ++ok;
     }
-    app.ptrStatus = std::to_string(app.ptrChains.size()) + " chains, " +
-                    std::to_string(ok) + " resolve now";
+    std::string nextStatus = std::to_string(chains.size()) + " chains, " +
+                             std::to_string(ok) + " resolve now" + (target.attached() ? "" : " (not attached)");
+    resolved.swap(next);
+    status.swap(nextStatus);
+}
+
+static void start_ptr_revalidate(App& app) {
+    if (app.ptrRevalidating.load() || app.ptrScanning.load()) return;
+    if (app.ptrChains.empty()) { app.ptrStatus = "no pointer chains to revalidate"; return; }
+    if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
+    app.ptrRevalCancel = false;
+    app.ptrRevalProgress = 0.0f;
+    app.ptrRevalDone = false;
+    app.ptrRevalidating = true;
+    // Copy on the UI thread: the worker must never read a vector the UI can
+    // replace when a scan publishes or a map is loaded.
+    std::vector<hx::PtrChain> chains = app.ptrChains;
+    app.ptrRevalThread = std::thread([&app, chains = std::move(chains)]() mutable {
+        try {
+            std::vector<uintptr_t> resolved;
+            auto report = app.target.revalidate_chains(chains, resolved, 0,
+                                                       &app.ptrRevalCancel, &app.ptrRevalProgress);
+            {
+                std::lock_guard<std::mutex> lk(app.ptrRevalMtx);
+                app.ptrRevalPending = std::move(resolved);
+                app.ptrRevalReport = report;
+                app.ptrRevalDone = true;
+            }
+        } catch (const std::bad_alloc&) {
+            std::lock_guard<std::mutex> lk(app.ptrRevalMtx);
+            app.ptrRevalReport = hx::RevalidateReport{};
+            app.ptrRevalReport.reason = hx::RevalidateReason::Error;
+            app.ptrRevalReport.chains = chains.size();
+            app.ptrRevalReport.error = "not enough memory to revalidate";
+            app.ptrRevalDone = true;
+        }
+        app.ptrRevalidating = false;
+    });
+}
+
+// Publish a finished job only if it resolved the session the UI is still showing.
+static void poll_ptr_revalidate(App& app) {
+    if (!app.ptrRevalDone.load()) return;
+    std::lock_guard<std::mutex> lk(app.ptrRevalMtx);
+    if (!app.ptrRevalDone.exchange(false)) return;
+    auto report = app.ptrRevalReport;
+    auto resolved = std::move(app.ptrRevalPending);
+    app.ptrRevalPending.clear();
+    const uint64_t live = app.target.pin_session().identity();
+    if (report.published() && report.sessionID != 0 && report.sessionID == live) {
+        app.ptrResolved = std::move(resolved);
+        app.ptrStatus = report.status();
+        app.addlog("pointer map revalidated: " + app.ptrStatus);
+    } else {
+        // Never write results from a cancelled, failed, or stale job over the
+        // cache the operator is looking at.
+        app.ptrStatus = report.status() +
+            (report.published() ? " (session changed; kept previous results)" : " (kept previous results)");
+        app.addlog("pointer revalidation did not publish: " + app.ptrStatus);
+    }
 }
 
 static void start_pointer_scan(App& app) {
@@ -1164,6 +1650,8 @@ static void start_pointer_scan(App& app) {
     uintptr_t t = (uintptr_t)strtoull(app.ptrAddr, nullptr, 16);
     if (!t) { app.ptrStatus = "enter a target address first"; return; }
     if (app.ptrThread.joinable()) app.ptrThread.join();
+    app.ptrRevalCancel = true;
+    if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
     app.ptrCancel = false;
     app.ptrProgress = 0.0f;
     app.ptrScanning = true;
@@ -1174,74 +1662,186 @@ static void start_pointer_scan(App& app) {
     int cap = app.ptrMaxResults;
     app.ptrThread = std::thread([&app, t, levels, maxoff, cap] {
         auto chains = app.target.pointer_scan(t, levels, maxoff, cap, &app.ptrCancel, &app.ptrProgress);
+        // Clear the running flag BEFORE publishing: the UI starts the revalidation
+        // job when it observes ptrDone, and that job refuses to start while a scan
+        // is still marked running.
+        app.ptrScanning = false;
         {
             std::lock_guard<std::mutex> lk(app.ptrMtx);
             app.ptrPending = std::move(chains);
             app.ptrDone = true;
         }
-        app.ptrScanning = false;
     });
 }
 
-// .ptrmap text format: one chain per line, module|moduleOffset|off,off,...
-static bool save_ptrmap(const App& app, const std::string& path) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
-    fprintf(f, "HEXPTR1\n#TARGET=%llX\n", (unsigned long long)app.ptrScanTarget);
-    for (const auto& c : app.ptrChains) {
-        fprintf(f, "%s|%llX|", w2u(c.module).c_str(), (unsigned long long)c.module_offset);
-        for (size_t k = 0; k < c.offsets.size(); ++k)
-            fprintf(f, "%s%llX", k ? "," : "", (unsigned long long)c.offsets[k]);
-        fprintf(f, "\n");
+static constexpr size_t kMaxPtrMapText = 128u << 20;
+static constexpr size_t kMaxPtrMapRows = 100000;
+static constexpr size_t kMaxPtrModuleBytes = 4096;
+static constexpr size_t kMaxMapRowBytes = 8192;
+
+struct PtrMapText {
+    std::vector<hx::PtrChain> chains;
+    uintptr_t target = 0;
+    bool hasTarget = false;
+};
+
+static bool ptr_module_from_utf8(std::string_view text, std::wstring& out, std::string* error) {
+    if (text.empty() || text.size() > kMaxPtrModuleBytes || text.front() == '#' ||
+        text.find_first_of("|\r\n") != std::string_view::npos || text.find('\0') != std::string_view::npos)
+        return input_error(error, "module name is empty, reserved, too long, or contains a delimiter");
+    if (!decode_utf8(text, out)) return input_error(error, "module name is not complete valid UTF-8");
+    return true;
+}
+
+// .ptrmap hops are uint64 bit patterns, not .hexforge signed-magnitude literals.
+static bool parse_ptrmap_text(std::string_view text, PtrMapText& out, std::string* error = nullptr) {
+    try {
+        PtrMapText staged;
+        bool header = false;
+        bool ok = parse_text_rows(text, kMaxPtrMapText, kMaxPtrMapRows + 2, kMaxMapRowBytes,
+            [&](std::string_view row) {
+                if (row.empty()) return true;
+                if (row == "HEXPTR1") {
+                    if (header || !staged.chains.empty()) return input_error(error, "duplicate or misplaced HEXPTR1 header");
+                    header = true;
+                    return true;
+                }
+                if (row.front() == '#') {
+                    if (row.substr(0, 8) == "#TARGET=") {
+                        uint64_t value = 0;
+                        if (!parse_hex_uint(row.substr(8), value) || value > UINTPTR_MAX)
+                            return input_error(error, "invalid target address");
+                        staged.target = (uintptr_t)value;
+                        staged.hasTarget = true;
+                    }
+                    return true;
+                }
+                if (staged.chains.size() >= kMaxPtrMapRows) return input_error(error, "too many pointer chains");
+                size_t p1 = row.find('|'), p2 = p1 == std::string_view::npos ? p1 : row.find('|', p1 + 1);
+                if (p1 == std::string_view::npos || p2 == std::string_view::npos ||
+                    row.find('|', p2 + 1) != std::string_view::npos)
+                    return input_error(error, "expected module|RVA|hop,hop,...");
+                hx::PtrChain chain;
+                if (!ptr_module_from_utf8(row.substr(0, p1), chain.module, error)) return false;
+                uint64_t rva = 0;
+                if (!parse_hex_uint(row.substr(p1 + 1, p2 - p1 - 1), rva) || rva > SIZE_MAX)
+                    return input_error(error, "invalid module RVA");
+                chain.module_offset = (size_t)rva;
+                std::string_view hops = row.substr(p2 + 1);
+                size_t start = 0;
+                for (;;) {
+                    if (chain.offsets.size() >= 16) return input_error(error, "a pointer chain may have at most 16 hops");
+                    size_t comma = hops.find(',', start);
+                    uint64_t bits = 0;
+                    if (!parse_hex_uint(hops.substr(start, comma == std::string_view::npos ? comma : comma - start), bits))
+                        return input_error(error, "each pointer hop must be nonempty complete uint64 hexadecimal bits");
+                    int64_t hop = 0;
+                    memcpy(&hop, &bits, sizeof(hop));
+                    chain.offsets.push_back(hop);
+                    if (comma == std::string_view::npos) break;
+                    start = comma + 1;
+                }
+                staged.chains.push_back(std::move(chain));
+                return true;
+            }, error);
+        if (!ok) return false;
+        if (!header && staged.chains.empty()) return input_error(error, "empty map requires an explicit HEXPTR1 header");
+        out = std::move(staged);
+        return true;
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to parse the pointer map"); }
+}
+
+static bool serialize_ptrmap_text(const std::vector<hx::PtrChain>& chains, uintptr_t target,
+                                  std::string& out, std::string* error = nullptr) {
+    if (chains.size() > kMaxPtrMapRows) return input_error(error, "too many pointer chains to save");
+    try {
+        char number[64];
+        snprintf(number, sizeof(number), "HEXPTR1\n#TARGET=%llX\n", (unsigned long long)target);
+        std::string staged = number;
+        for (const auto& chain : chains) {
+            if (chain.module.empty() || chain.module.size() > kMaxPtrModuleBytes ||
+                chain.module.find(L'\0') != std::wstring::npos || chain.offsets.empty() || chain.offsets.size() > 16)
+                return input_error(error, "invalid module name or hop count in the pointer map");
+            int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, chain.module.data(),
+                                           (int)chain.module.size(), nullptr, 0, nullptr, nullptr);
+            if (count <= 0 || (size_t)count > kMaxPtrModuleBytes)
+                return input_error(error, "module name is not valid UTF-16 or exceeds 4096 UTF-8 bytes");
+            std::string row((size_t)count, 0);
+            if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, chain.module.data(), (int)chain.module.size(),
+                                    row.data(), count, nullptr, nullptr) != count)
+                return input_error(error, "could not encode the module name");
+            std::wstring checkedModule;
+            if (!ptr_module_from_utf8(row, checkedModule, error)) return false;
+            snprintf(number, sizeof(number), "|%llX|", (unsigned long long)chain.module_offset);
+            row += number;
+            for (size_t i = 0; i < chain.offsets.size(); ++i) {
+                uint64_t bits = 0;
+                memcpy(&bits, &chain.offsets[i], sizeof(bits));
+                snprintf(number, sizeof(number), "%s%llX", i ? "," : "", (unsigned long long)bits);
+                row += number;
+            }
+            if (row.size() > kMaxMapRowBytes || row.size() + 1 > kMaxPtrMapText - staged.size())
+                return input_error(error, "serialized pointer map exceeds a text or physical-row budget");
+            staged += row;
+            staged += '\n';
+        }
+        PtrMapText checked;
+        if (!parse_ptrmap_text(staged, checked, error)) return false;
+        out.swap(staged);
+        return true;
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to serialize the pointer map"); }
+}
+
+static bool load_ptrmap_text(App& app, std::string_view text, std::string* error = nullptr) {
+    std::string why;
+    auto fail = [&] {
+        app.addlog("pointer map load failed: " + why);
+        return input_error(error, why);
+    };
+    if (app.ptrScanning.load()) { why = "a pointer scan is still running"; return fail(); }
+    PtrMapText staged;
+    if (!parse_ptrmap_text(text, staged, &why)) return fail();
+    try {
+        std::vector<uintptr_t> resolved;
+        std::string status;
+        prepare_ptr_cache(app.target, staged.chains, resolved, status);
+        char address[32] = {};
+        if (staged.hasTarget) snprintf(address, sizeof(address), "%llX", (unsigned long long)staged.target);
+        app.ptrChains.swap(staged.chains);
+        app.ptrResolved.swap(resolved);
+        app.ptrStatus.swap(status);
+        if (staged.hasTarget) {
+            app.ptrScanTarget = staged.target;
+            copy_ui_text(app.ptrAddr, address);
+        }
+        return true;
+    } catch (const std::bad_alloc&) { why = "not enough memory to prepare the pointer cache"; return fail(); }
+}
+
+static bool save_ptrmap(App& app, const std::string& path) {
+    std::string text, error;
+    if (!serialize_ptrmap_text(app.ptrChains, app.ptrScanTarget, text, &error) ||
+        !hx::save_file(u2w(path), text, &error)) {
+        app.addlog("pointer map save failed: " + error);
+        return false;
     }
-    fclose(f);
     return true;
 }
 
 static bool load_ptrmap(App& app, const std::string& path) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
-    std::vector<hx::PtrChain> out;
-    char line[1024];
-    while (fgets(line, sizeof(line), f)) {
-        std::string s(line);
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-        if (s.empty() || s == "HEXPTR1") continue;
-        if (s[0] == '#') {
-            if (s.rfind("#TARGET=", 0) == 0) {
-                app.ptrScanTarget = (uintptr_t)strtoull(s.c_str() + 8, nullptr, 16);
-                snprintf(app.ptrAddr, sizeof(app.ptrAddr), "%llX",
-                         (unsigned long long)app.ptrScanTarget);
-            }
-            continue;
-        }
-        size_t p1 = s.find('|');
-        if (p1 == std::string::npos) continue;
-        size_t p2 = s.find('|', p1 + 1);
-        if (p2 == std::string::npos) continue;
-        hx::PtrChain c;
-        c.module = u2w(s.substr(0, p1));
-        c.module_offset = (size_t)strtoull(s.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 16);
-        std::string offs = s.substr(p2 + 1);
-        size_t start = 0;
-        while (start <= offs.size()) {
-            size_t comma = offs.find(',', start);
-            std::string tok = offs.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-            if (!tok.empty()) c.offsets.push_back((int64_t)strtoull(tok.c_str(), nullptr, 16));
-            if (comma == std::string::npos) break;
-            start = comma + 1;
-        }
-        if (!c.offsets.empty()) out.push_back(std::move(c));
+    std::string text, error;
+    if (!hx::read_file(u2w(path), kMaxPtrMapText, text, &error)) {
+        app.addlog("pointer map load failed: " + error);
+        return false;
     }
-    fclose(f);
-    app.ptrChains = std::move(out);
-    ptr_revalidate(app);
-    return true;
+    return load_ptrmap_text(app, text);
 }
 
 static void drawPointerScan(App& app) {
     bool attached = app.target.attached();
     bool scanning = app.ptrScanning.load();
+    poll_ptr_revalidate(app);
+    const bool revalidating = app.ptrRevalidating.load();
 
     // collect the worker's output once it finishes
     if (app.ptrDone) {
@@ -1250,9 +1850,12 @@ static void drawPointerScan(App& app) {
             app.ptrChains = std::move(app.ptrPending);
             app.ptrPending.clear();
             app.ptrDone = false;
-            ptr_revalidate(app);
-            if (app.ptrCancel.load()) app.ptrStatus += " (cancelled)";
-            app.addlog("pointer scan from " + std::string(app.ptrAddr) + ": " + app.ptrStatus);
+            if (app.ptrCancel.load()) app.ptrStatus = "scan cancelled";
+            app.addlog("pointer scan from " + std::string(app.ptrAddr) + ": " +
+                       std::to_string(app.ptrChains.size()) + " chains");
+            // Resolve the new chains off the UI thread; the job logs its own
+            // complete/cancelled/truncated/error outcome when it publishes.
+            start_ptr_revalidate(app);
         }
     }
 
@@ -1285,30 +1888,28 @@ static void drawPointerScan(App& app) {
     if (ImGui::Button("Scan", ImVec2(90, 0))) start_pointer_scan(app);
     if (!attached || scanning) ImGui::EndDisabled();
     ImGui::SameLine();
-    if (!attached || scanning || app.ptrChains.empty()) ImGui::BeginDisabled();
-    if (ImGui::Button("Revalidate")) {
-        ptr_revalidate(app);
-        app.addlog("pointer map revalidated: " + app.ptrStatus);
-    }
-    if (!attached || scanning || app.ptrChains.empty()) ImGui::EndDisabled();
+    if (!attached || scanning || app.ptrRevalidating.load() || app.ptrChains.empty()) ImGui::BeginDisabled();
+    if (ImGui::Button("Revalidate")) start_ptr_revalidate(app);
+    if (!attached || scanning || app.ptrRevalidating.load() || app.ptrChains.empty()) ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Re-resolve every path now. Do this after a game restart:\n"
                           "paths that still go green are the stable ones worth keeping.");
     ImGui::SameLine();
-    if (app.ptrChains.empty()) ImGui::BeginDisabled();
+    if (app.ptrChains.empty() || scanning) ImGui::BeginDisabled();
     if (ImGui::Button("Save map")) {
         std::string p = pick_file(true, L"Hexforge pointer map\0*.ptrmap\0All files\0*.*\0", L"ptrmap");
         if (!p.empty() && save_ptrmap(app, p)) app.addlog("saved pointer map: " + p);
     }
-    if (app.ptrChains.empty()) ImGui::EndDisabled();
+    if (app.ptrChains.empty() || scanning) ImGui::EndDisabled();
     ImGui::SameLine();
+    ImGui::BeginDisabled(scanning);
     if (ImGui::Button("Load map")) {
         std::string p = pick_file(false, L"Hexforge pointer map\0*.ptrmap\0All files\0*.*\0", L"ptrmap");
         if (!p.empty()) {
             if (load_ptrmap(app, p)) app.addlog("loaded pointer map: " + p + " - " + app.ptrStatus);
-            else app.addlog("could not load pointer map: " + p);
         }
     }
+    ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Pointer maps are the cross-session workflow:\n"
                           "scan -> Save map -> restart the game -> Load map -> Revalidate.\n"
@@ -1325,6 +1926,12 @@ static void drawPointerScan(App& app) {
         ImGui::ProgressBar(app.ptrProgress.load(), ImVec2(-1, 0));
         if (ImGui::Button("Cancel")) app.ptrCancel = true;
         return;
+    }
+    if (revalidating) {
+        ImGui::Separator();
+        ImGui::Text("Revalidating %zu chains on a pinned session...", app.ptrChains.size());
+        ImGui::ProgressBar(app.ptrRevalProgress.load(), ImVec2(-1, 0));
+        if (ImGui::Button("Cancel revalidation")) app.ptrRevalCancel = true;
     }
     ImGui::TextDisabled("%s", app.ptrStatus.c_str());
 
@@ -1352,7 +1959,9 @@ static void drawPointerScan(App& app) {
         clip.Begin((int)rows.size());
         while (clip.Step()) {
             for (int vi = clip.DisplayStart; vi < clip.DisplayEnd; ++vi) {
+                if (vi < 0 || (size_t)vi >= rows.size()) continue;
                 int i = rows[vi];
+                if (i < 0 || (size_t)i >= app.ptrChains.size()) continue;
                 const auto& c = app.ptrChains[i];
                 ImGui::TableNextRow();
                 ImGui::PushID(7000 + i);
@@ -1398,14 +2007,19 @@ static void drawPointerScan(App& app) {
     ImGui::EndChild();
 }
 
-// Write a patch, saving original bytes for one-click revert.
-static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& bytes, const std::string& desc) {
-    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(app.cheats);
+static std::vector<hx::ActiveScript> code_patch_owners(const App& app) {
+    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(app.target, app.cheats);
     busy.insert(busy.end(), app.aaActive.begin(), app.aaActive.end());
     hx::ActiveScript dis;
     dis.name = "Disasm patch list";
     for (const auto& p : app.patches) dis.restore.push_back({p.addr, p.orig});
-    busy.push_back(std::move(dis));
+    if (!dis.restore.empty()) busy.push_back(std::move(dis));
+    return busy;
+}
+
+// Write a patch, saving original bytes for one-click revert.
+static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& bytes, const std::string& desc) {
+    std::vector<hx::ActiveScript> busy = code_patch_owners(app);
     std::string conflict = hx::patch_conflict(addr, bytes.size(), busy);
     if (!conflict.empty()) { app.addlog("patch refused: " + conflict); return; }
     std::vector<uint8_t> orig(bytes.size());
@@ -1682,24 +2296,26 @@ static void drawDisasm(App& app) {
                     std::string body = relocate_block(ia, ob.data(), total, reloc, unsafe, &app.modules);
 
                     std::string tpl = hx::asm_cave_template(ia, total, body, site);
-                    snprintf(app.aaCode, sizeof(app.aaCode), "%s", tpl.c_str());
-                    snprintf(app.aaName, sizeof(app.aaName), "cave %llX", (unsigned long long)ia);
-                    app.pendingTab = "Auto Asm";
-                    char msg[160];
-                    if (unsafe)
-                        snprintf(msg, sizeof(msg),
-                                 "cave script generated - %d instruction(s) need your attention", unsafe);
-                    else if (reloc)
-                        snprintf(msg, sizeof(msg),
-                                 "cave script generated (%d relative branch%s relocated)",
-                                 reloc, reloc == 1 ? "" : "es");
-                    else
-                        snprintf(msg, sizeof(msg), "code-cave script generated");
-                    app.toast(msg);
-                    app.addlog(std::string("auto-asm template built for ") +
-                               (mexpr.empty() ? std::string("0x") + [&] { char b[20]; snprintf(b, 20, "%llX", (unsigned long long)ia); return std::string(b); }() : mexpr) +
-                               " (" + std::to_string(total) + " bytes, " + std::to_string(reloc) +
-                               " relocated, " + std::to_string(unsafe) + " flagged)");
+                    char name[64];
+                    snprintf(name, sizeof(name), "cave %llX", (unsigned long long)ia);
+                    if (import_aa_editor(app, tpl, name)) {
+                        app.pendingTab = "Auto Asm";
+                        char msg[160];
+                        if (unsafe)
+                            snprintf(msg, sizeof(msg),
+                                     "cave script generated - %d instruction(s) need your attention", unsafe);
+                        else if (reloc)
+                            snprintf(msg, sizeof(msg),
+                                     "cave script generated (%d relative branch%s relocated)",
+                                     reloc, reloc == 1 ? "" : "es");
+                        else
+                            snprintf(msg, sizeof(msg), "code-cave script generated");
+                        app.toast(msg);
+                        app.addlog(std::string("auto-asm template built for ") +
+                                   (mexpr.empty() ? std::string("0x") + [&] { char b[20]; snprintf(b, 20, "%llX", (unsigned long long)ia); return std::string(b); }() : mexpr) +
+                                   " (" + std::to_string(total) + " bytes, " + std::to_string(reloc) +
+                                   " relocated, " + std::to_string(unsafe) + " flagged)");
+                    }
                 } else {
                     app.addlog("code cave: could not read the instruction bytes");
                 }
@@ -1742,7 +2358,7 @@ static void drawDisasm(App& app) {
 
 static std::string addr_to_module(App& app, uintptr_t a) {
     for (const auto& m : app.modules)
-        if (a >= m.base && a < m.base + m.size) {
+        if (a >= m.base && a - m.base < m.size) {
             char b[200];
             snprintf(b, sizeof(b), "%s+%llX", w2u(m.name).c_str(), (unsigned long long)(a - m.base));
             return b;
@@ -1762,13 +2378,17 @@ static void drawAutoAsm(App& app) {
     if (!attached)
         ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1), "Attach to a process first (left panel).");
 
-    // The encoder emits x64. Writing that into a 32-bit process would corrupt it.
-    const bool is32 = attached && app.target.is_32bit();
+    // Neither a 32-bit target nor a failed architecture query permits x64 code.
+    std::string architectureError;
+    const auto architecture = attached ? app.target.architecture(&architectureError) : hx::TargetArchitecture::Unknown;
+    const bool is32 = architecture == hx::TargetArchitecture::X86;
     if (is32)
         ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1),
                            "This target is a 32-bit (x86) process. The assembler emits x64 code, "
                            "so Check/Enable are disabled to avoid corrupting it.");
-    const bool canRun = attached && !is32;
+    if (attached && architecture == hx::TargetArchitecture::Unknown)
+        ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1), "%s; Check/Enable are disabled.", architectureError.c_str());
+    const bool canRun = architecture == hx::TargetArchitecture::X64;
 
     ImGui::Separator();
 
@@ -1778,14 +2398,16 @@ static void drawAutoAsm(App& app) {
     if (ImGui::Button("Load")) {
         std::string p = pick_file(false, L"Auto-assembler script\0*.asm;*.txt\0All files\0*.*\0", L"asm");
         if (!p.empty()) {
-            FILE* f = nullptr;
-            if (fopen_s(&f, p.c_str(), "rb") == 0 && f) {
-                size_t n = fread(app.aaCode, 1, sizeof(app.aaCode) - 1, f);
-                app.aaCode[n] = 0;
-                fclose(f);
-                app.aaStatus = "loaded " + p;
-                app.aaErr = false;
+            std::string source, error;
+            std::string_view name;
+            if (!hx::read_file(u2w(p), hx::kMaxAsmSource, source, &error) ||
+                !ui_buffer_text(app.aaName, sizeof(app.aaName), name)) {
+                app.aaStatus = "script load failed: " + (error.empty() ? "unterminated editor name" : error);
+                app.aaErr = true;
                 app.aaErrLine = 0;
+                app.addlog(app.aaStatus);
+            } else if (import_aa_editor(app, source, name)) {
+                app.aaStatus = "loaded " + p;
             }
         }
     }
@@ -1793,12 +2415,17 @@ static void drawAutoAsm(App& app) {
     if (ImGui::Button("Save")) {
         std::string p = pick_file(true, L"Auto-assembler script\0*.asm\0All files\0*.*\0", L"asm");
         if (!p.empty()) {
-            FILE* f = nullptr;
-            if (fopen_s(&f, p.c_str(), "wb") == 0 && f) {
-                fwrite(app.aaCode, 1, strlen(app.aaCode), f);
-                fclose(f);
+            std::string_view source;
+            std::string error;
+            if (!ui_buffer_text(app.aaCode, sizeof(app.aaCode), source) ||
+                !hx::save_file(u2w(p), source, &error)) {
+                app.aaStatus = "script save failed: " + (error.empty() ? "unterminated editor source" : error);
+                app.aaErr = true;
+                app.addlog(app.aaStatus);
+            } else {
                 app.aaStatus = "saved " + p;
                 app.aaErr = false;
+                app.addlog(app.aaStatus);
             }
         }
     }
@@ -1809,33 +2436,18 @@ static void drawAutoAsm(App& app) {
                               ImGuiInputTextFlags_AllowTabInput);
 
     auto run_script = [&](bool dry) {
-        // Other things that already own game bytes must block an overlapping
-        // patch too, not just other scripts: the Disasm NOP list and any armed
-        // AOB patch cheat. Otherwise reverting out of order restores stale bytes.
-        std::vector<hx::ActiveScript> busy = app.aaActive;
-        {
-            hx::ActiveScript dis;
-            dis.name = "Disasm patch list";
-            for (const auto& p : app.patches) dis.restore.push_back({p.addr, p.orig});
-            if (!dis.restore.empty()) busy.push_back(std::move(dis));
+        std::vector<hx::ActiveScript> busy = code_patch_owners(app);
 
-            hx::ActiveScript ch;
-            ch.name = "an armed AOB patch cheat";
-            for (const auto& c : app.cheats)
-                if (c.kind == 1 && c.rtApplied && c.rtAddr && c.rtOrigLen > 0)
-                    ch.restore.push_back({c.rtAddr,
-                                          std::vector<uint8_t>(c.rtOrig, c.rtOrig + c.rtOrigLen)});
-            if (!ch.restore.empty()) busy.push_back(std::move(ch));
-        }
-
+        app.aaActive.reserve(app.aaActive.size() + 1); // prepare durable UI ownership before publication
         hx::ActiveScript act;
         hx::AsmResult res;
         bool ok = hx::asm_enable(app.target, app.aaCode, app.aaName, act, res, dry, &busy);
-        app.aaNotes = res.notes;
+        const bool owns = !act.restore.empty() || !act.allocs.empty();
+        if (owns) app.aaActive.push_back(std::move(act)); // reserved and moved before any diagnostic allocation
+        app.aaNotes = std::move(res.notes);
         app.aaErr = !ok;
         app.aaErrLine = res.line;
         if (!ok) {
-            if (!act.restore.empty() || !act.allocs.empty()) app.aaActive.push_back(std::move(act));
             app.aaStatus = "error: " + res.error;
             app.addlog("auto-asm failed: " + res.error);
             return;
@@ -1844,10 +2456,9 @@ static void drawAutoAsm(App& app) {
             app.aaStatus = "check passed - script assembles cleanly (nothing written)";
             app.addlog("auto-asm check passed");
         } else {
-            app.aaStatus = "enabled: " + act.name;
-            app.addlog("auto-asm enabled: " + act.name);
+            app.aaStatus = "enabled: " + app.aaActive.back().name;
+            app.addlog("auto-asm enabled: " + app.aaActive.back().name);
             app.toast("script enabled");
-            app.aaActive.push_back(std::move(act));
         }
     };
 
@@ -1861,17 +2472,23 @@ static void drawAutoAsm(App& app) {
     // it can be hotkeyed, saved to .hexforge, and shipped in an exported .exe.
     if (ImGui::Button("Add to Trainer")) {
         hx::Cheat c;
-        c.kind = 2;
-        c.script = app.aaCode;
-        snprintf(c.label, sizeof(c.label), "%s", app.aaName);
-        snprintf(c.value, sizeof(c.value), "script");
-        c.mode = 0;
-        c.freeze = false;
-        app.cheats.push_back(std::move(c));
-        app.gotoTrainer = true;
-        app.hotkeysDirty = true;
-        app.toast("script added to Trainer");
-        app.addlog("auto-asm script added to the trainer table: " + std::string(app.aaName));
+        std::string_view source, name;
+        if (!ui_buffer_text(app.aaCode, sizeof(app.aaCode), source) ||
+            !ui_buffer_text(app.aaName, sizeof(app.aaName), name) || !fits_ui_text(name, sizeof(c.label))) {
+            app.addlog("script Trainer conversion failed: source/name must be terminated and the label must fit 47 bytes");
+        } else {
+            c.kind = 2;
+            c.script.assign(source);
+            copy_ui_text(c.label, name);
+            snprintf(c.value, sizeof(c.value), "script");
+            c.mode = 0;
+            c.freeze = false;
+            app.cheats.push_back(std::move(c));
+            app.gotoTrainer = true;
+            app.hotkeysDirty = true;
+            app.toast("script added to Trainer");
+            app.addlog("auto-asm script added to the trainer table: " + std::string(name));
+        }
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Turns this script into a trainer cheat (hotkey + Export Trainer).\n"
@@ -1896,6 +2513,14 @@ static void drawAutoAsm(App& app) {
 
     // ── active scripts ──
     ImGui::Separator();
+    const auto lifetimes = app.target.exec_allocations();
+    const size_t retained = (size_t)std::count_if(lifetimes.begin(), lifetimes.end(), [](const auto& cave) {
+        return cave.life != hx::ExecAllocationLife::Unpublished;
+    });
+    if (retained) {
+        ImGui::TextDisabled("Retained code caves: %zu. Published memory stays owned until target exit.", retained);
+        ImGui::TextDisabled("Disable restores entries, not saved code references. Switching/closing can wait for exit.");
+    }
     ImGui::TextColored(accent, "Active scripts (%zu)", app.aaActive.size());
     if (!app.aaActive.empty()) {
         ImGui::SameLine();
@@ -1938,14 +2563,13 @@ static void drawAutoAsm(App& app) {
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("Edit")) {
-            snprintf(app.aaCode, sizeof(app.aaCode), "%s", app.aaActive[i].source.c_str());
-            snprintf(app.aaName, sizeof(app.aaName), "%s", app.aaActive[i].name.c_str());
+            import_aa_editor(app, app.aaActive[i].source, app.aaActive[i].name);
         }
         ImGui::PopID();
     }
     if (app.aaActive.empty())
-        ImGui::TextDisabled("Nothing applied yet. Enable a script and it appears here with a Disable button.");
-    if (disableIdx >= 0) {
+        ImGui::TextDisabled("No active byte-undo records. Published cave lifetime remains owned separately.");
+    if (disableIdx >= 0 && (size_t)disableIdx < app.aaActive.size()) {
         std::string error;
         if (hx::asm_disable(app.target, app.aaActive[disableIdx], &error)) {
             app.addlog("auto-asm disabled: " + app.aaActive[disableIdx].name);
@@ -2053,7 +2677,7 @@ static void drawWatch(App& app) {
             ImGui::InputText("##v", w.value, sizeof(w.value));
             ImGui::TableSetColumnIndex(5);
             if (ImGui::SmallButton("Set"))
-                writeTyped(app, w.addr, scanTypeOf(w.type), strtod(w.value, nullptr));
+                writeTyped(app, w.addr, scanTypeOf(w.type), w.value);
             ImGui::SameLine();
             if (ImGui::SmallButton("Hex")) snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)w.addr);
             ImGui::SameLine();
@@ -2062,7 +2686,7 @@ static void drawWatch(App& app) {
         }
         ImGui::EndTable();
     }
-    if (removeIdx >= 0) app.watches.erase(app.watches.begin() + removeIdx);
+    if (removeIdx >= 0 && (size_t)removeIdx < app.watches.size()) app.watches.erase(app.watches.begin() + removeIdx);
 }
 
 // ── Find what writes/accesses an address (debugger + hardware breakpoint) ─────
@@ -2115,6 +2739,21 @@ static void drawFindWrites(App& app) {
     ImGui::TextWrapped("Arms a CPU hardware breakpoint and records the exact instructions that touch this address. "
                        "This is how you discover shared code (e.g. the ammo-decrement that hits every weapon). "
                        "The tool becomes the game's debugger while running; click Stop to detach cleanly.");
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.71f, 0.33f, 1.0f));
+    ImGui::TextWrapped("KNOWN LIMITATION: Find Writes is the only feature that uses Windows hardware breakpoints. "
+                       "In the debug-detach window, under heavy thread churn, Windows can deliver a breakpoint "
+                       "exception after the debugger has detached, which terminates the target process "
+                       "(STATUS_SINGLE_STEP). This is a documented Windows debug-API limitation (LLVM PR #115712, "
+                       "GDB windows-nat.c), not a HexForge defect. HexForge fails closed (no corruption, no forced "
+                       "detach with debt), but the target process can die. Measured: 1/40 native runs on an idle "
+                       "host, 5/40 under CPU contention. Do not point this at a process whose termination is "
+                       "unacceptable.");
+    ImGui::PopStyleColor();
+    // The acknowledgement is what makes risk explicit: clearing it disables Start
+    // again. BeginDisabled is the affordance; the explicit check is a belt-and-
+    // braces guard if a future change drops the disable.
+    ImGui::Checkbox("I understand Find Writes can terminate the target process, and accept that risk", &app.watchRiskAck);
     ImGui::Separator();
     if (!attached) { ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Attach to a target first."); return; }
 
@@ -2129,18 +2768,29 @@ static void drawFindWrites(App& app) {
     ImGui::SameLine();
     ImGui::Checkbox("writes only", &app.watchWrite);
 
-    bool running = app.watch.running();
-    if (!running) {
-        if (ImGui::Button("Start watching", ImVec2(140, 0)) && app.watchAddr[0]) {
-            uintptr_t a = (uintptr_t)strtoull(app.watchAddr, nullptr, 16);
+    bool pending = app.watch.pending();
+    if (!pending) {
+        if (!app.watchRiskAck) ImGui::BeginDisabled();
+        const bool clicked = ImGui::Button("Start watching", ImVec2(140, 0));
+        if (!app.watchRiskAck) ImGui::EndDisabled();
+        if (clicked && !app.watchRiskAck)
+            app.addlog("watch start refused: acknowledge the documented hardware-breakpoint risk first");
+        else if (clicked && app.watchAddr[0]) {
+            uint64_t address = 0;
             std::string err;
-            if (!app.watch.start(app.target.pid(), a, app.watchSize, app.watchWrite, err))
+            if (!hx::parse_uint64(app.watchAddr, 16, address) || !address || address > UINTPTR_MAX)
+                app.addlog("watch start failed: enter a complete nonzero hexadecimal address");
+            else if (!app.watch.start(app.target, static_cast<uintptr_t>(address), app.watchSize, app.watchWrite, err))
                 app.addlog("watch start failed: " + err);
             else app.addlog("watch started @ " + std::string(app.watchAddr));
         }
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.25f, 0.25f, 1));
-        if (ImGui::Button("Stop", ImVec2(140, 0))) app.watch.stop();
+        if (ImGui::Button(app.watch.running() ? "Stop" : "Retry Stop", ImVec2(140, 0))) {
+            std::string error;
+            if (!app.watch.stop(&error)) app.addlog("watch stop retained recovery: " + error);
+            else app.addlog("watch stopped; debugger ownership released");
+        }
         ImGui::PopStyleColor();
     }
     ImGui::SameLine();
@@ -2180,15 +2830,16 @@ static void drawFindWrites(App& app) {
                     snprintf(app.aobText, sizeof(app.aobText), "%s", aob.c_str());
                     app.scanKind = 1;
                     ImGui::SetClipboardText(aob.c_str());
-                    // Pre-fill a ready-to-run Lua patch using the real signature.
+                    // Signature reconstruction supplies a candidate, not safe code admission.
                     snprintf(app.luaCode, sizeof(app.luaCode),
                              "-- auto-generated from Find Writes\n"
                              "local hit = umf.aob(\"%s\")\n"
-                             "if hit then umf.nop(hit, %d); umf.log(string.format('patched @ %%X', hit))\n"
+                              "-- This is an unverified candidate, not patch admission.\n"
+                              "if hit then umf.log(string.format('candidate @ %%X; extent %d bytes', hit))\n"
                              "else umf.log('pattern not found') end\n",
                              aob.c_str(), wlen);
                     app.addlog("AOB from writer @ " + addr_to_module(app, hits[i].rip) + " = " + aob);
-                    app.toast("AOB copied -> Scanner + Lua patch ready");
+                    app.toast("AOB copied -> Scanner + Lua candidate preview");
                 } else {
                     app.toast("could not rebuild the instruction");
                 }
@@ -2222,6 +2873,58 @@ static void drawFindWrites(App& app) {
 
 // ── Struct dissector ──────────────────────────────────────────────────────────
 
+static constexpr size_t kMaxStructText = 8u << 20;
+static constexpr size_t kMaxStructFields = 16384;
+static constexpr size_t kMaxStructClassBytes = 4096;
+
+struct StructLayoutText {
+    std::vector<StructField> fields;
+    std::string className;
+};
+
+static bool struct_edit_context_valid(const App& app, uintptr_t base) {
+    if (app.structEdit < 0 || (size_t)app.structEdit >= app.structFields.size() ||
+        !app.target.attached() || app.structEditPid != app.target.pid() || base != app.structEditBase) return false;
+    const auto& field = app.structFields[(size_t)app.structEdit];
+    uintptr_t address = 0;
+    return field.type == app.structEditType && field.offset == app.structEditOffset &&
+           struct_field_span(base, field.offset, field.type, address) && address == app.structEditAddr;
+}
+
+static void clear_struct_layout(App& app) {
+    cancel_struct_edit(app);
+    app.structFields.clear();
+    app.structClass.clear();
+    app.structStatus.clear();
+}
+
+static bool struct_add_field(App& app) {
+    if (app.structFields.size() >= kMaxStructFields) {
+        app.addlog("Struct add field failed: the 16384-field budget is full");
+        return false;
+    }
+    StructField field;
+    if (!app.structFields.empty()) {
+        const auto& last = app.structFields.back();
+        if (!valid_field_type(last.type) || last.offset < 0 || last.offset > INT_MAX - kFieldTypes[last.type].size) {
+            app.addlog("Struct add field failed: invalid type or signed offset overflow");
+            return false;
+        }
+        field.offset = last.offset + kFieldTypes[last.type].size;
+    }
+    try { app.structFields.push_back(field); }
+    catch (const std::bad_alloc&) { app.addlog("Struct add field failed: not enough memory"); return false; }
+    cancel_struct_edit(app);
+    return true;
+}
+
+static bool struct_remove_field(App& app, size_t index) {
+    if (index >= app.structFields.size()) return false;
+    cancel_struct_edit(app);
+    app.structFields.erase(app.structFields.begin() + index);
+    return true;
+}
+
 // Read an MSVC RTTI class name for a polymorphic object at `base`.
 //   [base]      -> vtable
 //   [vtable-8]  -> CompleteObjectLocator (COL)
@@ -2230,21 +2933,25 @@ static void drawFindWrites(App& app) {
 // The image base is the module that contains the COL. Returns "" when the
 // object isn't polymorphic or anything looks wrong - this is best-effort.
 static std::string rtti_class_name(App& app, uintptr_t base) {
-    if (!base) return "";
+    uintptr_t address = 0;
+    if (!checked_span(base, 0, 8, address)) return "";
     uintptr_t vt = 0;
-    if (!app.target.read(base, &vt, 8) || vt < 0x10000) return "";
+    if (!app.target.read(address, &vt, 8) || vt < 0x10000) return "";
     uintptr_t col = 0;
-    if (!app.target.read(vt - 8, &col, 8) || col < 0x10000) return "";
+    if (!checked_span(vt - 8, 0, 8, address) || !app.target.read(address, &col, 8) || col < 0x10000) return "";
 
     uintptr_t modBase = 0;
     for (const auto& m : app.modules)
-        if (col >= m.base && col < m.base + m.size) { modBase = m.base; break; }
+        if (col >= m.base && col - m.base < m.size) { modBase = m.base; break; }
     if (!modBase) return "";
 
     uint32_t tdRel = 0;
-    if (!app.target.read(col + 12, &tdRel, 4) || !tdRel) return "";
+    if (!checked_span(col, 12, 4, address) || !app.target.read(address, &tdRel, 4) || !tdRel) return "";
     char raw[160] = {};
-    if (!app.target.read(modBase + tdRel + 16, raw, sizeof(raw) - 1)) return "";
+    uintptr_t descriptor = 0;
+    if (!checked_span(modBase, tdRel, 16, descriptor) ||
+        !checked_span(descriptor, 16, sizeof(raw) - 1, address) ||
+        !app.target.read(address, raw, sizeof(raw) - 1)) return "";
     raw[sizeof(raw) - 1] = 0;
 
     std::string s = raw;
@@ -2278,8 +2985,7 @@ static std::string rtti_class_name(App& app, uintptr_t base) {
 // are recognised; everything else falls back to integers. It is a starting
 // point you then rename - exactly how ReClass is used in practice.
 static void struct_analyze(App& app, uintptr_t base) {
-    app.structFields.clear();
-    app.structClass.clear();
+    clear_struct_layout(app);
     if (!base || !app.target.attached()) return;
 
     app.structClass = rtti_class_name(app, base);
@@ -2294,14 +3000,15 @@ static void struct_analyze(App& app, uintptr_t base) {
     for (int r = 0; r < app.structRows && produced < 512; ++r) {
         int off = r * 8;
         uint8_t b[8] = {};
-        if (!app.target.read(base + off, b, 8)) break;
+        uintptr_t address = 0;
+        if (!checked_span(base, (size_t)off, 8, address) || !app.target.read(address, b, 8)) break;
 
         uintptr_t q = 0;
         memcpy(&q, b, 8);
         bool looks_ptr = false;
         if (q >= 0x10000 && q < 0x00007FFFFFFFFFFFULL) {
             uint8_t probe = 0;
-            looks_ptr = app.target.read(q, &probe, 1);   // actually mapped?
+            looks_ptr = checked_span(q, 0, 1, address) && app.target.read(address, &probe, 1);
         }
 
         StructField f;
@@ -2335,116 +3042,305 @@ static void struct_analyze(App& app, uintptr_t base) {
     app.structStatus = st;
 }
 
-static std::string struct_field_text(App& app, uintptr_t addr, int type) {
-    const int sz = kFieldTypes[type].size;
-    uint8_t b[40] = {};
-    if (!app.target.read(addr, b, (size_t)sz)) return "??";
-    char out[128];
+static bool read_struct_field(const App& app, uintptr_t base, int offset, int type,
+                              uint8_t (&out)[32], std::string* error = nullptr) {
+    uintptr_t address = 0;
+    if (!struct_field_span(base, offset, type, address))
+        return input_error(error, "invalid Struct type, offset, or address span");
+    uint8_t staged[32] = {};
+    if (!app.target.read(address, staged, (size_t)kFieldTypes[type].size))
+        return input_error(error, "could not read the complete Struct field");
+    memcpy(out, staged, sizeof(staged));
+    return true;
+}
+
+static std::string format_struct_bytes(App& app, const uint8_t* b, int type, bool editable) {
+    if (!valid_field_type(type)) return "??";
+    char out[128] = {};
     const char* tn = kFieldTypes[type].name;
-    if (!strcmp(tn, "int32"))   snprintf(out, sizeof(out), "%d", *(int32_t*)b);
-    else if (!strcmp(tn, "uint32")) snprintf(out, sizeof(out), "%u", *(uint32_t*)b);
-    else if (!strcmp(tn, "float"))  snprintf(out, sizeof(out), "%.4f", *(float*)b);
-    else if (!strcmp(tn, "int64"))  snprintf(out, sizeof(out), "%lld", (long long)*(int64_t*)b);
-    else if (!strcmp(tn, "double")) snprintf(out, sizeof(out), "%.6f", *(double*)b);
-    else if (!strcmp(tn, "int16"))  snprintf(out, sizeof(out), "%d", *(int16_t*)b);
-    else if (!strcmp(tn, "uint16")) snprintf(out, sizeof(out), "%u", *(uint16_t*)b);
-    else if (!strcmp(tn, "int8"))   snprintf(out, sizeof(out), "%d", *(int8_t*)b);
+    if (!strcmp(tn, "int32"))   snprintf(out, sizeof(out), "%d", unpack_value<int32_t>(b));
+    else if (!strcmp(tn, "uint32")) snprintf(out, sizeof(out), "%u", unpack_value<uint32_t>(b));
+    else if (!strcmp(tn, "float"))  snprintf(out, sizeof(out), editable ? "%.9g" : "%.4f", unpack_value<float>(b));
+    else if (!strcmp(tn, "int64"))  snprintf(out, sizeof(out), "%lld", (long long)unpack_value<int64_t>(b));
+    else if (!strcmp(tn, "double")) snprintf(out, sizeof(out), editable ? "%.17g" : "%.6f", unpack_value<double>(b));
+    else if (!strcmp(tn, "int16"))  snprintf(out, sizeof(out), "%d", unpack_value<int16_t>(b));
+    else if (!strcmp(tn, "uint16")) snprintf(out, sizeof(out), "%u", (unsigned)unpack_value<uint16_t>(b));
+    else if (!strcmp(tn, "int8"))   snprintf(out, sizeof(out), "%d", unpack_value<int8_t>(b));
     else if (!strcmp(tn, "uint8"))  snprintf(out, sizeof(out), "%u", (unsigned)b[0]);
     else if (!strcmp(tn, "bool"))   snprintf(out, sizeof(out), "%s", b[0] ? "true" : "false");
-    else if (!strcmp(tn, "vec3"))   snprintf(out, sizeof(out), "%.3f, %.3f, %.3f",
-                                             *(float*)b, *(float*)(b + 4), *(float*)(b + 8));
+    else if (!strcmp(tn, "vec3"))   snprintf(out, sizeof(out), editable ? "%.9g, %.9g, %.9g" : "%.3f, %.3f, %.3f",
+                                             unpack_value<float>(b), unpack_value<float>(b + 4), unpack_value<float>(b + 8));
     else if (!strcmp(tn, "string")) {
-        b[sizeof(b) - 1] = 0;
+        size_t length = 0;
+        while (length < 32 && b[length]) ++length;
         bool printable = true;
-        for (int i = 0; i < 16 && b[i]; ++i)
+        for (size_t i = 0; i < 16 && i < length; ++i)
             if (b[i] < 0x20 || b[i] > 0x7E) { printable = false; break; }
-        snprintf(out, sizeof(out), "%s", printable ? (const char*)b : "(not text)");
+        return editable || printable ? std::string((const char*)b, length) : "(not text)";
     } else if (!strcmp(tn, "pointer")) {
-        uintptr_t p = 0;
-        memcpy(&p, b, 8);
-        std::string mod = addr_to_module(app, p);
+        uint64_t p = unpack_value<uint64_t>(b);
+        std::string mod = !editable && p <= UINTPTR_MAX ? addr_to_module(app, (uintptr_t)p) : "";
         if (!mod.empty()) snprintf(out, sizeof(out), "%016llX -> %s", (unsigned long long)p, mod.c_str());
         else snprintf(out, sizeof(out), "%016llX", (unsigned long long)p);
-    } else {   // hex64
-        uintptr_t p = 0;
-        memcpy(&p, b, 8);
-        snprintf(out, sizeof(out), "%016llX", (unsigned long long)p);
+    } else if (!strcmp(tn, "hex64")) {
+        snprintf(out, sizeof(out), "%016llX", (unsigned long long)unpack_value<uint64_t>(b));
+    } else {
+        return "??";
     }
     return out;
 }
 
-static void struct_write_field(App& app, uintptr_t addr, int type, const char* text) {
+static std::string struct_field_text(App& app, uintptr_t base, int offset, int type, bool editable = false) {
+    uint8_t bytes[32] = {};
+    if (!read_struct_field(app, base, offset, type, bytes)) return "??";
+    return format_struct_bytes(app, bytes, type, editable);
+}
+
+static bool parse_struct_value(int type, std::string_view text, uint8_t (&out)[32], std::string* error = nullptr) {
+    if (!valid_field_type(type)) return input_error(error, "invalid Struct field type");
+    if (text.find('\0') != std::string_view::npos) return input_error(error, "embedded NUL in a Struct value");
+    uint8_t staged[32] = {};
     const char* tn = kFieldTypes[type].name;
-    uint8_t b[16] = {};
-    int sz = kFieldTypes[type].size;
-    if (!strcmp(tn, "float"))       *(float*)b = (float)strtod(text, nullptr);
-    else if (!strcmp(tn, "double")) *(double*)b = strtod(text, nullptr);
-    else if (!strcmp(tn, "int64") || !strcmp(tn, "pointer") || !strcmp(tn, "hex64"))
-        *(int64_t*)b = (int64_t)strtoll(text, nullptr, 0);
-    else if (!strcmp(tn, "int16") || !strcmp(tn, "uint16"))
-        *(int16_t*)b = (int16_t)strtol(text, nullptr, 0);
-    else if (!strcmp(tn, "int8") || !strcmp(tn, "uint8") || !strcmp(tn, "bool"))
-        b[0] = (uint8_t)strtol(text, nullptr, 0);
-    else if (!strcmp(tn, "vec3")) {
-        float v[3] = { 0, 0, 0 };
-        sscanf_s(text, "%f , %f , %f", &v[0], &v[1], &v[2]);
-        memcpy(b, v, 12);
-    } else *(int32_t*)b = (int32_t)strtol(text, nullptr, 0);
-    if (sz > (int)sizeof(b)) sz = (int)sizeof(b);
-    app.target.write(addr, b, (size_t)sz);
+    int sharedType = -1;
+    if (struct_trainer_type(type, sharedType)) {
+        if (!hx::parse_typed_value(scanTypeOf(sharedType), text, staged, error)) return false;
+    } else if (!strcmp(tn, "string")) {
+        if (text.size() > 31) return input_error(error, "string fields allow at most 31 payload bytes");
+        if (!text.empty()) memcpy(staged, text.data(), text.size());
+    } else if (!strcmp(tn, "bool")) {
+        text = trim_input(text);
+        if (text_equal_ci(text, "true") || text == "1") staged[0] = 1;
+        else if (!text_equal_ci(text, "false") && text != "0")
+            return input_error(error, "bool must be true, false, 0, or 1");
+    } else if (!strcmp(tn, "vec3")) {
+        size_t start = 0;
+        for (int i = 0; i < 3; ++i) {
+            size_t comma = text.find(',', start);
+            if ((i < 2 && comma == std::string_view::npos) || (i == 2 && comma != std::string_view::npos))
+                return input_error(error, "vec3 requires exactly three comma-separated finite floats");
+            std::string_view token = text.substr(start, comma == std::string_view::npos ? comma : comma - start);
+            if (!hx::parse_typed_value(hx::ScanType::F32, token, staged + i * 4, error)) return false;
+            if (!std::isfinite(unpack_value<float>(staged + i * 4))) return input_error(error, "vec3 components must be finite");
+            if (i < 2) start = comma + 1;
+        }
+    } else if (!strcmp(tn, "pointer") || !strcmp(tn, "hex64")) {
+        uint64_t value = 0;
+        if (!parse_hex_uint(text, value)) return input_error(error, "pointer/hex64 requires complete unsigned hexadecimal");
+        memcpy(staged, &value, sizeof(value));
+    } else if (!strcmp(tn, "uint8") || !strcmp(tn, "uint16") || !strcmp(tn, "uint32")) {
+        text = trim_input(text);
+        uint64_t value = 0;
+        int base = text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X') ? 16 : 10;
+        uint64_t maximum = !strcmp(tn, "uint8") ? UINT8_MAX : !strcmp(tn, "uint16") ? UINT16_MAX : UINT32_MAX;
+        if (text.empty() || text.front() == '-' || text.front() == '+' ||
+            !hx::parse_uint64(text, base, value) || value > maximum)
+            return input_error(error, "unsigned Struct value is invalid or out of range");
+        if (!strcmp(tn, "uint8")) { uint8_t v = (uint8_t)value; memcpy(staged, &v, sizeof(v)); }
+        else if (!strcmp(tn, "uint16")) { uint16_t v = (uint16_t)value; memcpy(staged, &v, sizeof(v)); }
+        else { uint32_t v = (uint32_t)value; memcpy(staged, &v, sizeof(v)); }
+    } else return input_error(error, "unsupported Struct value type");
+    memcpy(out, staged, sizeof(staged));
+    return true;
+}
+
+static bool struct_write_field(App& app, uintptr_t base, int offset, int type, std::string_view text,
+                                std::string* error = nullptr) {
+    uintptr_t address = 0;
+    if (!struct_field_span(base, offset, type, address))
+        return input_error(error, "invalid Struct type, offset, or address span");
+    uint8_t bytes[32] = {};
+    if (!parse_struct_value(type, text, bytes, error)) return false;
+    if (!app.target.write(address, bytes, (size_t)kFieldTypes[type].size))
+        return input_error(error, "could not write the complete Struct field");
+    return true;
+}
+
+static bool begin_struct_edit(App& app, size_t index, uintptr_t base) {
+    std::string error;
+    if (index >= app.structFields.size() || index > INT_MAX) {
+        app.addlog("Struct edit failed: stale field index");
+        return false;
+    }
+    const auto& field = app.structFields[index];
+    uint8_t bytes[32] = {};
+    uintptr_t address = 0;
+    if (!struct_field_span(base, field.offset, field.type, address) ||
+        !read_struct_field(app, base, field.offset, field.type, bytes, &error)) {
+        app.addlog("Struct edit failed: " + (error.empty() ? "invalid field span" : error));
+        return false;
+    }
+    std::string text = format_struct_bytes(app, bytes, field.type, true);
+    if (!copy_ui_text(app.structEditBuf, text)) {
+        app.addlog("Struct edit failed: the complete editable value does not fit");
+        return false;
+    }
+    app.structEdit = (int)index;
+    app.structEditBase = base;
+    app.structEditAddr = address;
+    app.structEditOffset = field.offset;
+    app.structEditType = field.type;
+    app.structEditPid = app.target.pid();
+    return true;
+}
+
+static bool commit_struct_edit(App& app, uintptr_t base) {
+    if (!struct_edit_context_valid(app, base)) {
+        app.addlog("Struct write failed: stale field, type, base, or target context");
+        cancel_struct_edit(app);
+        return false;
+    }
+    std::string error;
+    if (!struct_write_field(app, app.structEditBase, app.structEditOffset, app.structEditType, app.structEditBuf, &error)) {
+        app.addlog("Struct write failed: " + error);
+        app.toast("Struct write failed - see Log");
+        return false;
+    }
+    std::string_view name;
+    const auto& field = app.structFields[(size_t)app.structEdit];
+    if (!ui_buffer_text(field.name, sizeof(field.name), name) || name.empty()) name = "field";
+    app.addlog("struct write " + std::string(name) + " = " + app.structEditBuf);
+    cancel_struct_edit(app);
+    return true;
+}
+
+static bool follow_struct_field(App& app, uintptr_t base, size_t index) {
+    if (index >= app.structFields.size()) { app.addlog("Struct follow failed: stale field index"); return false; }
+    const auto& field = app.structFields[index];
+    uint8_t bytes[32] = {};
+    std::string error;
+    if (field.type != field_type_by_name("pointer") ||
+        !read_struct_field(app, base, field.offset, field.type, bytes, &error)) {
+        app.addlog("Struct follow failed: " + (error.empty() ? "not a pointer field" : error));
+        return false;
+    }
+    uint64_t pointer = unpack_value<uint64_t>(bytes);
+    if (!pointer || pointer > UINTPTR_MAX) { app.addlog("Struct follow failed: invalid pointer address"); return false; }
+    app.structBack.push_back(base);
+    snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)pointer);
+    struct_analyze(app, (uintptr_t)pointer);
+    return true;
 }
 
 // .hxs layout file: type names (not indices) so the file survives reordering.
-static bool save_struct_layout(const App& app, const std::string& path) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
-    fprintf(f, "HEXSTRUCT1\n");
-    if (!app.structClass.empty()) fprintf(f, "#CLASS=%s\n", app.structClass.c_str());
-    for (const auto& fl : app.structFields)
-        fprintf(f, "%X|%s|%s\n", fl.offset, kFieldTypes[fl.type].name, fl.name);
-    fclose(f);
+static bool parse_struct_layout_text(std::string_view text, StructLayoutText& out, std::string* error = nullptr) {
+    try {
+        StructLayoutText staged;
+        bool header = false;
+        bool ok = parse_text_rows(text, kMaxStructText, kMaxStructFields + 2, kMaxMapRowBytes,
+            [&](std::string_view row) {
+                if (row.empty()) return true;
+                if (row == "HEXSTRUCT1") {
+                    if (header || !staged.fields.empty()) return input_error(error, "duplicate or misplaced HEXSTRUCT1 header");
+                    header = true;
+                    return true;
+                }
+                if (row.front() == '#') {
+                    if (row.substr(0, 7) == "#CLASS=") {
+                        if (row.size() - 7 > kMaxStructClassBytes) return input_error(error, "class name exceeds 4096 bytes");
+                        staged.className.assign(row.substr(7));
+                    }
+                    return true;
+                }
+                if (staged.fields.size() >= kMaxStructFields) return input_error(error, "too many Struct fields");
+                size_t p1 = row.find('|');
+                if (p1 == std::string_view::npos) return input_error(error, "expected offset|type|optional name");
+                size_t p2 = row.find('|', p1 + 1);
+                uint64_t offset = 0;
+                if (!parse_hex_uint(row.substr(0, p1), offset) || offset > INT_MAX)
+                    return input_error(error, "Struct offset must be nonnegative hexadecimal at most INT_MAX");
+                std::string_view type = row.substr(p1 + 1, p2 == std::string_view::npos ? p2 : p2 - p1 - 1);
+                StructField field;
+                field.offset = (int)offset;
+                field.type = field_type_by_name(type);
+                if (!valid_field_type(field.type)) return input_error(error, "unknown Struct type name");
+                std::string_view name = p2 == std::string_view::npos ? std::string_view() : row.substr(p2 + 1);
+                if (!copy_ui_text(field.name, name)) return input_error(error, "field name exceeds 47 bytes");
+                staged.fields.push_back(field); // Order and overlapping interpretations are intentional.
+                return true;
+            }, error);
+        if (!ok) return false;
+        if (!header && staged.fields.empty()) return input_error(error, "empty layout requires an explicit HEXSTRUCT1 header");
+        out = std::move(staged);
+        return true;
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to parse the Struct layout"); }
+}
+
+static bool serialize_struct_layout_text(const std::vector<StructField>& fields, std::string_view className,
+                                         std::string& out, std::string* error = nullptr) {
+    if (fields.size() > kMaxStructFields || className.size() > kMaxStructClassBytes ||
+        className.find('\0') != std::string_view::npos || className.find_first_of("\r\n") != std::string_view::npos)
+        return input_error(error, "invalid class name or too many Struct fields to save");
+    try {
+        std::string staged = "HEXSTRUCT1\n";
+        if (!className.empty()) { staged += "#CLASS="; staged += className; staged += '\n'; }
+        for (const auto& field : fields) {
+            std::string_view name;
+            if (!valid_field_type(field.type) || field.offset < 0 ||
+                !ui_buffer_text(field.name, sizeof(field.name), name) || name.find_first_of("\r\n") != std::string_view::npos)
+                return input_error(error, "invalid field type, offset, or name to save");
+            char prefix[32];
+            int count = snprintf(prefix, sizeof(prefix), "%X|%s|", (unsigned)field.offset, kFieldTypes[field.type].name);
+            if (count < 0 || (size_t)count >= sizeof(prefix)) return input_error(error, "field prefix cannot be serialized completely");
+            std::string row = prefix;
+            row += name;
+            if (row.size() > kMaxMapRowBytes || row.size() + 1 > kMaxStructText - staged.size())
+                return input_error(error, "serialized layout exceeds a text or physical-row budget");
+            staged += row;
+            staged += '\n';
+        }
+        StructLayoutText checked;
+        if (!parse_struct_layout_text(staged, checked, error)) return false;
+        out.swap(staged);
+        return true;
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to serialize the Struct layout"); }
+}
+
+static bool load_struct_layout_text(App& app, std::string_view text, std::string* error = nullptr) {
+    StructLayoutText staged;
+    std::string why;
+    auto fail = [&] {
+        app.addlog("Struct layout load failed: " + why);
+        return input_error(error, why);
+    };
+    if (!parse_struct_layout_text(text, staged, &why)) return fail();
+    try {
+        std::string status = std::to_string(staged.fields.size()) + " fields loaded";
+        app.structFields.swap(staged.fields);
+        app.structClass.swap(staged.className);
+        app.structStatus.swap(status);
+        cancel_struct_edit(app);
+        return true;
+    } catch (const std::bad_alloc&) { why = "not enough memory to prepare the layout status"; return fail(); }
+}
+
+static bool save_struct_layout(App& app, const std::string& path) {
+    std::string text, error;
+    if (!serialize_struct_layout_text(app.structFields, app.structClass, text, &error) ||
+        !hx::save_file(u2w(path), text, &error)) {
+        app.addlog("Struct layout save failed: " + error);
+        return false;
+    }
     return true;
 }
 
 static bool load_struct_layout(App& app, const std::string& path) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
-    std::vector<StructField> out;
-    std::string cls;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        std::string s(line);
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-        if (s.empty() || s == "HEXSTRUCT1") continue;
-        if (s[0] == '#') {
-            if (s.rfind("#CLASS=", 0) == 0) cls = s.substr(7);
-            continue;
-        }
-        size_t p1 = s.find('|');
-        if (p1 == std::string::npos) continue;
-        size_t p2 = s.find('|', p1 + 1);
-        StructField fl;
-        fl.offset = (int)strtol(s.substr(0, p1).c_str(), nullptr, 16);
-        std::string tn = s.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1);
-        fl.type = field_type_by_name(tn.c_str());
-        if (p2 != std::string::npos)
-            snprintf(fl.name, sizeof(fl.name), "%s", s.substr(p2 + 1).c_str());
-        out.push_back(fl);
+    std::string text, error;
+    if (!hx::read_file(u2w(path), kMaxStructText, text, &error)) {
+        app.addlog("Struct layout load failed: " + error);
+        return false;
     }
-    fclose(f);
-    app.structFields = std::move(out);
-    app.structClass = cls;
-    app.structStatus = std::to_string(app.structFields.size()) + " fields loaded";
-    return true;
+    return load_struct_layout_text(app, text);
 }
 
 static void drawStruct(App& app) {
     bool attached = app.target.attached();
 
     ImGui::SetNextItemWidth(200);
-    ImGui::InputTextWithHint("##sa", "base address (hex)", app.structAddr, sizeof(app.structAddr));
+    if (ImGui::InputTextWithHint("##sa", "base address (hex)", app.structAddr, sizeof(app.structAddr))) cancel_struct_edit(app);
     ImGui::SameLine();
-    uintptr_t base = (uintptr_t)strtoull(app.structAddr, nullptr, 16);
+    uint64_t baseBits = 0;
+    uintptr_t base = parse_hex_uint(app.structAddr, baseBits) && baseBits <= UINTPTR_MAX ? (uintptr_t)baseBits : 0;
+    if (app.structEdit >= 0 && !struct_edit_context_valid(app, base)) cancel_struct_edit(app);
     if (!attached || !base) ImGui::BeginDisabled();
     if (ImGui::Button("Analyze")) {
         struct_analyze(app, base);
@@ -2464,6 +3360,7 @@ static void drawStruct(App& app) {
             app.structBack.pop_back();
             snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)prev);
             struct_analyze(app, prev);
+            base = prev;
         }
         ImGui::SameLine();
     }
@@ -2480,15 +3377,9 @@ static void drawStruct(App& app) {
         ImGui::SetTooltip("Layouts are per-class, not per-address: name the fields once,\n"
                           "then load them onto any object of that type next session.");
     ImGui::SameLine();
-    if (ImGui::Button("+ field")) {
-        StructField f;
-        f.offset = app.structFields.empty()
-                       ? 0
-                       : app.structFields.back().offset + kFieldTypes[app.structFields.back().type].size;
-        app.structFields.push_back(f);
-    }
+    if (ImGui::Button("+ field")) struct_add_field(app);
     ImGui::SameLine();
-    if (ImGui::Button("Clear")) { app.structFields.clear(); app.structClass.clear(); app.structStatus.clear(); }
+    if (ImGui::Button("Clear")) clear_struct_layout(app);
 
     if (!app.structClass.empty()) {
         ImGui::TextColored(accent_color(app.accent), "class %s", app.structClass.c_str());
@@ -2517,50 +3408,50 @@ static void drawStruct(App& app) {
         int removeIdx = -1, followIdx = -1;
         for (size_t i = 0; i < app.structFields.size(); ++i) {
             auto& fl = app.structFields[i];
-            uintptr_t addr = base + (uintptr_t)fl.offset;
+            uintptr_t addr = 0;
+            bool spanOk = struct_field_span(base, fl.offset, fl.type, addr);
             ImGui::TableNextRow();
             ImGui::PushID((int)(9000 + i));
 
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("+%X", fl.offset);
-            if (ImGui::IsItemHovered())
+            if (spanOk && ImGui::IsItemHovered())
                 ImGui::SetTooltip("%016llX", (unsigned long long)addr);
 
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-1);
-            if (ImGui::BeginCombo("##ty", kFieldTypes[fl.type].name)) {
+            if (ImGui::BeginCombo("##ty", valid_field_type(fl.type) ? kFieldTypes[fl.type].name : "invalid")) {
                 for (int t = 0; t < kFieldTypeCount; ++t)
-                    if (ImGui::Selectable(kFieldTypes[t].name, t == fl.type)) fl.type = t;
+                    if (ImGui::Selectable(kFieldTypes[t].name, t == fl.type) && fl.type != t) {
+                        fl.type = t;
+                        cancel_struct_edit(app);
+                    }
                 ImGui::EndCombo();
             }
+            spanOk = struct_field_span(base, fl.offset, fl.type, addr);
 
             ImGui::TableSetColumnIndex(2);
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint("##nm", "name it", fl.name, sizeof(fl.name));
 
             ImGui::TableSetColumnIndex(3);
-            if (app.structEdit == (int)i) {
-                ImGui::SetNextItemWidth(160);
+            if (!spanOk) {
+                ImGui::TextDisabled("invalid type/offset/span");
+            } else if (app.structEdit == (int)i) {
+                ImGui::SetNextItemWidth(-28);
                 if (ImGui::InputText("##ev", app.structEditBuf, sizeof(app.structEditBuf),
-                                     ImGuiInputTextFlags_EnterReturnsTrue)) {
-                    struct_write_field(app, addr, fl.type, app.structEditBuf);
-                    app.addlog("struct write " + std::string(fl.name[0] ? fl.name : "field") + " = " +
-                               app.structEditBuf);
-                    app.structEdit = -1;
-                }
+                                     ImGuiInputTextFlags_EnterReturnsTrue)) commit_struct_edit(app, base);
                 ImGui::SameLine();
-                if (ImGui::SmallButton("x")) app.structEdit = -1;
+                if (ImGui::SmallButton("x")) cancel_struct_edit(app);
             } else {
-                std::string v = struct_field_text(app, addr, fl.type);
+                std::string v = struct_field_text(app, base, fl.offset, fl.type);
                 ImGui::TextUnformatted(v.c_str());
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                    app.structEdit = (int)i;
-                    snprintf(app.structEditBuf, sizeof(app.structEditBuf), "%s", v.c_str());
-                }
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) begin_struct_edit(app, i, base);
             }
 
             ImGui::TableSetColumnIndex(4);
-            if (!strcmp(kFieldTypes[fl.type].name, "pointer")) {
+            ImGui::BeginDisabled(!spanOk);
+            if (fl.type == field_type_by_name("pointer")) {
                 if (ImGui::SmallButton("Follow")) followIdx = (int)i;
                 ImGui::SameLine();
             }
@@ -2568,25 +3459,26 @@ static void drawStruct(App& app) {
                 snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)addr);
                 app.pendingTab = "Hex";
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::SmallButton("X")) removeIdx = (int)i;
 
             if (ImGui::BeginPopupContextItem("fctx")) {
-                if (ImGui::MenuItem("Edit value")) {
-                    app.structEdit = (int)i;
-                    snprintf(app.structEditBuf, sizeof(app.structEditBuf), "%s",
-                             struct_field_text(app, addr, fl.type).c_str());
+                if (ImGui::MenuItem("Edit value", nullptr, false, spanOk)) begin_struct_edit(app, i, base);
+                if (ImGui::MenuItem("Add to Trainer", nullptr, false, spanOk)) {
+                    int st = -1;
+                    std::string error;
+                    if (!struct_trainer_type(fl.type, st, &error)) {
+                        app.addlog("Struct Trainer conversion failed: " + error);
+                        app.toast("Struct type cannot be exported - see Log");
+                    } else {
+                        size_t previous = app.cheats.size();
+                        add_cheat_from(app, addr, st);
+                        if (app.cheats.size() > previous && !app.cheats.empty() && fl.name[0])
+                            copy_ui_text(app.cheats.back().label, fl.name);
+                    }
                 }
-                if (ImGui::MenuItem("Add to Trainer")) {
-                    const char* tn = kFieldTypes[fl.type].name;
-                    int st = !strcmp(tn, "float") ? 4 : !strcmp(tn, "double") ? 5
-                             : !strcmp(tn, "int64") ? 3 : !strcmp(tn, "int16") ? 1
-                             : !strcmp(tn, "int8") ? 0 : 2;
-                    add_cheat_from(app, addr, st);
-                    if (fl.name[0])
-                        snprintf(app.cheats.back().label, sizeof(app.cheats.back().label), "%s", fl.name);
-                }
-                if (ImGui::MenuItem("Watch who writes this")) {
+                if (ImGui::MenuItem("Watch who writes this", nullptr, false, spanOk)) {
                     snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)addr);
                     app.pendingTab = "Find Writes";
                 }
@@ -2601,16 +3493,9 @@ static void drawStruct(App& app) {
         }
         ImGui::EndTable();
 
-        if (followIdx >= 0) {
-            uintptr_t p = 0;
-            if (app.target.read(base + app.structFields[followIdx].offset, &p, 8) && p) {
-                app.structBack.push_back(base);
-                snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)p);
-                struct_analyze(app, p);
-                app.structEdit = -1;
-            }
-        }
-        if (removeIdx >= 0) app.structFields.erase(app.structFields.begin() + removeIdx);
+        bool followed = followIdx >= 0 && follow_struct_field(app, base, (size_t)followIdx);
+        // A successful Follow replaced the layout; pending indices belonged to the old one.
+        if (!followed && removeIdx >= 0) struct_remove_field(app, (size_t)removeIdx);
     }
     ImGui::EndChild();
 }
@@ -2794,11 +3679,7 @@ static int hk_index(int vk) { return hx::hk_index(vk); }
 static int hk_vk(int index) { return hx::hk_vk(index); }
 
 static std::wstring widen(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
-    return w;
+    return u2w(s);
 }
 
 // Native open/save file dialog. Returns a UTF-8 path, or "" if cancelled.
@@ -2814,75 +3695,123 @@ static std::string pick_file(bool save, const wchar_t* filter, const wchar_t* de
     ofn.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST);
     BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
     if (!ok) return "";
-    int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(n > 0 ? n - 1 : 0, 0);
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, buf, -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return w2u(buf);
 }
 
 // Build a shareable trainer document from the current table.
-static hx::TrainerDoc trainer_doc(App& app) {
-    hx::TrainerDoc d;
-    d.title = app.trainerTitle[0] ? app.trainerTitle : "Hexforge Trainer";
-    d.target = !app.attachedName.empty() ? app.attachedName : app.selectedName;
-    d.github = app.trainerGithub;
-    d.discord = app.trainerDiscord;
-    d.author = app.trainerAuthor;
-    d.version = app.trainerVersion;
-    d.cheats = app.cheats;
-    return d;
+static bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error = nullptr) {
+    std::string_view title, github, discord, author, version;
+    if (!ui_buffer_text(app.trainerTitle, sizeof(app.trainerTitle), title) ||
+        !ui_buffer_text(app.trainerGithub, sizeof(app.trainerGithub), github) ||
+        !ui_buffer_text(app.trainerDiscord, sizeof(app.trainerDiscord), discord) ||
+        !ui_buffer_text(app.trainerAuthor, sizeof(app.trainerAuthor), author) ||
+        !ui_buffer_text(app.trainerVersion, sizeof(app.trainerVersion), version))
+        return input_error(error, "unterminated trainer UI metadata");
+    if (app.cheats.size() > hx::kMaxTrainerEntries) return input_error(error, "too many trainer entries");
+    try {
+        hx::TrainerDoc staged;
+        staged.title = title.empty() ? "Hexforge Trainer" : std::string(title);
+        staged.target = !app.trainerTarget.empty() ? app.trainerTarget :
+                        !app.attachedName.empty() ? app.attachedName : app.selectedName;
+        staged.github.assign(github);
+        staged.discord.assign(discord);
+        staged.author.assign(author);
+        staged.version.assign(version);
+        staged.cheats = app.cheats;
+        out = std::move(staged);
+        return true;
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare the trainer document"); }
 }
 
 static std::string read_whole_file(const std::wstring& path) {
-    FILE* f = nullptr;
-    _wfopen_s(&f, path.c_str(), L"rb");
-    if (!f) return {};
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::string s(sz > 0 ? (size_t)sz : 0, 0);
-    if (sz > 0) { size_t got = fread(s.data(), 1, (size_t)sz, f); s.resize(got); }
-    fclose(f);
-    return s;
+    std::string text;
+    if (!hx::read_file(path, 1u << 20, text)) return {};
+    return text;
 }
 
 static void save_trainer(App& app) {
-    std::wstring path = exe_dir() + widen(app.trainerFile);
-    std::string text = hx::serialize_trainer(trainer_doc(app));
-    FILE* f = nullptr;
-    _wfopen_s(&f, path.c_str(), L"wb");
-    if (!f) { app.addlog("save failed"); return; }
-    fwrite(text.data(), 1, text.size(), f);
-    fclose(f);
-    app.addlog(std::string("saved ") + app.trainerFile + " (" + std::to_string(app.cheats.size()) + " cheats)");
+    std::string_view file;
+    hx::TrainerDoc doc;
+    std::string error;
+    if (!ui_buffer_text(app.trainerFile, sizeof(app.trainerFile), file) || file.empty()) {
+        app.addlog("trainer save failed: missing or unterminated filename");
+        return;
+    }
+    if (!trainer_doc(app, doc, &error)) { app.addlog("trainer save failed: " + error); return; }
+    std::string text = hx::serialize_trainer(doc);
+    if (text.empty()) { app.addlog("trainer save failed: invalid document or exceeded trainer budgets"); return; }
+    if (!hx::save_file(exe_dir() + widen(std::string(file)), text, &error)) {
+        app.addlog("trainer save failed: " + error);
+        return;
+    }
+    app.addlog("saved " + std::string(file) + " (" + std::to_string(app.cheats.size()) + " cheats)");
+}
+
+static bool publish_trainer_doc(App& app, hx::TrainerDoc&& doc, std::string* error = nullptr) {
+    // Check every fixed UI destination before moving the table or copying metadata.
+    if (!fits_ui_text(doc.title, sizeof(app.trainerTitle)) ||
+        !fits_ui_text(doc.github, sizeof(app.trainerGithub)) ||
+        !fits_ui_text(doc.discord, sizeof(app.trainerDiscord)) ||
+        !fits_ui_text(doc.author, sizeof(app.trainerAuthor)) ||
+        !fits_ui_text(doc.version, sizeof(app.trainerVersion)))
+        return input_error(error, "trainer metadata does not fit the UI (title/author 63, links 159, version 23 bytes)");
+    for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) {
+        return input_error(error, "disable active code cheats before replacing the table");
+    }
+    try {
+        if (app.target.attached() && app.attachedName.empty() && !doc.target.empty())
+            return input_error(error, "attached target identity is unknown");
+        if (app.target.attached() && !app.attachedName.empty() && !doc.target.empty() && !process_name_equal(doc.target, app.attachedName))
+            return input_error(error, "trainer target " + doc.target + " does not match the attached process " + app.attachedName);
+        std::string target = doc.target;
+        app.cheats.swap(doc.cheats);
+        app.trainerTarget.swap(target);
+        if (!app.target.attached()) app.attachedName.clear();
+        copy_ui_text(app.trainerTitle, doc.title);
+        copy_ui_text(app.trainerGithub, doc.github);
+        copy_ui_text(app.trainerDiscord, doc.discord);
+        copy_ui_text(app.trainerAuthor, doc.author);
+        copy_ui_text(app.trainerVersion, doc.version);
+    } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare trainer UI metadata"); }
+    app.hotkeysDirty = true;
+    return true;
+}
+
+static bool load_trainer_text(App& app, const std::string& text, std::string* error = nullptr) {
+    hx::TrainerDoc doc;
+    std::string why;
+    if (!hx::parse_trainer(text, doc, &why) || !publish_trainer_doc(app, std::move(doc), &why)) {
+        app.addlog("trainer load failed: " + why);
+        return input_error(error, why);
+    }
+    return true;
 }
 
 static void load_trainer(App& app) {
-    std::wstring path = exe_dir() + widen(app.trainerFile);
-    std::string text = read_whole_file(path);
-    if (text.empty()) { app.addlog("load failed: file not found next to exe"); return; }
-    hx::TrainerDoc d;
-    if (!hx::parse_trainer(text, d)) { app.addlog("load failed: not a hexforge trainer file"); return; }
-    for (const auto& c : app.cheats) if (hx::is_code_cheat(c) && c.rtApplied) {
-        app.addlog("load refused: disable active code cheats before replacing the table");
+    std::string_view file;
+    if (!ui_buffer_text(app.trainerFile, sizeof(app.trainerFile), file) || file.empty()) {
+        app.addlog("trainer load failed: missing or unterminated filename");
         return;
     }
-    app.cheats = d.cheats;
-    if (!d.title.empty()) snprintf(app.trainerTitle, sizeof(app.trainerTitle), "%s", d.title.c_str());
-    if (!d.github.empty()) snprintf(app.trainerGithub, sizeof(app.trainerGithub), "%s", d.github.c_str());
-    if (!d.discord.empty()) snprintf(app.trainerDiscord, sizeof(app.trainerDiscord), "%s", d.discord.c_str());
-    if (!d.author.empty()) snprintf(app.trainerAuthor, sizeof(app.trainerAuthor), "%s", d.author.c_str());
-    if (!d.version.empty()) snprintf(app.trainerVersion, sizeof(app.trainerVersion), "%s", d.version.c_str());
-    if (!d.target.empty() && app.attachedName.empty()) app.attachedName = d.target;
-    app.hotkeysDirty = true;
-    app.addlog(std::string("loaded ") + app.trainerFile + " (" + std::to_string(app.cheats.size()) + " cheats)");
+    std::string text, error;
+    if (!hx::read_file(exe_dir() + widen(std::string(file)), hx::kMaxTrainerText, text, &error)) {
+        app.addlog("trainer load failed: " + error);
+        return;
+    }
+    if (load_trainer_text(app, text))
+        app.addlog("loaded " + std::string(file) + " (" + std::to_string(app.cheats.size()) + " cheats)");
 }
 
-// Export a standalone single-file trainer: copy the prebuilt runner and append
-// the current cheat table as an overlay the runner reads at launch.
+// The shared exporter prepares runner + overlay and publishes one atomic file.
 static void export_trainer(App& app) {
     if (app.cheats.empty()) { app.exportStatus = "add at least one cheat first"; return; }
-    hx::TrainerDoc d = trainer_doc(app);
+    hx::TrainerDoc d;
+    std::string error;
+    if (!trainer_doc(app, d, &error)) {
+        app.exportStatus = "trainer export failed: " + error;
+        app.addlog(app.exportStatus);
+        return;
+    }
     if (d.target.empty()) {
         app.exportStatus = "attach to the game first so the trainer knows which process to find";
         app.addlog(app.exportStatus);
@@ -2902,27 +3831,32 @@ static void export_trainer(App& app) {
     std::wstring outPath = exe_dir() + widen(safe) + L".exe";
 
     // Embed an optional cover image (read the raw PNG/JPG bytes).
-    if (app.trainerImage[0]) {
-        std::wstring imgPath = widen(app.trainerImage);
-        std::string bytes = read_whole_file(imgPath);
-        if (bytes.empty()) {
-            app.exportStatus = "image not found: " + std::string(app.trainerImage);
-            app.addlog(app.exportStatus);
-            return;
-        }
-        d.image.assign(bytes.begin(), bytes.end());
-        std::string p = app.trainerImage;
-        size_t slash = p.find_last_of("\\/");
-        d.imageName = (slash == std::string::npos) ? p : p.substr(slash + 1);
-    }
-
-    if (!CopyFileW(base.c_str(), outPath.c_str(), FALSE)) {
-        app.exportStatus = "could not write the trainer exe (error " + std::to_string(GetLastError()) + ")";
+    std::string_view imagePath;
+    if (!ui_buffer_text(app.trainerImage, sizeof(app.trainerImage), imagePath)) {
+        app.exportStatus = "trainer export failed: unterminated cover image path";
         app.addlog(app.exportStatus);
         return;
     }
-    if (!hx::append_trainer_overlay(outPath, d)) {
-        app.exportStatus = "copied runner but failed to embed the cheat table";
+    if (!imagePath.empty()) {
+        std::string bytes;
+        if (!hx::read_file(widen(std::string(imagePath)), hx::kMaxTrainerImage, bytes, &error) || bytes.empty()) {
+            app.exportStatus = "image read failed: " + (error.empty() ? "empty image file" : error);
+            app.addlog(app.exportStatus);
+            return;
+        }
+        try {
+            d.image.assign(bytes.begin(), bytes.end()); // Binary image data may contain NUL.
+            size_t slash = imagePath.find_last_of("\\/");
+            d.imageName.assign(slash == std::string_view::npos ? imagePath : imagePath.substr(slash + 1));
+        } catch (const std::bad_alloc&) {
+            app.exportStatus = "trainer export failed: not enough memory to prepare the cover image";
+            app.addlog(app.exportStatus);
+            return;
+        }
+    }
+
+    if (!hx::export_trainer(outPath, base, d, &error)) {
+        app.exportStatus = "trainer export failed: " + error;
         app.addlog(app.exportStatus);
         return;
     }
@@ -2982,18 +3916,17 @@ static void drawWizard(App& app) {
         ImGui::InputText("current value", app.wizValue, sizeof(app.wizValue));
         if (scanning) ImGui::BeginDisabled();
         if (ImGui::Button("Find it", ImVec2(110, 0))) {
-            app.scanType = app.wizType;
-            snprintf(app.scanValue, sizeof(app.scanValue), "%s", app.wizValue);
-            start_first_scan(app, false);
-            app.wizStep = 2;
-            app.addlog(std::string("wizard: find ") + app.wizName + " = " + app.wizValue);
+            if (start_first_scan(app, false, app.wizType, app.wizValue)) {
+                app.wizStep = 2;
+                app.addlog(std::string("wizard: find ") + app.wizName + " = " + app.wizValue);
+            }
         }
         ImGui::SameLine();
         if (ImGui::Button("I don't know", ImVec2(120, 0))) {
-            app.scanType = app.wizType;
-            start_first_scan(app, true);
-            app.wizStep = 2;
-            app.addlog(std::string("wizard: find ") + app.wizName + " (unknown start)");
+            if (start_first_scan(app, true, app.wizType)) {
+                app.wizStep = 2;
+                app.addlog(std::string("wizard: find ") + app.wizName + " (unknown start)");
+            }
         }
         if (scanning) ImGui::EndDisabled();
     }
@@ -3005,20 +3938,18 @@ static void drawWizard(App& app) {
         ImGui::TextWrapped("Change your %s in the game (take damage, spend money, fire a shot), then tell me what happened. "
                            "Repeat until only a few addresses remain.", app.wizName);
         if (scanning) ImGui::BeginDisabled();
-        if (ImGui::Button("It went DOWN")) { app.scanCompare = 4; start_next_scan(app); }
+        if (ImGui::Button("It went DOWN")) start_next_scan(app, 4);
         ImGui::SameLine();
-        if (ImGui::Button("It went UP")) { app.scanCompare = 3; start_next_scan(app); }
+        if (ImGui::Button("It went UP")) start_next_scan(app, 3);
         ImGui::SameLine();
-        if (ImGui::Button("It CHANGED")) { app.scanCompare = 1; start_next_scan(app); }
+        if (ImGui::Button("It CHANGED")) start_next_scan(app, 1);
         ImGui::SameLine();
-        if (ImGui::Button("Still the SAME")) { app.scanCompare = 2; start_next_scan(app); }
+        if (ImGui::Button("Still the SAME")) start_next_scan(app, 2);
         ImGui::SetNextItemWidth(140);
         ImGui::InputText("exact now", app.wizValue, sizeof(app.wizValue));
         ImGui::SameLine();
         if (ImGui::Button("It's this now")) {
-            app.scanCompare = 0;
-            snprintf(app.scanValue, sizeof(app.scanValue), "%s", app.wizValue);
-            start_next_scan(app);
+            start_next_scan(app, 0, app.wizValue);
         }
         if (scanning) ImGui::EndDisabled();
     }
@@ -3105,7 +4036,7 @@ static void drawTrainer(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Browse")) {
         std::string p = pick_file(false, L"Images\0*.png;*.jpg;*.jpeg;*.bmp\0All\0*.*\0", L"png");
-        if (!p.empty()) snprintf(app.trainerImage, sizeof(app.trainerImage), "%s", p.c_str());
+        if (!p.empty() && !copy_ui_text(app.trainerImage, p)) app.addlog("image selection failed: path exceeds 299 UTF-8 bytes");
     }
     ImGui::SameLine();
     if (ImGui::Button("Clear img")) app.trainerImage[0] = 0;
@@ -3181,8 +4112,9 @@ static void drawTrainer(App& app) {
             }
             ImGui::TableSetColumnIndex(3);
             if (hx::is_code_cheat(c))
-                ImGui::TextColored(c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
-                                   c.rtApplied ? "ON" : "off");
+                ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
+                                   c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
+                                   c.rtRecoveryPending ? "undo pending" : c.rtApplied ? "ON" : "off");
             else
                 ImGui::TextUnformatted(attached && valueAddr ? fmtValueAt(app.target, valueAddr, scanTypeOf(c.type)).c_str() : "??");
             if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
@@ -3199,7 +4131,10 @@ static void drawTrainer(App& app) {
             }
             ImGui::TableSetColumnIndex(6);
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::BeginDisabled();
-            ImGui::Checkbox("##f", &c.freeze);
+            if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
+                if (ImGui::SmallButton("Retry")) hx::apply_patch_cheat(app.target, c, false, &c.rtError);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Retry exact byte undo. Published caves remain retained until target exit.");
+            } else ImGui::Checkbox("##f", &c.freeze);
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(7);
             int hi = hk_index(c.hotkey);
@@ -3221,14 +4156,20 @@ static void drawTrainer(App& app) {
                     ImGui::TextDisabled("Auto-assembler script cheat (%zu chars).", c.script.size());
                     ImGui::TextDisabled("Re-applied from source each session, so it survives restarts.");
                     if (ImGui::Button("Open in Auto Asm")) {
-                        snprintf(app.aaCode, sizeof(app.aaCode), "%s", c.script.c_str());
-                        snprintf(app.aaName, sizeof(app.aaName), "%s", c.label);
-                        app.pendingTab = "Auto Asm";
+                        std::string_view name;
+                        if (!ui_buffer_text(c.label, sizeof(c.label), name)) app.addlog("script open failed: unterminated cheat label");
+                        else if (import_aa_editor(app, c.script, name)) app.pendingTab = "Auto Asm";
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Replace from Auto Asm")) {
-                        c.script = app.aaCode;
-                        app.toast("script updated from the Auto Asm tab");
+                        std::string_view source;
+                        std::string error;
+                        if (!ui_buffer_text(app.aaCode, sizeof(app.aaCode), source) || !replace_cheat_source(c, source, &error))
+                            app.addlog("script replace failed: " + (error.empty() ? "unterminated editor source" : error));
+                        else {
+                            app.addlog("script updated from Auto Asm: " + std::string(c.label));
+                            app.toast("script updated from the Auto Asm tab");
+                        }
                     }
                 } else if (c.kind == 1) {
                     ImGui::TextDisabled("Code SIGNATURE - hex bytes + ?? wildcards, not an address.");
@@ -3261,10 +4202,10 @@ static void drawTrainer(App& app) {
         ImGui::EndTable();
     }
     ImGui::EndChild();
-    if (removeIdx >= 0) {
+    if (removeIdx >= 0 && (size_t)removeIdx < app.cheats.size()) {
         auto& c = app.cheats[removeIdx];
         std::string error;
-        if (hx::is_code_cheat(c) && c.rtApplied && !hx::apply_patch_cheat(app.target, c, false, &error))
+        if (hx::code_cheat_owns_memory(c) && !hx::apply_patch_cheat(app.target, c, false, &error))
             app.addlog("remove refused: " + error);
         else { app.cheats.erase(app.cheats.begin() + removeIdx); app.hotkeysDirty = true; }
     }
@@ -3287,9 +4228,9 @@ static void drawHelp(App& app) {
     item("Scanner", "Find a value. Set type (int32 first; HP is often float; money often double), type the number, First Scan. Change it in-game, pick increased/decreased, Next Scan. Repeat to a few results. int32 and float scans use an AVX2 fast path when your CPU has it. Results are paged (500 per page) - use the page buttons to see them all. Right-click a result -> Add to Trainer / Watch / Hex / Disasm. 'First Scan (unknown)' when you don't know the number. Switch 'search' to AOB pattern (byte signature, survives updates) or Text string.");
     item("Trainer", "Saved value, AOB NOP, cave-script and pointer-chain cheats. Pointer cheats re-resolve the path before each write; if the path is broken, writes pause rather than reuse an old address. Toggle mode flips Freeze; Set once writes on the hotkey. Locked/floor/cap freezes and F1-F12 hotkeys work in-game. Save/Load preserves paths in .hexforge, and Export Trainer embeds them in a shareable executable that waits for the game.");
     item("Pointer Scan", "Search for module+offset paths to an address using the background scan, progress and Cancel. Save map, restart the game, Load map, then Revalidate. Green means the path currently reaches readable memory, not proof it is the right object; compare it to the value you found again. Choose a cheat type and click Add to Trainer to save a resolving path as a restart-tolerant value cheat.");
-    item("Find Writes", "Becomes the game's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly.");
+    item("Find Writes", "Becomes the game's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly. KNOWN LIMITATION: this is the only feature that uses Windows hardware breakpoints; in the debug-detach window under heavy thread churn Windows can deliver a breakpoint exception after detach and terminate the target (STATUS_SINGLE_STEP). Documented Windows debug-API limitation (LLVM PR #115712, GDB windows-nat.c), not a HexForge defect; HexForge fails closed but the target can die. Measured 1/40 idle, 5/40 under contention. Opt-in only.");
     item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch who writes, or 'Create code cave here' to build an Auto Asm script for that instruction.");
-    item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the game (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the game's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it; 'Disable' puts the original bytes back and frees the cave. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
+    item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the game (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the game's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it through a stopped/debugger barrier with entry and cave readback; 'Disable' restores original bytes and retains published caves until target exit. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
     item("Hex", "Raw bytes at an address. Pick a view size (256 B..4 KB), page with the arrows or mouse wheel. Tick 'Live' to re-read every frame - changed bytes flash red; the Data Inspector shows int/float/double. Click a byte to edit it. Unmapped rows show ??.");
     item("Struct", "A ReClass-style object dissector. Enter a base address (from a Pointer Scan result or Hex) and click Analyze: it guesses the field layout (pointers, floats, ints) and reads the RTTI class name if the object has a vtable. Then NAME the fields you work out, change a field's Type, double-click a value to edit it live, and click Follow on a pointer to walk into the next object ('< Back' returns). Save layout / Load layout store the naming per class, so next session you load it onto any object of that type. Right-click a field for Add to Trainer / Watch who writes / Copy offset.");
     item("Watch", "Pin addresses to see their values live and freeze them, without building a trainer. Right-click a Scanner result -> Add to Watch.");
@@ -3315,13 +4256,10 @@ static void drawLog(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Save to file")) {
         std::wstring path = exe_dir() + L"hexforge-log.txt";
-        FILE* f = nullptr;
-        _wfopen_s(&f, path.c_str(), L"w");
-        if (f) {
-            for (const auto& l : app.log) fprintf(f, "%s\n", l.c_str());
-            fclose(f);
-            app.addlog("log saved to hexforge-log.txt");
-        }
+        std::string text, error;
+        for (const auto& line : app.log) { text += line; text += '\n'; }
+        if (hx::save_file(path, text, &error)) app.addlog("log saved to hexforge-log.txt");
+        else app.addlog("log save failed: " + error);
     }
     ImGui::SameLine();
     ImGui::Checkbox("autoscroll", &autoscroll);
@@ -3352,12 +4290,12 @@ static void drawLog(App& app) {
 
 static void save_settings(App& app) {
     std::wstring path = exe_dir() + L"hexforge.ini";
-    FILE* f = nullptr;
-    _wfopen_s(&f, path.c_str(), L"w");
-    if (!f) return;
-    fprintf(f, "accent=%d\n", app.accent);
-    fprintf(f, "writableOnly=%d\n", app.writableOnly ? 1 : 0);
-    fclose(f);
+    char text[96];
+    int count = snprintf(text, sizeof(text), "accent=%d\nwritableOnly=%d\n", app.accent, app.writableOnly ? 1 : 0);
+    std::string error;
+    if (count < 0 || (size_t)count >= sizeof(text) ||
+        !hx::save_file(path, std::string_view(text, (size_t)count), &error))
+        app.addlog("settings save failed: " + (error.empty() ? "could not serialize settings" : error));
 }
 
 static void load_settings(App& app) {
@@ -3435,8 +4373,42 @@ static void drawToasts(App& app) {
     }
 }
 
+static void tick_trainer(App& app) {
+    if (!app.target.attached()) return;
+    if (hx::debugger_process_reserved(app.target.pid())) return;
+    std::string mismatch;
+    bool matches = trainer_target_matches(app, &mismatch);
+    for (auto& c : app.cheats) {
+        if (!matches) {
+            c.rtError = mismatch;
+            if (c.kind == 3) c.rtAddr = 0;
+            continue;
+        }
+        if (hx::is_code_cheat(c)) {
+            if (c.rtRecoveryPending) { c.freeze = false; continue; }
+            if (c.freeze && !c.rtApplied) {
+                std::vector<hx::ActiveScript> busy = code_patch_owners(app);
+                std::string perr;
+                if (!hx::apply_patch_cheat(app.target, c, true, &perr, &busy)) {
+                    c.freeze = false;
+                    app.addlog("code cheat '" + std::string(c.label) + "' refused: " + perr);
+                    app.toast("code cheat refused - see Log");
+                }
+            } else if (!c.freeze && hx::code_cheat_owns_memory(c)) {
+                hx::apply_patch_cheat(app.target, c, false, &c.rtError);
+            }
+        } else if (hx::is_value_cheat(c) && c.mode == 0 && c.freeze) {
+            apply_freeze(app, c);
+        } else if (c.kind == 3) {
+            hx::resolve_value_address(app.target, c);
+        }
+    }
+}
+
 static void drawUI(App& app) {
     if (app.rt.connected()) app.rt.pump();
+    if (app.editAddr && (!app.target.attached() || app.editPid != app.target.pid())) cancel_scalar_edit(app);
+    if (app.structEdit >= 0 && (!app.target.attached() || app.structEditPid != app.target.pid())) cancel_struct_edit(app);
 
     // Tab-switch requests are consumed at the START of a frame, not the end.
     // A request raised by a tab that sits *after* its target in the tab bar
@@ -3446,37 +4418,8 @@ static void drawUI(App& app) {
     const char* pendingThisFrame = app.pendingTab;
     app.pendingTab = nullptr;
 
-    if (app.target.attached()) {
-        for (auto& c : app.cheats) {
-            if (hx::is_code_cheat(c)) {
-                if (c.freeze && !c.rtApplied) {
-                    // Don't let a new code cheat patch bytes another armed cheat
-                    // (or the Disasm NOP list, or an Auto Asm script) already owns.
-                    std::vector<hx::ActiveScript> busy = hx::armed_code_patches(app.cheats);
-                    for (const auto& a : app.aaActive) busy.push_back(a);
-                    if (!app.patches.empty()) {
-                        hx::ActiveScript dis;
-                        dis.name = "Disasm patch list";
-                        for (const auto& p : app.patches) dis.restore.push_back({p.addr, p.orig});
-                        busy.push_back(std::move(dis));
-                    }
-                    std::string perr;
-                    if (!hx::apply_patch_cheat(app.target, c, true, &perr, &busy)) {
-                        // Un-tick so this doesn't retry (and re-log) every frame,
-                        // and so the UI can't look "armed" when it isn't.
-                        c.freeze = false;
-                        app.addlog("code cheat '" + std::string(c.label) + "' refused: " + perr);
-                        app.toast("code cheat refused - see Log");
-                    }
-                } else if (!c.freeze && c.rtApplied) {
-                    if (!hx::apply_patch_cheat(app.target, c, false, &c.rtError)) c.freeze = true;
-                }
-            } else if (hx::is_value_cheat(c) && c.mode == 0 && c.freeze) {
-                apply_freeze(app, c);
-            } else if (c.kind == 3) {
-                hx::resolve_value_address(app.target, c);
-            }
-        }
+    if (app.target.attached() && !hx::debugger_process_reserved(app.target.pid())) {
+        tick_trainer(app);
         for (auto& w : app.watches)
             if (w.freeze) apply_freeze(app, w);
     }
@@ -3509,6 +4452,82 @@ static void drawUI(App& app) {
     else if (!app.cheats.empty())
         ImGui::TextDisabled("| %zu cheats", app.cheats.size());
     ImGui::Separator();
+
+    auto debugger = app.target.debugger_status();
+    if (debugger.phase == hx::DebugPhase::RecoveryPending || debugger.phase == hx::DebugPhase::Stopped) {
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+                           "Debugger recovery %llu: %zu suspensions, %zu register restores, %zu queued watch events%s%s",
+                           (unsigned long long)debugger.recoveryID, debugger.ownedSuspensions,
+                           debugger.registerRestores, debugger.queuedWatchEvents,
+                           debugger.watchDrainPending ? ", event drain pending" : "",
+                           debugger.byteRecoveryPending ? ", byte rollback pending" : "");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Retry debugger cleanup")) {
+            std::string error;
+            if (app.target.retry_debugger_cleanup(&error)) app.addlog("debugger ownership recovered");
+            else app.addlog("debugger retry retained ownership: " + error);
+        }
+    }
+    for (const auto& recovery : hx::orphaned_debugger_recoveries()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Retained debugger recovery %llu (pid %u)",
+                           (unsigned long long)recovery.recoveryID, recovery.pid);
+        ImGui::SameLine();
+        char recoveryKey[48];
+        snprintf(recoveryKey, sizeof(recoveryKey), "debugger-%llu", (unsigned long long)recovery.recoveryID);
+        ImGui::PushID(recoveryKey);
+        if (ImGui::SmallButton("Retry retained debugger")) {
+            std::string error;
+            if (hx::retry_orphaned_debugger_recovery(recovery.recoveryID, &error)) app.addlog("retained debugger recovery completed");
+            else app.addlog("retained debugger recovery refused: " + error);
+        }
+        ImGui::PopID();
+    }
+    for (const auto& activity : hx::process_activity_recoveries()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Remote execution recovery %llu (pid %u)%s",
+                           (unsigned long long)activity.recoveryID, activity.pid,
+                           activity.countsKnown ? "" : " - initial operation still running");
+        if (activity.countsKnown) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu owned handles/load references, %zu argument allocations", activity.ownedHandles, activity.remoteAllocations);
+        }
+        ImGui::SameLine();
+        char activityKey[48];
+        snprintf(activityKey, sizeof(activityKey), "activity-%llu", (unsigned long long)activity.recoveryID);
+        ImGui::PushID(activityKey);
+        ImGui::BeginDisabled(activity.phase == hx::DebugPhase::Starting);
+        if (ImGui::SmallButton("Retry remote execution cleanup")) {
+            std::string error;
+            if (hx::retry_process_activity(activity.recoveryID, &error)) app.addlog("remote execution ownership recovered; injection was not replayed");
+            else app.addlog("remote execution still owns its arguments/handles: " + error);
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+    auto cleanup = app.target.write_cleanup_status();
+    if (cleanup.pending()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Memory cleanup pending: %zu protection ranges%s",
+                           cleanup.protectionRanges.size(), cleanup.cachePending ? " and instruction cache" : "");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Retry memory cleanup")) {
+            std::string error;
+            if (app.target.retry_write_cleanup(&error)) app.addlog("memory write cleanup recovered");
+            else app.addlog("memory cleanup retry refused: " + error);
+        }
+    }
+    for (const auto& recovery : hx::orphaned_target_recoveries()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Retained target recovery %llu (pid %u)",
+                           (unsigned long long)recovery.recoveryID, recovery.pid);
+        ImGui::SameLine();
+        char recoveryKey[32];
+        snprintf(recoveryKey, sizeof(recoveryKey), "%llu", (unsigned long long)recovery.recoveryID);
+        ImGui::PushID(recoveryKey);
+        if (ImGui::SmallButton("Retry retained target")) {
+            std::string error;
+            if (hx::retry_orphaned_target_recovery(recovery.recoveryID, &error)) app.addlog("retained target recovery completed");
+            else app.addlog("retained target recovery refused: " + error);
+        }
+        ImGui::PopID();
+    }
 
     drawTargets(app);
     ImGui::SameLine();
@@ -3547,27 +4566,41 @@ static void drawUI(App& app) {
 // ── headless self-test (hexforge_tool.exe --selftest) ────────────────────────
 // Exercises the auto-assembler end to end against this very process: allocate a
 // scratch "code site", detour it into a cave, verify the emitted bytes, then
-// Disable and verify the original bytes came back and the cave was freed.
+// Disable and verify the original bytes came back while published caves remain
+// executable and immutable. External child tests verify exact-exit retirement.
 // Results go to hexforge-selftest.txt next to the exe; exit code = failures.
 static int run_selftest() {
-    std::string rep;
-    int fails = 0;
+    int fails = 0, checks = 0;
+    HANDLE report = CreateFileW((exe_dir() + L"hexforge-selftest.txt").c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (report == INVALID_HANDLE_VALUE) return 1;
+    bool reportFailed = false;
+    auto record = [&](const std::string& text) {
+        DWORD written = 0;
+        if (!WriteFile(report, text.data(), (DWORD)text.size(), &written, nullptr) || written != text.size())
+            reportFailed = true;
+    };
     auto check = [&](bool ok, const std::string& what) {
-        rep += (ok ? "[ ok ] " : "[FAIL] ") + what + "\n";
+        std::string line = (ok ? "[ ok ] " : "[FAIL] ") + what + "\n";
+        record(line); // a crash must not leave an old successful report behind
+        ++checks;
         if (!ok) fails++;
     };
 
     hx::Target t;
     std::string err;
     if (!t.attach(GetCurrentProcessId(), err)) {
-        rep += "[FAIL] attach to self: " + err + "\n";
-        fails++;
+        check(false, "attach to self: " + err);
     } else {
         check(true, "attached to self");
+    test_trainer(t, exe_dir(), check);
+    test_backend(check);
+    test_debug_controller(check);
+    test_debugger_native(check);
 
         // A scratch page stands in for game code, so nothing real is patched.
-        uintptr_t site = t.alloc_exec(0, 0x1000);
-        check(site != 0, "alloc_exec scratch site");
+        uintptr_t site = (uintptr_t)VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        check(site != 0, "fixture-owned native scratch site");
         const uint8_t orig[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
         if (site) {
             check(t.write(site, orig, sizeof(orig)), "seed original bytes at the site");
@@ -3620,7 +4653,7 @@ static int run_selftest() {
                 int32_t rel = 0;
                 memcpy(&rel, patched + 1, 4);
                 uintptr_t cave = (uintptr_t)((int64_t)site + 5 + rel);
-                bool caveKnown = !act.allocs.empty() && cave == act.allocs[0];
+                bool caveKnown = !act.allocs.empty() && cave == act.allocs[0].addr;
                 check(caveKnown, "detour rel32 points at the allocated cave");
 
                 // the cave must hold: mov [rcx+0x14],999 | original 6 bytes | jmp back
@@ -3641,16 +4674,20 @@ static int run_selftest() {
                     check(false, "read cave bytes");
                 }
 
-                hx::asm_disable(t, act);
+                check(hx::asm_disable(t, act), "Disable transfers published cave ownership after byte undo");
                 uint8_t after[6] = {};
                 check(t.read(site, after, sizeof(after)), "read site after Disable");
                 check(memcmp(after, orig, 6) == 0, "Disable restored the original bytes exactly");
 
                 MEMORY_BASIC_INFORMATION mbi{};
                 SIZE_T q = VirtualQuery((LPCVOID)cave, &mbi, sizeof(mbi));
-                check(q != 0 && mbi.State == MEM_FREE, "Disable freed the code cave");
+                uint8_t retained[32] = {};
+                check(q != 0 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_EXECUTE_READWRITE &&
+                      t.read(cave, retained, sizeof(retained)) && memcmp(retained, cb, sizeof(cb)) == 0 &&
+                      !t.free_exec(cave) && !t.write(cave, orig, sizeof(orig)),
+                      "Disable retains immutable executable cave bytes until exact target exit");
             }
-            t.free_exec(site);
+            VirtualFree((void*)site, 0, MEM_RELEASE);
         }
 
         // a bad script must fail cleanly with a message, not crash
@@ -3678,7 +4715,7 @@ static int run_selftest() {
         // A cave script must survive the .hexforge round trip and then arm and
         // disarm as a trainer cheat, because that is how it ships to a user.
         {
-            uintptr_t site = t.alloc_exec(0, 0x1000);
+            uintptr_t site = (uintptr_t)VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             if (site) {
                 const uint8_t seed[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
                 t.write(site, seed, sizeof(seed));
@@ -3732,12 +4769,40 @@ static int run_selftest() {
                         hx::Cheat dup = back.cheats[0];
                         dup.rtApplied = false;
                         dup.rtScript = hx::ActiveScript{};
-                        std::vector<hx::ActiveScript> busy = hx::armed_code_patches(back.cheats);
+                        std::vector<hx::ActiveScript> busy = hx::armed_code_patches(t, back.cheats);
                         std::string derr;
                         bool dok = hx::apply_patch_cheat(t, dup, true, &derr, &busy);
                         check(!dok && derr.find("already patched") != std::string::npos,
                               "a second cheat on the same site is refused");
                         if (dok) hx::apply_patch_cheat(t, dup, false);
+
+                        App trainerOwner;
+                        trainerOwner.cheats = back.cheats;
+                        auto uiBusy = code_patch_owners(trainerOwner);
+                        hx::ActiveScript aa;
+                        hx::AsmResult ar;
+                        check(!hx::asm_enable(t, script, "overlap", aa, ar, false, &uiBusy) &&
+                              ar.error.find("already patched") != std::string::npos && aa.allocs.empty(),
+                              "Auto Asm uses trainer-script ownership and refuses overlap");
+                        bool caveRefused = false;
+                        if (!back.cheats[0].rtScript.allocs.empty()) {
+                            const auto& allocation = back.cheats[0].rtScript.allocs[0];
+                            char caveScript[128];
+                            snprintf(caveScript, sizeof(caveScript), "0x%llX:\nnop\n",
+                                     (unsigned long long)(allocation.addr + allocation.span - 1));
+                            caveRefused = !hx::asm_enable(t, caveScript, "cave overlap", aa, ar, false, &uiBusy) &&
+                                          ar.error.find("allocated") != std::string::npos;
+                        }
+                        check(caveRefused, "another script cannot patch an owner's page-rounded cave padding");
+
+                        App asmOwner;
+                        asmOwner.aaActive = {back.cheats[0].rtScript};
+                        uiBusy = code_patch_owners(asmOwner);
+                        dup = back.cheats[0];
+                        dup.rtApplied = false;
+                        dup.rtScript = hx::ActiveScript{};
+                        check(!hx::apply_patch_cheat(t, dup, true, &derr, &uiBusy) && !dup.rtApplied,
+                              "trainer scripts also refuse overlap with Auto Asm owners");
 
                         hx::apply_patch_cheat(t, back.cheats[0], false);
                         uint8_t after[8] = {};
@@ -3747,8 +4812,208 @@ static int run_selftest() {
                         check(!back.cheats[0].rtApplied, "kind=2 cheat clears its applied state");
                     }
                 }
-                t.free_exec(site);
+                VirtualFree((void*)site, 0, MEM_RELEASE);
             }
+        }
+    }
+
+    // Static transaction validation must fail before touching any scratch-site
+    // bytes. All addresses below are local allocations, never a live game.
+    {
+        uintptr_t site = (uintptr_t)VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        check(site != 0, "transaction tests allocate a scratch site");
+        if (site) {
+            const uint8_t seed[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+            check(t.write(site, seed, sizeof(seed)), "transaction tests seed the original bytes");
+            auto address = [](uintptr_t at) {
+                char b[32];
+                snprintf(b, sizeof(b), "0x%llX", (unsigned long long)at);
+                return std::string(b);
+            };
+            const std::string origin = address(site) + ":\n";
+            auto unchanged = [&] {
+                uint8_t after[8] = {};
+                return t.read(site, after, sizeof(after)) && memcmp(after, seed, sizeof(seed)) == 0;
+            };
+            auto reject = [&](const std::string& source, const std::string& what) {
+                hx::ActiveScript act;
+                hx::AsmResult res;
+                bool ok = hx::asm_enable(t, source, what, act, res);
+                check(!ok && !res.ok && !res.error.empty() && act.restore.empty() && act.allocs.empty() && unchanged(),
+                      what + " (no target writes or lost ownership)");
+                if (!act.restore.empty() || !act.allocs.empty()) hx::asm_disable(t, act);
+            };
+
+            char wrapped[48];
+            snprintf(wrapped, sizeof(wrapped), "0x1%016llX", (unsigned long long)site);
+            reject(origin + "db 90\n" + wrapped + ":\ndb CC\n", "overflowing origin literal is refused");
+            reject("0xFFFFFFFFFFFFFFFF+" + address(site) + ":\nnop\n", "address addition overflow is refused");
+            reject(address(site) + "-" + address(site) + "-1+" + address(site) + ":\nnop\n",
+                   "intermediate address subtraction underflow is refused");
+            reject("define(limit, 0xFFFFFFFFFFFFFFFF*2)\n" + origin + "dq limit\n",
+                   "expression multiplication overflow is refused");
+            reject("define(limit, 10/0)\n" + origin + "dq limit\n", "division by zero is refused");
+            reject(origin + "mov rax, 0xFFFFFFFFFFFFFFFF+1\n", "immediate expression overflow is refused");
+            reject(origin + "mov eax, 1++2\n", "empty arithmetic terms are refused");
+            reject(origin + "mov rax, \"hexforge-no-such-module.dll\"+1\n",
+                   "missing instruction modules never substitute address zero");
+            reject("alloc(newmem, 18446744073709551617)\n" + origin + "nop\n",
+                   "overflowing allocation sizes cannot wrap to one byte");
+            reject("alloc(newmem, -18446744073709551615)\n" + origin + "nop\n",
+                   "negative allocation sizes cannot wrap to one byte");
+            reject("alloc(newmem, 1)\ndefine(newmem, 1)\n" + origin + "nop\n",
+                   "a constant cannot replace an owned allocation symbol");
+            reject("alloc(newmem, 1) trailing\n" + origin + "nop\n",
+                   "directive parsing never discards trailing text");
+
+            const std::string cave = "alloc(newmem, 1, " + address(site) + ")\n";
+            reject(cave + origin + "jmp newmem\nnewmem:\ndb 90 C3\n",
+                   "oversized cave bodies cannot be reclassified as patches");
+            reject(cave + "newmem:\nnop\nnop\n" + origin + "jmp newmem\n",
+                   "a cave cursor cannot run past its declared end");
+            reject(cave + "newmem+1:\nnop\n" + origin + "jmp newmem\n",
+                   "an origin at the cave's logical end is refused");
+            reject(cave + "newmem+100:\nnop\n" + origin + "jmp newmem\n",
+                   "writes in page-rounded allocation slack are refused");
+            reject(cave + "newmem-1:\ndb 90 C3\n" + origin + "jmp newmem\n",
+                   "a patch crossing into a cave is refused");
+            reject(cave + "newmem:\nnop\nnewmem:\nret\n" + origin + "jmp newmem\n",
+                   "re-entering a cave cannot overwrite its earlier body");
+
+            reject(origin + "db 90 C3\n" + origin + "db CC\n", "duplicate patch origins are refused");
+            reject(origin + "db 90 C3 CC\n" + address(site + 1) + ":\ndb 90 90 CC\n",
+                   "partially overlapping patch ranges are refused");
+            reject(origin + "db 90 C3 CC 90\n" + address(site + 1) + ":\ndb CC\n",
+                   "contained patch ranges are refused");
+            reject(address(site + 1) + ":\ndb 90 CC\n" + origin + "db 90 C3\n",
+                   "reverse-ordered overlaps are refused");
+            reject(cave + "newmem:\nret\n" + origin + "jmp newmem\n0x1:\nnop\n",
+                   "unreadable later originals are discovered before the first detour");
+            reject("0xFFFFFFFFFFFFFFFF:\nnop\n", "instruction address advancement cannot wrap");
+
+            std::string nul = cave + origin + "nop\n";
+            nul.push_back('\0');
+            nul += "junk\n";
+            reject(nul, "embedded NUL cannot hide a script suffix");
+            reject(origin + "mov eax, 1" + std::string(210, ' ') + "junk\n",
+                   "an overlong operand cannot apply its valid prefix");
+
+            hx::ActiveScript act;
+            hx::AsmResult res;
+            std::string exact = origin + "nop\n//";
+            exact.resize(hx::kMaxAsmSource, 'x');
+            check(hx::asm_enable(t, exact, "source boundary", act, res, true) && res.ok &&
+                  act.allocs.empty() && act.restore.empty() && unchanged(),
+                  "the exact 1 MiB source boundary passes Check without writes");
+            reject(exact + 'x', "the source budget plus one is refused");
+            std::string lineBoundary = "alloc(newmem, 65536)\nnewmem:\n";
+            for (size_t i = 0; i < hx::kMaxAsmLines - 2; ++i) lineBoundary += "nop\n";
+            check(hx::asm_enable(t, lineBoundary, "line boundary", act, res, true) && act.allocs.empty() && unchanged(),
+                  "the exact line budget accepts a final newline and cleans up");
+            reject(lineBoundary + "nop\n", "the physical line budget plus one is refused");
+            std::string expanded = cave + "newmem:\n";
+            for (size_t i = 0; i < hx::kMaxAsmLines / 15 + 1; ++i) expanded += "pushad\n";
+            reject(expanded, "macro expansion is bounded before allocating caves");
+
+            std::string reserved;
+            for (int i = 0; i < 4; ++i) reserved += "alloc(mem" + std::to_string(i) + ", 16777216)\n";
+            check(hx::asm_enable(t, reserved + origin + "nop\n", "reservation boundary", act, res, true) &&
+                  act.allocs.empty() && unchanged(), "the exact 64 MiB reservation budget passes Check and cleans up");
+            reject(reserved + "alloc(excess, 1)\n" + origin + "nop\n",
+                   "page-rounded aggregate cave reservations cannot exceed the budget");
+
+            bool ok = hx::asm_enable(t, cave + origin + "jmp newmem\nnewmem:\nret\n", "exact cave", act, res);
+            check(ok && act.allocs.size() == 1 && act.allocs[0].size == 1 && act.allocs[0].span >= 0x1000,
+                  "an exact-fit cave retains declared and page-rounded ownership");
+            if (ok) {
+                uint8_t byte = 0;
+                check(!act.allocs.empty() && t.read(act.allocs[0].addr, &byte, 1) && byte == 0xC3,
+                      "exact-fit cave is initialized before its detour is published");
+                check(hx::asm_disable(t, act) && unchanged(), "exact-fit cave Disable restores the original site");
+            }
+
+            ok = hx::asm_enable(t, origin + "db 90 C3\n" + address(site + 2) + ":\ndb CC 90\n",
+                                "adjacent patches", act, res);
+            check(ok && act.restore.size() == 1, "adjacent patches merge without false overlap");
+            if (ok) check(hx::asm_disable(t, act) && unchanged(), "merged adjacent patches restore exactly");
+
+            ok = hx::asm_enable(t, address(site + 2) + ":\ndb CC 90\n" + origin + "db 90 C3\n",
+                                "reverse adjacent", act, res);
+            check(ok && act.restore.size() == 2, "reverse-ordered adjacent patches remain valid");
+            if (ok) check(hx::asm_disable(t, act) && unchanged(), "reverse-ordered patches restore exactly");
+
+            std::string signedScript = "define(NEG, -1)\ndefine(MIN, -0x8000000000000000)\n" + origin +
+                                       "mov rax, NEG\nret\n" + address(site + 0x20) + ":\ndq MIN, FFFFFFFFFFFFFFFF\n";
+            ok = hx::asm_enable(t, signedScript, "signed constants", act, res);
+            check(ok, "negative constants remain distinct from unsigned addresses");
+            if (ok) {
+                uint64_t values[2] = {};
+                check(((int64_t (*)(void))site)() == -1 && t.read(site + 0x20, values, sizeof(values)) &&
+                      values[0] == (uint64_t)INT64_MIN && values[1] == UINT64_MAX,
+                      "signed definitions execute and preserve exact qword bit patterns");
+                check(hx::asm_disable(t, act) && unchanged(), "signed-constant script restores all original bytes");
+            }
+            ok = hx::asm_enable(t, origin + "mov eax, 1-2\nret\n", "signed arithmetic", act, res);
+            check(ok && ((int (*)(void))site)() == -1, "negative immediate arithmetic still executes correctly");
+            if (ok) hx::asm_disable(t, act);
+
+            alignas(8) uint8_t object[64] = {};
+            int32_t before = 17, after = 42;
+            memcpy(object + 0x10, &before, sizeof(before));
+            memcpy(object + 0x30, &after, sizeof(after));
+            std::string signs = "define(OFF, -0x10)\n" + origin + "mov eax, [rcx-OFF]\nret\n" +
+                                address(site + 0x20) + ":\nDQ 0x10 + 1\n" +
+                                address(site + 0x30) + ":\nDB -1 90\n";
+            ok = hx::asm_enable(t, signs, "signed symbol operators", act, res);
+            check(ok && ((int (*)(void*))site)(object + 0x20) == 42,
+                  "subtracting a negative symbol reads the positive memory offset");
+            if (ok) {
+                uint64_t qword = 0;
+                uint8_t bytes[2] = {};
+                check(t.read(site + 0x20, &qword, sizeof(qword)) && qword == 0x11 &&
+                      t.read(site + 0x30, bytes, sizeof(bytes)) && bytes[0] == 0xFF && bytes[1] == 0x90,
+                      "spaced data arithmetic and uppercase signed byte lists remain valid");
+                hx::asm_disable(t, act);
+            }
+            ok = hx::asm_enable(t, "define(OFF, -0x10)\n" + origin + "mov eax, 5+OFF\nret\n",
+                                "negative symbol addition", act, res);
+            check(ok && ((int (*)(void))site)() == -11, "adding a negative symbol preserves immediate arithmetic");
+            if (ok) hx::asm_disable(t, act);
+            ok = hx::asm_enable(t, "define(OFF, -0x10)\n" + origin + "mov eax, 2*OFF\nret\n",
+                                "negative symbol multiplication", act, res);
+            check(ok && ((int (*)(void))site)() == -32, "multiplying a negative symbol preserves its sign");
+            if (ok) hx::asm_disable(t, act);
+
+            hx::ActiveScript owned;
+            owned.pid = t.pid();
+            owned.sessionID = t.pin_session().identity();
+            owned.name = "existing owner";
+            owned.restore.push_back({site, std::vector<uint8_t>(seed, seed + sizeof(seed))});
+            check(!hx::asm_enable(t, origin + "nop\n", "replacement", owned, res) &&
+                  owned.name == "existing owner" && owned.restore.size() == 1 && unchanged(),
+                  "Enable cannot overwrite an output record that still owns undo state");
+            hx::asm_disable(t, owned);
+
+            uintptr_t allocation = t.alloc_exec(site, 0x1000);
+            check(allocation != 0, "failed-release test allocates a cave");
+            if (allocation) {
+                // An unaligned address can round down and release successfully.
+                // A null release base is deterministically refused by Target.
+                owned.allocs = {{0, 0x1000, 0x1000}};
+                std::string error;
+                check(!hx::asm_disable(t, owned, &error) && owned.allocs.size() == 1 && !error.empty(),
+                      "a refused release retains its allocation record");
+                if (owned.allocs.size() == 1) {
+                    owned.allocs[0].addr = allocation;
+                    check(hx::asm_disable(t, owned, &error) && owned.allocs.empty(),
+                          "allocation cleanup can be retried after correcting the release base");
+                } else {
+                    check(false, "allocation ownership was unexpectedly discarded");
+                    t.free_exec(allocation);
+                }
+            }
+            check(t.alloc_exec(UINTPTR_MAX, 1) == 0, "invalid near-allocation preferences cannot wrap");
+            VirtualFree((void*)site, 0, MEM_RELEASE);
         }
     }
 
@@ -3928,6 +5193,8 @@ static int run_selftest() {
         applied.rtOrigLen = 1;
         applied.rtOrig[0] = 0x90;
         applied.rtApplied = true;
+        applied.rtPid = t.pid();
+        applied.rtSessionID = t.pin_session().identity();
         snprintf(applied.value, sizeof(applied.value), "999");
         check(hx::apply_patch_cheat(t, applied, false) && site == 0x90 && !applied.rtApplied,
               "NOP Disable uses captured length even if the edited count is invalid");
@@ -4004,13 +5271,14 @@ static int run_selftest() {
         SYSTEM_INFO si{};
         GetSystemInfo(&si);
         size_t page = si.dwPageSize;
-        uintptr_t site = t.alloc_exec(0, page * 2);
+        uintptr_t site = (uintptr_t)VirtualAlloc(nullptr, page * 2, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         uintptr_t cave = t.alloc_exec(site, page);
         check(site && cave, "restore-failure test allocates its scratch pages");
         if (site && cave) {
             hx::ActiveScript act;
             act.pid = t.pid();
-            act.allocs = { cave };
+            act.sessionID = t.pin_session().identity();
+            act.allocs = { {cave, page, page} };
             act.restore.push_back({ site, std::vector<uint8_t>(page + 5, 0x90) });
             const uint8_t detour[] = { 0xE9, 0, 0, 0, 0 };
             t.write(site, detour, sizeof(detour));
@@ -4026,9 +5294,9 @@ static int run_selftest() {
             bool recommitted = VirtualAlloc((void*)(site + page), page, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr;
             check(recommitted && hx::asm_disable(t, act, &error) && act.restore.empty() && act.allocs.empty(),
                   "Disable can be retried after restoration becomes possible");
-            if (!act.allocs.empty()) t.free_exec(cave);
+            if (!act.allocs.empty()) hx::asm_disable(t, act);
         } else if (cave) t.free_exec(cave);
-        if (site) t.free_exec(site);
+        if (site) VirtualFree((void*)site, 0, MEM_RELEASE);
     }
 
     // ── pointer map (.ptrmap) round trip ──
@@ -4075,6 +5343,80 @@ static int run_selftest() {
                          (detail.empty() ? std::string() : "  [" + detail + "]"));
     }
 
+    // Scanner launch validation must precede worker joins and UI publication.
+    {
+        auto fixture = std::make_unique<App>();
+        App& ui = *fixture;
+        ui.target.first_scan_unknown(hx::ScanType::I64, false); // detached: metadata only, no process scan
+        ui.scanType = 4;
+        ui.scanCompare = 3;
+        copy_ui_text(ui.scanValue, "19");
+        ui.scanStatus = "kept scan status";
+        ui.scanPage = 7;
+        ui.scanCancel = true;
+        ui.scanProgress = 0.375f;
+        ui.hasScanned = true;
+        ui.wizStep = 1;
+        ui.scanThread = std::thread([] {});
+        const auto worker = ui.scanThread.get_id();
+        auto unchanged_scan = [&] {
+            return !ui.scanning.load() && ui.scanThread.joinable() && ui.scanThread.get_id() == worker &&
+                   ui.scanType == 4 && ui.scanCompare == 3 && std::string(ui.scanValue) == "19" &&
+                   ui.scanStatus == "kept scan status" && ui.scanPage == 7 && ui.scanCancel.load() &&
+                   ui.scanProgress.load() == 0.375f && ui.hasScanned && ui.wizStep == 1 &&
+                   ui.target.scan_type() == hx::ScanType::I64 && ui.target.result_count() == 0;
+        };
+        for (const char* input : {"", "12junk", "1.5", "9007199254740993.0", "9223372036854775808",
+                                  "-9223372036854775809", "0x8000000000000000"}) {
+            bool started = start_first_scan(ui, false, 3, input);
+            if (started && ui.scanThread.joinable()) ui.scanThread.join();
+            check(!started && unchanged_scan(),
+                  "Scanner/wizard invalid First Scan input leaves type, text, worker, page and cancel state unchanged");
+            started = start_next_scan(ui, 0, input);
+            if (started && ui.scanThread.joinable()) ui.scanThread.join();
+            check(!started && unchanged_scan(),
+                  "Scanner/wizard invalid Exact Next Scan uses recorded int64 type, not the changed float selector");
+        }
+        const std::string oversized = std::string(80, '0') + "1";
+        bool first = start_first_scan(ui, false, 3, oversized.c_str());
+        if (first && ui.scanThread.joinable()) ui.scanThread.join();
+        bool next = start_next_scan(ui, 0, oversized.c_str());
+        if (next && ui.scanThread.joinable()) ui.scanThread.join();
+        check(!first && !next && unchanged_scan(), "Scanner refuses oversized input before any UI field truncation or worker reset");
+        SYSTEM_INFO native{};
+        GetSystemInfo(&native);
+        const size_t page = native.dwPageSize;
+        auto release = [](void* memory) noexcept { VirtualFree(memory, 0, MEM_RELEASE); };
+        std::unique_ptr<void, decltype(release)> guarded(
+            page >= sizeof(ui.scanValue) ? VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : nullptr,
+            release);
+        check(guarded != nullptr, "Scanner unterminated-input fixture owns two native pages");
+        if (guarded) {
+            DWORD old = 0;
+            bool protectedTail = VirtualProtect((uint8_t*)guarded.get() + page, page, PAGE_NOACCESS, &old) != FALSE;
+            check(protectedTail, "Scanner input boundary is followed by an inaccessible native page");
+            if (protectedTail) {
+                char* token = (char*)guarded.get() + page - sizeof(ui.scanValue);
+                memset(token, '7', sizeof(ui.scanValue));
+                check(!start_first_scan(ui, false, 3, token) && !start_next_scan(ui, 0, token) && unchanged_scan(),
+                      "Scanner unterminated First/Next input is bounded before parsing, joining or state mutation");
+            }
+        }
+        check(!start_first_scan(ui, true, 99) && !start_next_scan(ui, 99) && unchanged_scan(),
+              "Scanner invalid type/comparison indices are refused before publishing launch state");
+        if (ui.scanThread.joinable()) ui.scanThread.join();
+        for (int compare : {1, 2, 3, 4}) {
+            bool started = start_next_scan(ui, compare, "ignored malformed value");
+            if (ui.scanThread.joinable()) ui.scanThread.join();
+            check(started && !ui.scanning.load() && ui.scanCompare == compare && std::string(ui.scanValue) == "19",
+                  "Scanner Changed/Unchanged/Increased/Decreased do not parse the unused exact-value field");
+        }
+        bool started = start_first_scan(ui, true, 3, "ignored malformed value");
+        if (ui.scanThread.joinable()) ui.scanThread.join();
+        check(started && !ui.scanning.load() && ui.scanType == 3 && std::string(ui.scanValue) == "19" && ui.hasScanned,
+              "Scanner Unknown First Scan does not require or publish an exact-value token");
+    }
+
     // ── struct dissector ──
     // Analyze must recognise the two field kinds that matter most (a real
     // pointer and a float), and a saved layout must come back intact.
@@ -4091,12 +5433,13 @@ static int run_selftest() {
             tmp.structRows = 2;
             struct_analyze(tmp, (uintptr_t)&obj);
 
-            bool okPtr = !tmp.structFields.empty() && tmp.structFields[0].offset == 0 &&
+            bool okPtr = !tmp.structFields.empty() && valid_field_type(tmp.structFields[0].type) && tmp.structFields[0].offset == 0 &&
                          strcmp(kFieldTypes[tmp.structFields[0].type].name, "pointer") == 0;
             check(okPtr, "struct analyze: a real pointer is typed as pointer");
 
             bool okFloat = false, okInt = false;
             for (const auto& f : tmp.structFields) {
+                if (!valid_field_type(f.type)) continue;
                 if (f.offset == 8) okFloat = strcmp(kFieldTypes[f.type].name, "float") == 0;
                 if (f.offset == 12) okInt = strcmp(kFieldTypes[f.type].name, "int32") == 0;
             }
@@ -4104,14 +5447,15 @@ static int run_selftest() {
             check(okInt, "struct analyze: a small integer stays int32");
 
             // live value read-back through the field formatter
-            size_t fi = 0;
+            size_t fi = tmp.structFields.size();
             for (size_t k = 0; k < tmp.structFields.size(); ++k)
                 if (tmp.structFields[k].offset == 8) fi = k;
-            std::string shown = struct_field_text(tmp, (uintptr_t)&obj + 8, tmp.structFields[fi].type);
+            std::string shown = fi < tmp.structFields.size()
+                ? struct_field_text(tmp, (uintptr_t)&obj, 8, tmp.structFields[fi].type) : "??";
             check(shown.rfind("1.5", 0) == 0, "struct field formatter reads the live float");
 
             // write-back
-            struct_write_field(tmp, (uintptr_t)&obj + 12, field_type_by_name("int32"), "777");
+            struct_write_field(tmp, (uintptr_t)&obj, 12, field_type_by_name("int32"), "777");
             check(obj.i == 777, "struct field write pokes the target value");
         } else {
             check(false, "struct test: attach to self");
@@ -4138,6 +5482,7 @@ static int run_selftest() {
         check(loaded && back2.structFields.size() == 2, "struct layout loads every field");
         if (loaded && back2.structFields.size() == 2) {
             check(back2.structFields[0].offset == 0x14 &&
+                      valid_field_type(back2.structFields[0].type) &&
                       strcmp(kFieldTypes[back2.structFields[0].type].name, "float") == 0 &&
                       strcmp(back2.structFields[0].name, "health") == 0,
                   "struct layout round-trips offset, type name and field name");
@@ -4146,17 +5491,754 @@ static int run_selftest() {
         DeleteFileA(path.c_str());
     }
 
-    char tail[128];
-    snprintf(tail, sizeof(tail), "\n%d failed\n", fails);
-    rep += tail;
+    // App-specific input regressions reuse one heap fixture, not another huge App stack frame.
+    {
+        auto fixture = std::make_unique<App>();
+        App& ui = *fixture;
+        std::string error;
+        bool attached = ui.target.attach(GetCurrentProcessId(), error);
+        check(attached, "UI input fixture attaches to self");
+        check(process_name_equal("\xC3\x89" "APP.EXE", "\xC3\xA9" "app.exe") &&
+              !process_name_equal(std::string("\xC3", 1), "valid.exe"),
+              "trainer target comparison preserves Windows Unicode case folding and refuses malformed UTF-8");
+        alignas(8) uint8_t storage[96] = {};
+        uintptr_t base = (uintptr_t)storage;
 
-    std::wstring path = exe_dir() + L"hexforge-selftest.txt";
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
-        fwrite(rep.data(), 1, rep.size(), f);
-        fclose(f);
+        auto same_chains = [](const std::vector<hx::PtrChain>& a, const std::vector<hx::PtrChain>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (a[i].module != b[i].module || a[i].module_offset != b[i].module_offset || a[i].offsets != b[i].offsets) return false;
+            return true;
+        };
+        auto same_fields = [](const std::vector<StructField>& a, const std::vector<StructField>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (a[i].offset != b[i].offset || a[i].type != b[i].type || memcmp(a[i].name, b[i].name, sizeof(a[i].name))) return false;
+            return true;
+        };
+
+        hx::PtrChain kept;
+        kept.module = L"kept.dll";
+        kept.module_offset = 0x20;
+        kept.offsets = {-0x10};
+        ui.ptrChains = {kept};
+        ui.ptrResolved = {0x123456};
+        ui.ptrScanTarget = 0x34567;
+        copy_ui_text(ui.ptrAddr, "00034567");
+        ui.ptrStatus = "kept cache status";
+        StructField keptField;
+        keptField.offset = 4;
+        keptField.type = field_type_by_name("int32");
+        copy_ui_text(keptField.name, "kept field");
+        ui.structFields = {keptField};
+        ui.structClass = "KeptClass";
+        ui.structStatus = "kept layout status";
+        ui.structEdit = 0;
+        ui.structEditBase = base;
+        ui.structEditAddr = base + 4;
+        ui.structEditOffset = 4;
+        ui.structEditType = keptField.type;
+        ui.structEditPid = ui.target.pid();
+        copy_ui_text(ui.structEditBuf, "kept editor text");
+        ui.editAddr = base + 16;
+        ui.editType = hx::ScanType::I64;
+        ui.editPid = ui.target.pid();
+        copy_ui_text(ui.editBuf, "kept scalar text");
+        auto unchanged_inputs = [&] {
+            return same_chains(ui.ptrChains, std::vector<hx::PtrChain>{kept}) &&
+                ui.ptrResolved == std::vector<uintptr_t>{0x123456} && ui.ptrScanTarget == 0x34567 &&
+                std::string(ui.ptrAddr) == "00034567" && ui.ptrStatus == "kept cache status" &&
+                same_fields(ui.structFields, std::vector<StructField>{keptField}) && ui.structClass == "KeptClass" &&
+                ui.structStatus == "kept layout status" && ui.structEdit == 0 && ui.structEditBase == base &&
+                ui.structEditAddr == base + 4 && ui.structEditOffset == 4 && ui.structEditType == keptField.type &&
+                ui.structEditPid == ui.target.pid() && std::string(ui.structEditBuf) == "kept editor text" &&
+                ui.editAddr == base + 16 && ui.editType == hx::ScanType::I64 && ui.editPid == ui.target.pid() &&
+                std::string(ui.editBuf) == "kept scalar text";
+        };
+
+        const std::string mapPrefix = "HEXPTR1\n#TARGET=ABCDEF\nnew.dll|10|8\n";
+        std::vector<std::string> badMaps = {
+            "", "\n# comment\n", "#TARGET=123\n", "HEXPTR2\nnew.dll|0|0\n",
+            mapPrefix + "broken row\n", mapPrefix + "m.dll|GG|0\n", mapPrefix + "m.dll|-1|0\n",
+            mapPrefix + "m.dll|10000000000000000|0\n", mapPrefix + "m.dll|0|\n",
+            mapPrefix + "m.dll|0|8,,4\n", mapPrefix + "m.dll|0|,4\n", mapPrefix + "m.dll|0|4,\n",
+            mapPrefix + "m.dll|0|-40\n", mapPrefix + "m.dll|0|10000000000000000\n",
+            mapPrefix + "m.dll|0|8trailing\n", mapPrefix + "m.dll|0|0|extra\n",
+            mapPrefix + "|0|0\n", mapPrefix + "a|b.dll|0|0\n",
+            mapPrefix + std::string("\xC3", 1) + "|0|0\n",
+            mapPrefix + std::string("\xED\xA0\x80", 3) + "|0|0\n",
+            mapPrefix + std::string(kMaxPtrModuleBytes + 1, 'm') + "|0|0\n",
+            mapPrefix + "#TARGET=123trailing\n", mapPrefix + "#TARGET=10000000000000000\n",
+            mapPrefix + "HEXPTR1\n", mapPrefix + std::string(1, '\0') + "hidden suffix\n",
+            mapPrefix + "#" + std::string(kMaxMapRowBytes, 'x') + "\n"
+        };
+        for (size_t i = 0; i < badMaps.size(); ++i) {
+            PtrMapText parsed;
+            parsed.chains = {kept}; parsed.target = 0x34567; parsed.hasTarget = true;
+            error.clear();
+            bool refused = !parse_ptrmap_text(badMaps[i], parsed, &error);
+            check(refused && !error.empty() && same_chains(parsed.chains, std::vector<hx::PtrChain>{kept}) &&
+                  parsed.hasTarget && parsed.target == 0x34567, "ptrmap pure parse refuses malformed input without publishing (" + std::to_string(i) + ")");
+            check(!load_ptrmap_text(ui, badMaps[i], &error) && unchanged_inputs(),
+                  "ptrmap failed load keeps map/cache/target/layout/edit context (" + std::to_string(i) + ")");
+        }
+        PtrMapText bits;
+        bool bitsOk = parse_ptrmap_text("m.dll|0|8000000000000000,FFFFFFFFFFFFFFFF,7FFFFFFFFFFFFFFF", bits);
+        check(bitsOk && bits.chains.size() == 1 && bits.chains[0].offsets == std::vector<int64_t>{INT64_MIN, -1, INT64_MAX},
+              "ptrmap decodes signed hop minima/maxima as exact two's-complement bits");
+        std::string sixteen = "m.dll|0|0";
+        for (int i = 1; i < 16; ++i) sixteen += ",0";
+        PtrMapText hops;
+        check(parse_ptrmap_text(sixteen, hops) && hops.chains.size() == 1 && hops.chains[0].offsets.size() == 16,
+              "ptrmap accepts exactly sixteen nonempty hexadecimal hops");
+        check(!parse_ptrmap_text(sixteen + ",0", hops) && hops.chains.size() == 1 && hops.chains[0].offsets.size() == 16,
+              "ptrmap rejects a seventeenth hop without replacing the old parse output");
+        std::string moduleBoundary = std::string(kMaxPtrModuleBytes - 3, 'm') + "\xE2\x82\xAC";
+        PtrMapText module;
+        check(parse_ptrmap_text(moduleBoundary + "|0|0", module) && module.chains.size() == 1 &&
+              w2u(module.chains[0].module) == moduleBoundary, "ptrmap accepts 4096 complete UTF-8 module bytes without truncation");
+        PtrMapText empty;
+        check(parse_ptrmap_text("HEXPTR1\r\n", empty) && empty.chains.empty() && !empty.hasTarget,
+              "ptrmap header-only is a valid explicit empty map");
+        check(parse_ptrmap_text("#" + std::string(kMaxMapRowBytes - 1, 'x') + "\nHEXPTR1", empty),
+              "ptrmap accepts the exact 8192-byte physical row without fgets splitting");
+        check(kMaxPtrMapText >= (128u << 20) && kMaxPtrMapRows >= 100000,
+              "ptrmap budgets support the current 50000-result scan UI");
+        {
+            std::string rows = "HEXPTR1\n#TARGET=10\n";
+            for (size_t i = 0; i < kMaxPtrMapRows; ++i) rows += "m.dll|0|0\n";
+            PtrMapText many;
+            check(parse_ptrmap_text(rows, many) && many.chains.size() == kMaxPtrMapRows,
+                  "ptrmap accepts the full 100000-row budget with header and target metadata");
+            check(!parse_ptrmap_text(rows + "m.dll|0|0\n", many) && many.chains.size() == kMaxPtrMapRows,
+                  "ptrmap rejects row budget plus one transactionally");
+        }
+        std::string savedText = "unchanged serialization";
+        hx::PtrChain invalidChain = kept;
+        invalidChain.offsets.clear();
+        check(!serialize_ptrmap_text({invalidChain}, 0, savedText, &error) && savedText == "unchanged serialization",
+              "ptrmap serialization refuses empty hops before saving");
+        invalidChain = kept; invalidChain.module.assign(1, (wchar_t)0xD800);
+        check(!serialize_ptrmap_text({invalidChain}, 0, savedText, &error) && savedText == "unchanged serialization",
+              "ptrmap serialization refuses incomplete UTF-16 rather than replacing module bytes");
+        check(serialize_ptrmap_text(bits.chains, 0x10, savedText, &error) &&
+              savedText.find("8000000000000000,FFFFFFFFFFFFFFFF,7FFFFFFFFFFFFFFF") != std::string::npos,
+              "ptrmap serialization preserves two's-complement minima and negative hops");
+
+        const std::string layoutPrefix = "HEXSTRUCT1\n#CLASS=NewClass\n8|float|new field\n";
+        std::vector<std::string> badLayouts = {
+            "", "\n# comment\n", "#CLASS=MetadataOnly\n", "HEXSTRUCT2\n0|int32|x\n",
+            layoutPrefix + "broken row\n", layoutPrefix + "GG|int32|x\n", layoutPrefix + "-1|int32|x\n",
+            layoutPrefix + "80000000|int32|x\n", layoutPrefix + "10000000000000000|int32|x\n",
+            layoutPrefix + "|int32|x\n", layoutPrefix + "0||x\n", layoutPrefix + "0|integer32|x\n",
+            layoutPrefix + "0|2|x\n", layoutPrefix + "0|float|" + std::string(48, 'n') + "\n",
+            layoutPrefix + "#CLASS=" + std::string(kMaxStructClassBytes + 1, 'c') + "\n",
+            layoutPrefix + "HEXSTRUCT1\n", layoutPrefix + std::string(1, '\0') + "hidden suffix\n"
+        };
+        for (size_t i = 0; i < badLayouts.size(); ++i) {
+            StructLayoutText parsed;
+            parsed.fields = {keptField}; parsed.className = "KeptClass";
+            error.clear();
+            check(!parse_struct_layout_text(badLayouts[i], parsed, &error) && !error.empty() &&
+                  same_fields(parsed.fields, std::vector<StructField>{keptField}) && parsed.className == "KeptClass",
+                  "hxs pure parse refuses malformed input without publishing (" + std::to_string(i) + ")");
+            check(!load_struct_layout_text(ui, badLayouts[i], &error) && unchanged_inputs(),
+                  "hxs failed load keeps layout/class/cache/target/edit context (" + std::to_string(i) + ")");
+        }
+        StructLayoutText legacy;
+        check(parse_struct_layout_text("20|FlOaT| name|with|bars \n20|int32|\n0|uint8", legacy) && legacy.fields.size() == 3 &&
+              legacy.fields[0].type == field_type_by_name("float") && std::string(legacy.fields[0].name) == " name|with|bars " &&
+              legacy.fields[0].offset == 0x20 && legacy.fields[1].offset == 0x20 && legacy.fields[2].offset == 0 &&
+              !legacy.fields[1].name[0], "hxs legacy rows preserve case-insensitive named types, name remainder, order and overlap");
+        StructLayoutText nameBoundary;
+        check(parse_struct_layout_text("7FFFFFFF|int32|" + std::string(47, 'n'), nameBoundary) && nameBoundary.fields.size() == 1 &&
+              nameBoundary.fields[0].offset == INT_MAX && std::string(nameBoundary.fields[0].name).size() == 47,
+              "hxs accepts exact INT_MAX offsets and 47-byte field names");
+        StructLayoutText classBoundary;
+        check(parse_struct_layout_text("HEXSTRUCT1\n#CLASS=" + std::string(kMaxStructClassBytes, 'c'), classBoundary) &&
+              classBoundary.className.size() == kMaxStructClassBytes, "hxs accepts the exact 4096-byte class boundary");
+        check(parse_struct_layout_text("HEXSTRUCT1\r\n", legacy) && legacy.fields.empty() && legacy.className.empty(),
+              "hxs header-only is a valid explicit empty layout");
+        {
+            std::string rows = "HEXSTRUCT1\n#CLASS=Budget\n";
+            for (size_t i = 0; i < kMaxStructFields; ++i) rows += "0|int32|\n";
+            StructLayoutText many;
+            check(parse_struct_layout_text(rows, many) && many.fields.size() == kMaxStructFields,
+                  "hxs accepts the exact 16384-field budget");
+            check(!parse_struct_layout_text(rows + "0|int32|\n", many) && many.fields.size() == kMaxStructFields,
+                  "hxs rejects field budget plus one transactionally");
+            check(!parse_struct_layout_text(std::string(kMaxStructText + 1, 'x'), many) && many.fields.size() == kMaxStructFields,
+                  "hxs rejects text budget plus one before interpreting any prefix");
+        }
+        savedText = "unchanged serialization";
+        StructField invalidField = keptField;
+        invalidField.type = kFieldTypeCount;
+        check(!serialize_struct_layout_text({invalidField}, "Class", savedText, &error) && savedText == "unchanged serialization",
+              "hxs serialization guards invalid type indices before lookup");
+        invalidField = keptField; invalidField.offset = -1;
+        check(!serialize_struct_layout_text({invalidField}, "Class", savedText, &error) && savedText == "unchanged serialization",
+              "hxs serialization rejects negative offsets");
+        invalidField = keptField; memset(invalidField.name, 'n', sizeof(invalidField.name));
+        check(!serialize_struct_layout_text({invalidField}, "Class", savedText, &error) && savedText == "unchanged serialization",
+              "hxs serialization rejects unterminated names without reading beyond the destination");
+        check(load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|counter") && ui.structEdit == -1 && !ui.structEditBuf[0],
+              "successful hxs load cancels a previous value edit and clears its buffer");
+        check(load_ptrmap_text(ui, "new.dll|0|0") && ui.ptrChains.size() == 1 && ui.ptrResolved.size() == 1 &&
+              ui.ptrResolved[0] == 0 && ui.ptrScanTarget == 0x34567 && std::string(ui.ptrAddr) == "00034567",
+              "successful legacy ptrmap load stages a fresh cache but preserves an absent target and its edit text");
+        check(load_ptrmap_text(ui, "HEXPTR1\n#TARGET=10\n#TARGET=20\n") && ui.ptrChains.empty() && ui.ptrResolved.empty() &&
+              ui.ptrScanTarget == 0x20 && std::string(ui.ptrAddr) == "20", "ptrmap explicit empty loads stage optional metadata with legacy last-wins semantics");
+        PtrMapText commaModule;
+        std::string commaText;
+        check(parse_ptrmap_text("mod,one.dll|0|0", commaModule, &error) && commaModule.chains.size() == 1 &&
+              commaModule.chains[0].module == L"mod,one.dll", "ptrmap module names may contain commas outside the hop field");
+        PtrMapText commaRoundtrip;
+        check(serialize_ptrmap_text(commaModule.chains, 0, commaText, &error) &&
+              parse_ptrmap_text(commaText, commaRoundtrip, &error) && commaRoundtrip.chains.size() == 1 &&
+              commaRoundtrip.chains[0].module == L"mod,one.dll", "ptrmap comma-containing modules serialize without a format regression");
+
+        std::string editorBoundary(65535, 'x'), editorName(63, 'n');
+        check(import_aa_editor(ui, editorBoundary, editorName, &error) && std::string(ui.aaCode) == editorBoundary &&
+              std::string(ui.aaName) == editorName, "AA editor imports the exact 65535-byte source and 63-byte name boundaries");
+        auto editor_unchanged = [&] { return std::string(ui.aaCode) == editorBoundary && std::string(ui.aaName) == editorName; };
+        check(!import_aa_editor(ui, editorBoundary + 'x', "new name", &error) && editor_unchanged(),
+              "AA editor refuses 65536 source bytes without truncating or changing the old name");
+        check(!import_aa_editor(ui, std::string("prefix\0suffix", 13), "new name", &error) && editor_unchanged(),
+              "AA editor refuses an embedded NUL and preserves both old destinations");
+        check(!import_aa_editor(ui, "new source", std::string(64, 'n'), &error) && editor_unchanged(),
+              "AA editor refuses a 64-byte name before publishing the source");
+        check(!import_aa_editor(ui, "new source", std::string("ok\0hidden", 9), &error) && editor_unchanged(),
+              "AA editor refuses a NUL-containing name before publishing the source");
+        check(import_aa_editor(ui, std::string_view(ui.aaCode), std::string_view(ui.aaName), &error) && editor_unchanged(),
+              "AA editor safely stages imports that alias its current source and name");
+        hx::Cheat script;
+        script.kind = 2;
+        script.script = "owned original source";
+        script.rtApplied = true;
+        script.rtAddr = 0x10000;
+        script.rtScript.name = "owned script";
+        script.rtScript.restore = {{0x10000, {0x90}}};
+        script.rtScript.allocs = {{0x20000, 256, 4096}};
+        check(!replace_cheat_source(script, "replacement source", &error) && !error.empty() && script.rtApplied &&
+              script.script == "owned original source" && script.rtAddr == 0x10000 && script.rtScript.name == "owned script" &&
+               script.rtScript.restore.size() == 1 && script.rtScript.restore[0].first == 0x10000 &&
+              script.rtScript.allocs.size() == 1 && script.rtScript.allocs[0].addr == 0x20000,
+              "active script source replacement refuses without losing source or runtime ownership");
+        script.rtApplied = false;
+        script.rtRecoveryPending = true;
+        check(!replace_cheat_source(script, "replacement source", &error) && script.rtRecoveryPending &&
+              script.rtScript.restore.size() == 1 && script.rtScript.allocs.size() == 1,
+              "recovery-pending script source cannot be replaced merely because rtApplied is false");
+        script.rtRecoveryPending = false;
+        check(!replace_cheat_source(script, "replacement source", &error) && hx::code_cheat_owns_memory(script),
+              "source replacement cannot hide owned originals or allocations by clearing UI flags");
+        script.rtScript = hx::ActiveScript{}; // synthetic fixture records never referenced target memory
+        std::string sharedBoundary(hx::kMaxAsmSource, 's');
+        check(replace_cheat_source(script, sharedBoundary, &error) && script.script == sharedBoundary && hx::kMaxAsmSource == (1u << 20),
+              "inactive script replacement preserves the shared 1 MiB limit, not the editor's smaller limit");
+        check(!import_aa_editor(ui, script.script, "large shared script", &error) && editor_unchanged() && script.script == sharedBoundary,
+              "opening an oversized shared script refuses without truncating its source or the existing editor");
+        check(!replace_cheat_source(script, sharedBoundary + 'x', &error) && script.script == sharedBoundary,
+              "replacement source over the shared script budget remains unchanged");
+        check(!replace_cheat_source(script, std::string("safe\0hidden", 11), &error) && script.script == sharedBoundary,
+              "NUL-containing replacement source cannot discard an inactive cheat's full source");
+
+        auto expect_value = [&](const char* name, std::string_view text, const void* expected, size_t size) {
+            int type = field_type_by_name(name);
+            bool sizeOk = valid_field_type(type) && (size_t)kFieldTypes[type].size == size && size <= 32;
+            uint8_t parsed[32];
+            memset(parsed, 0xA5, sizeof(parsed));
+            bool prepared = parse_struct_value(type, text, parsed, &error);
+            check(sizeOk && prepared && memcmp(parsed, expected, size) == 0 &&
+                  std::all_of(parsed + size, parsed + sizeof(parsed), [](uint8_t b) { return b == 0; }),
+                  std::string("Struct exact prepared bytes: ") + name + " = " + std::string(text));
+            if (attached && sizeOk && prepared) {
+                memset(storage, 0xA5, sizeof(storage));
+                uint8_t after[96] = {};
+                check(struct_write_field(ui, base, 16, type, text, &error) && ui.target.read(base, after, sizeof(after)) &&
+                      memcmp(after + 16, expected, size) == 0 &&
+                      std::all_of(after, after + 16, [](uint8_t b) { return b == 0xA5; }) &&
+                      std::all_of(after + 16 + size, after + sizeof(after), [](uint8_t b) { return b == 0xA5; }),
+                      std::string("Struct writes the full exact extent, with intact guard bytes: ") + name);
+            }
+        };
+        int8_t i8 = INT8_MIN; int16_t i16 = INT16_MIN; int32_t i32 = INT32_MIN; int64_t i64 = INT64_MIN;
+        expect_value("int8", "-128", &i8, sizeof(i8));
+        expect_value("int16", "-32768", &i16, sizeof(i16));
+        expect_value("int32", "-2147483648", &i32, sizeof(i32));
+        expect_value("int64", "-9223372036854775808", &i64, sizeof(i64));
+        i64 = INT64_MAX - 1;
+        expect_value("int64", "9223372036854775806", &i64, sizeof(i64));
+        uint8_t u8 = UINT8_MAX; uint16_t u16 = UINT16_MAX; uint32_t u32 = UINT32_MAX;
+        expect_value("uint8", "255", &u8, sizeof(u8));
+        expect_value("uint16", "65535", &u16, sizeof(u16));
+        expect_value("uint32", "4294967295", &u32, sizeof(u32));
+        expect_value("uint32", "0xFFFFFFFF", &u32, sizeof(u32));
+        u16 = 16;
+        expect_value("uint16", "00016", &u16, sizeof(u16));
+        float f = 1.25f; double d = -2.5;
+        expect_value("float", "1.25", &f, sizeof(f));
+        expect_value("double", "-2.5", &d, sizeof(d));
+        uint8_t boolean = 1;
+        expect_value("bool", "TrUe", &boolean, sizeof(boolean));
+        expect_value("bool", "1", &boolean, sizeof(boolean));
+        boolean = 0;
+        expect_value("bool", "FALSE", &boolean, sizeof(boolean));
+        expect_value("bool", "0", &boolean, sizeof(boolean));
+        uint64_t pointer = 0x10;
+        expect_value("pointer", "0000000000000010", &pointer, sizeof(pointer));
+        expect_value("pointer", "0x10", &pointer, sizeof(pointer));
+        uint64_t hex = UINT64_MAX;
+        expect_value("hex64", "FFFFFFFFFFFFFFFF", &hex, sizeof(hex));
+        float vector[3] = {1.25f, -2.5f, 3.75f};
+        expect_value("vec3", "1.25, -2.5, 3.75", vector, sizeof(vector));
+        uint8_t stringBytes[32] = {};
+        memcpy(stringBytes, "hello", 5);
+        expect_value("string", "hello", stringBytes, sizeof(stringBytes));
+        memset(stringBytes, 's', 31); stringBytes[31] = 0;
+        expect_value("string", std::string(31, 's'), stringBytes, sizeof(stringBytes));
+        memset(stringBytes, 0, sizeof(stringBytes));
+        expect_value("string", "", stringBytes, sizeof(stringBytes));
+        std::string spacedPayload = " \thello\t ";
+        memcpy(stringBytes, spacedPayload.data(), spacedPayload.size());
+        expect_value("string", spacedPayload, stringBytes, sizeof(stringBytes));
+
+        struct BadValue { const char* name; std::string text; };
+        const std::vector<BadValue> badValues = {
+            {"int8", "128"}, {"int8", "-129"}, {"int16", "32768"}, {"int32", "2147483648"},
+            {"int64", "9223372036854775808"}, {"int32", "12trailing"}, {"int64", std::string("1\0junk", 6)},
+            {"uint8", "256"}, {"uint16", "65536"}, {"uint32", "4294967296"}, {"uint32", "-1"}, {"uint16", "FF"},
+            {"bool", "2"}, {"bool", "-1"}, {"bool", "01"}, {"bool", "truejunk"}, {"bool", "yes"},
+            {"pointer", "-1"}, {"pointer", "10000000000000000"}, {"pointer", "10 -> module.dll"}, {"hex64", "GG"},
+            {"float", "nan"}, {"double", "inf"}, {"float", "1e999"}, {"float", "0x-1"},
+            {"vec3", "1,2"}, {"vec3", "1,2,3,4"}, {"vec3", "1,2,3 trailing"}, {"vec3", "1,,3"},
+            {"vec3", "1,2,nan"}, {"vec3", "1,2,inf"}, {"vec3", "1,2,1e50"}, {"vec3", "1 2 3"},
+            {"string", std::string(32, 's')}, {"string", std::string("ab\0cd", 5)}
+        };
+        for (size_t i = 0; i < badValues.size(); ++i) {
+            int type = field_type_by_name(badValues[i].name);
+            uint8_t parsed[32]; memset(parsed, 0x6B, sizeof(parsed));
+            error.clear();
+            check(!parse_struct_value(type, badValues[i].text, parsed, &error) && !error.empty() &&
+                  std::all_of(parsed, parsed + sizeof(parsed), [](uint8_t b) { return b == 0x6B; }),
+                  "Struct invalid input leaves all prepared bytes unchanged (" + std::to_string(i) + ")");
+            if (attached) {
+                memset(storage, 0xA5, sizeof(storage));
+                uint8_t after[96] = {};
+                check(!struct_write_field(ui, base, 16, type, badValues[i].text, &error) &&
+                      ui.target.read(base, after, sizeof(after)) &&
+                      std::all_of(after, after + sizeof(after), [](uint8_t b) { return b == 0xA5; }),
+                      "Struct invalid write leaves target bytes unchanged (" + std::to_string(i) + ")");
+            }
+        }
+        uint8_t guarded[32]; memset(guarded, 0x6B, sizeof(guarded));
+        check(!parse_struct_value(-1, "1", guarded) && !parse_struct_value(kFieldTypeCount, "1", guarded) &&
+              std::all_of(guarded, guarded + sizeof(guarded), [](uint8_t b) { return b == 0x6B; }),
+              "Struct value preparation guards both invalid type index bounds");
+        uintptr_t span = 0x55;
+        int intType = field_type_by_name("int32");
+        check(!struct_field_span(base, -1, intType, span) && !struct_field_span(base, 0, -1, span) &&
+              !struct_field_span(base, 0, kFieldTypeCount, span) && !struct_field_span(UINTPTR_MAX - 3, 0, intType, span) &&
+              !struct_field_span(UINTPTR_MAX - 8, 16, intType, span) && span == 0x55,
+              "Struct spans reject negative offsets, invalid types, extent overflow and address addition overflow");
+        check(struct_field_span(UINTPTR_MAX - 4, 0, intType, span) && span == UINTPTR_MAX - 4,
+              "Struct checked spans accept the exact one-past-end boundary");
+        check(!read_struct_field(ui, base, -1, intType, guarded) &&
+              !read_struct_field(ui, UINTPTR_MAX - 3, 0, intType, guarded) &&
+              std::all_of(guarded, guarded + sizeof(guarded), [](uint8_t b) { return b == 0x6B; }),
+              "Struct refused read spans leave the caller's buffer unchanged");
+        check(!struct_write_field(ui, base, -1, intType, "1") &&
+              !struct_write_field(ui, UINTPTR_MAX - 3, 0, intType, "1") &&
+              !struct_write_field(ui, base, 0, kFieldTypeCount, "1"), "Struct invalid write spans and type indices are refused before IO");
+
+        if (attached) {
+            size_t successes = 0, failures = 0;
+            memset(storage, 0xA5, sizeof(storage));
+            std::vector<uintptr_t> addresses = {base + 16, 0, UINTPTR_MAX - 3};
+            check(write_scalar_batch(ui.target, addresses, hx::ScanType::I64, "9223372036854775806", successes, failures, &error) &&
+                  successes == 1 && failures == 2 && unpack_value<int64_t>(storage + 16) == INT64_MAX - 1,
+                  "scalar bulk writes preserve exact text and report actual partial successes/failures");
+            std::string before((const char*)storage, sizeof(storage));
+            check(!write_scalar_batch(ui.target, addresses, hx::ScanType::I64, "12 trailing", successes, failures, &error) &&
+                  !successes && !failures && memcmp(storage, before.data(), sizeof(storage)) == 0,
+                  "scalar bulk parse failure occurs before any target write");
+            open_scalar_edit(ui, base + 16, hx::ScanType::I64);
+            ui.scanType = 4;
+            check(ui.editType == hx::ScanType::I64 && ui.editAddr == base + 16 && std::string(ui.editBuf) == "9223372036854775806",
+                  "scalar popup captures its original type/address and exact int64 text independently of scanType changes");
+            copy_ui_text(ui.editBuf, "invalid");
+            check(!write_scalar_edit(ui) && ui.wantEditPopup && std::string(ui.editBuf) == "invalid" &&
+                  unpack_value<int64_t>(storage + 16) == INT64_MAX - 1, "scalar popup failed write preserves bytes and keeps the edit pending");
+            copy_ui_text(ui.editBuf, "9223372036854775805");
+            check(write_scalar_edit(ui) && !ui.editAddr && !ui.editBuf[0] && !ui.wantEditPopup &&
+                  unpack_value<int64_t>(storage + 16) == INT64_MAX - 2, "scalar popup writes with the captured type, never a double intermediary");
+            open_scalar_edit(ui, base + 16, hx::ScanType::I64);
+            ui.editPid ^= 1;
+            check(!write_scalar_edit(ui) && !ui.editAddr && !ui.editBuf[0] &&
+                  unpack_value<int64_t>(storage + 16) == INT64_MAX - 2, "scalar popup stale target PID cannot write through a newly attached target");
+        }
+
+        if (attached) {
+            auto editable_roundtrip = [&](const char* name, const void* value, size_t size) {
+                int type = field_type_by_name(name);
+                if (!valid_field_type(type) || size > 32) { check(false, "invalid editable round-trip fixture"); return; }
+                memcpy(storage + 16, value, size);
+                std::string text = struct_field_text(ui, base, 16, type, true);
+                uint8_t parsed[32] = {};
+                check(parse_struct_value(type, text, parsed, &error) && memcmp(parsed, value, size) == 0,
+                      std::string("Struct raw editor text round-trips meaningful bits: ") + name);
+            };
+            uint32_t floatBits = 0x3F9E0652;
+            uint64_t doubleBits = 0x3FF3C0CA428C59FBULL;
+            uint32_t vectorBits[3] = {0x3F9E0652, 0xBF9E0652, 0x00800001};
+            editable_roundtrip("float", &floatBits, sizeof(floatBits));
+            editable_roundtrip("double", &doubleBits, sizeof(doubleBits));
+            editable_roundtrip("vec3", vectorBits, sizeof(vectorBits));
+            pointer = 0x10;
+            memcpy(storage + 16, &pointer, sizeof(pointer));
+            ui.modules = {{L"annotation.dll", 0x10, 0x100}};
+            int pointerType = field_type_by_name("pointer");
+            check(struct_field_text(ui, base, 16, pointerType).find(" -> ") != std::string::npos &&
+                  struct_field_text(ui, base, 16, pointerType, true) == "0000000000000010",
+                  "Struct pointer display retains annotations but the editable text is raw hexadecimal");
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n10|pointer|pointer") && begin_struct_edit(ui, 0, base) &&
+                  std::string(ui.structEditBuf) == "0000000000000010",
+                  "Struct pointer edit opening never copies display annotations");
+            std::string payload(31, 'p');
+            memset(storage + 16, 0, 32); memcpy(storage + 16, payload.data(), payload.size());
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n10|string|text") && begin_struct_edit(ui, 0, base) &&
+                  std::string(ui.structEditBuf) == payload, "Struct string editor preserves all 31 payload bytes");
+
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|counter\n8|float|rate") && begin_struct_edit(ui, 0, base) &&
+                  struct_edit_context_valid(ui, base) && ui.structEditAddr == base + 4 &&
+                  ui.structEditType == field_type_by_name("uint32"), "Struct edits capture field address/type/base/target context");
+            std::string before((const char*)storage, sizeof(storage));
+            copy_ui_text(ui.structEditBuf, "4294967296");
+            check(!commit_struct_edit(ui, base) && ui.structEdit == 0 && std::string(ui.structEditBuf) == "4294967296" &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0, "Struct parse failure preserves the open editor and target bytes");
+            copy_ui_text(ui.structEditBuf, "4294967295");
+            check(commit_struct_edit(ui, base) && ui.structEdit == -1 && !ui.structEditBuf[0] &&
+                  unpack_value<uint32_t>(storage + 4) == UINT32_MAX, "successful Struct edit writes exact bytes then cancels and clears the editor");
+            check(begin_struct_edit(ui, 0, base), "Struct stale-base fixture opens an edit");
+            before.assign((const char*)storage, sizeof(storage));
+            check(!commit_struct_edit(ui, base + 8) && ui.structEdit == -1 && !ui.structEditBuf[0] &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0, "Struct base change cancels a captured edit without writing a different address");
+            check(begin_struct_edit(ui, 0, base), "Struct stale-target fixture opens an edit");
+            ui.structEditPid ^= 1;
+            check(!commit_struct_edit(ui, base) && ui.structEdit == -1 && !ui.structEditBuf[0] &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0, "Struct stale target PID cancels a captured edit without writing");
+            check(begin_struct_edit(ui, 0, base), "Struct stale-type fixture opens an edit");
+            if (!ui.structFields.empty()) ui.structFields[0].type = field_type_by_name("float");
+            check(!struct_edit_context_valid(ui, base) && !commit_struct_edit(ui, base) && ui.structEdit == -1 &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0, "Struct type change cannot reinterpret previously entered text");
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|counter") && begin_struct_edit(ui, 0, base),
+                  "Struct stale-offset fixture opens an edit");
+            if (!ui.structFields.empty()) ui.structFields[0].offset = 8;
+            check(!commit_struct_edit(ui, base) && ui.structEdit == -1 && !ui.structEditBuf[0] &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0, "Struct offset changes cannot redirect a previously captured edit");
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|counter") && begin_struct_edit(ui, 0, base) &&
+                  load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|replacement") && ui.structEdit == -1 && !ui.structEditBuf[0],
+                  "even an identical-address/type layout replacement cancels an old Struct edit");
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n0|int32|first\n4|uint32|second") && begin_struct_edit(ui, 1, base) &&
+                  struct_remove_field(ui, 0) && ui.structFields.size() == 1 && ui.structEdit == -1 && !ui.structEditBuf[0],
+                  "removing another Struct row cannot leave a shifted stale edit index");
+            check(begin_struct_edit(ui, 0, base) && !struct_remove_field(ui, ui.structFields.size()) &&
+                  struct_edit_context_valid(ui, base), "out-of-range Struct removal is guarded and leaves a valid edit intact");
+            clear_struct_layout(ui);
+            check(ui.structFields.empty() && ui.structEdit == -1 && !ui.structEditBuf[0] && !begin_struct_edit(ui, 0, base),
+                  "Struct Clear cancels the edit and stale edit indices cannot index an empty layout");
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n0|pointer|owner") && begin_struct_edit(ui, 0, base),
+                  "Struct Analyze fixture opens an edit");
+            ui.structRows = 1;
+            struct_analyze(ui, base);
+            check(ui.structEdit == -1 && !ui.structEditBuf[0], "Struct Analyze cancels an old edit before replacing its layout");
+            pointer = base + 64;
+            memcpy(storage, &pointer, sizeof(pointer)); memset(storage + 64, 0, 8);
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n0|pointer|owner\n4|int32|overlap") && begin_struct_edit(ui, 0, base),
+                  "Struct Follow fixture opens an edit on an overlapping interpretation");
+            bool followed = follow_struct_field(ui, base, 0);
+            if (!followed) struct_remove_field(ui, 1); // Matches the deferred UI action policy.
+            check(followed && ui.structEdit == -1 && !ui.structEditBuf[0] && ui.structFields.size() == 2 &&
+                  !ui.structBack.empty() && ui.structBack.back() == base && ui.structFields[0].offset == 0,
+                  "Struct Follow cancels edits and never applies an old removal index to the replacement layout");
+            check(!follow_struct_field(ui, base, ui.structFields.size()), "Struct Follow guards a stale field index");
+            SYSTEM_INFO system{};
+            GetSystemInfo(&system);
+            size_t pageSize = system.dwPageSize;
+            uintptr_t cell = (uintptr_t)VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            check(cell != 0, "Struct IO-failure fixture allocates a scratch page");
+            if (cell) {
+                bool opened = load_struct_layout_text(ui, "HEXSTRUCT1\n0|int32|cell") && begin_struct_edit(ui, 0, cell);
+                check(opened, "Struct IO-failure fixture opens a captured editor");
+                copy_ui_text(ui.structEditBuf, "17");
+                bool decommitted = VirtualFree((void*)cell, pageSize, MEM_DECOMMIT) != FALSE;
+                check(decommitted, "Struct IO-failure fixture decommits its scratch page");
+                if (opened && decommitted) {
+                    uint8_t bytes[32]; memset(bytes, 0x6B, sizeof(bytes));
+                    check(!read_struct_field(ui, cell, 0, intType, bytes) &&
+                          std::all_of(bytes, bytes + sizeof(bytes), [](uint8_t b) { return b == 0x6B; }),
+                          "Struct failed complete read never publishes a partial buffer");
+                    check(!commit_struct_edit(ui, cell) && ui.structEdit == 0 && std::string(ui.structEditBuf) == "17",
+                          "Struct IO write failure reports refusal and leaves the captured editor open for retry");
+                    bool recommitted = VirtualAlloc((void*)cell, pageSize, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+                    check(recommitted, "Struct IO-failure fixture recommits its scratch page");
+                    if (recommitted) {
+                        int32_t value = 0;
+                        check(commit_struct_edit(ui, cell) && ui.structEdit == -1 && !ui.structEditBuf[0] &&
+                              ui.target.read(cell, &value, sizeof(value)) && value == 17,
+                              "Struct retained editor can retry the same complete value after an IO failure");
+                    }
+                }
+                cancel_struct_edit(ui);
+                check(VirtualFree((void*)cell, 0, MEM_RELEASE) != FALSE, "Struct IO-failure fixture releases its scratch reservation");
+            }
+        }
+
+        StructField last;
+        last.type = intType; last.offset = INT_MAX;
+        ui.structFields = {last};
+        check(!struct_add_field(ui) && same_fields(ui.structFields, std::vector<StructField>{last}),
+              "Struct +field refuses signed offset plus type-size overflow");
+        last.offset = INT_MAX - 4; ui.structFields = {last};
+        check(struct_add_field(ui) && ui.structFields.size() == 2 && ui.structFields.back().offset == INT_MAX &&
+              !struct_add_field(ui) && ui.structFields.size() == 2, "Struct +field checks the exact signed offset boundary on every append");
+        last.offset = -1; ui.structFields = {last};
+        check(!struct_add_field(ui) && ui.structFields.size() == 1, "Struct +field refuses a negative predecessor offset");
+        last.offset = 0; last.type = kFieldTypeCount; ui.structFields = {last};
+        check(!struct_add_field(ui) && ui.structFields.size() == 1, "Struct +field checks an invalid predecessor type before indexing");
+        for (int i = 0; i < 6; ++i) {
+            int mapped = -1;
+            check(struct_trainer_type(field_type_by_name(hx::scan_type_name(i)), mapped, &error) && mapped == i,
+                  std::string("Struct Trainer mapping is exact for ") + hx::scan_type_name(i));
+        }
+        for (const char* name : {"uint8", "uint16", "uint32", "bool", "pointer", "hex64", "vec3", "string"}) {
+            int mapped = 99;
+            error.clear();
+            check(!struct_trainer_type(field_type_by_name(name), mapped, &error) && mapped == 99 && !error.empty(),
+                  std::string("unsupported Struct Trainer conversion refuses without an int32 fallback: ") + name);
+        }
+        int mapped = 99;
+        check(!struct_trainer_type(-1, mapped, &error) && !struct_trainer_type(kFieldTypeCount, mapped, &error) && mapped == 99,
+              "Struct Trainer conversion guards invalid type indices");
+
+        ui.cheats = {hx::Cheat{}};
+        if (!ui.cheats.empty()) copy_ui_text(ui.cheats[0].label, "kept cheat");
+        copy_ui_text(ui.trainerTitle, "kept title"); copy_ui_text(ui.trainerGithub, "kept github");
+        copy_ui_text(ui.trainerDiscord, "kept discord"); copy_ui_text(ui.trainerAuthor, "kept author");
+        copy_ui_text(ui.trainerVersion, "kept version"); ui.attachedName = attached ? "loaded.exe" : ""; ui.hotkeysDirty = false;
+        hx::TrainerDoc incoming;
+        incoming.title = "incoming title"; incoming.github = "incoming github"; incoming.discord = "incoming discord";
+        incoming.author = "incoming author"; incoming.version = "2.0"; incoming.target = "loaded.exe";
+        hx::Cheat incomingCheat;
+        copy_ui_text(incomingCheat.label, "incoming cheat"); incoming.cheats = {incomingCheat};
+        auto trainer_unchanged = [&] {
+            return ui.cheats.size() == 1 && std::string(ui.cheats[0].label) == "kept cheat" &&
+                std::string(ui.trainerTitle) == "kept title" && std::string(ui.trainerGithub) == "kept github" &&
+                std::string(ui.trainerDiscord) == "kept discord" && std::string(ui.trainerAuthor) == "kept author" &&
+                std::string(ui.trainerVersion) == "kept version" && ui.attachedName == (attached ? "loaded.exe" : "") &&
+                ui.trainerTarget.empty() && !ui.hotkeysDirty;
+        };
+        struct UiMetadata { std::string hx::TrainerDoc::* member; size_t capacity; const char* name; };
+        const UiMetadata destinations[] = {
+            {&hx::TrainerDoc::title, sizeof(ui.trainerTitle), "title"}, {&hx::TrainerDoc::github, sizeof(ui.trainerGithub), "github"},
+            {&hx::TrainerDoc::discord, sizeof(ui.trainerDiscord), "discord"}, {&hx::TrainerDoc::author, sizeof(ui.trainerAuthor), "author"},
+            {&hx::TrainerDoc::version, sizeof(ui.trainerVersion), "version"}
+        };
+        for (const auto& destination : destinations) {
+            hx::TrainerDoc oversized = incoming;
+            oversized.*(destination.member) = std::string(destination.capacity, 'x');
+            std::string text = hx::serialize_trainer(oversized);
+            check(!text.empty() && !load_trainer_text(ui, text, &error) && trainer_unchanged(),
+                  std::string("trainer UI validates all metadata before publishing a table: oversized ") + destination.name);
+        }
+        std::string malformedTrainer = hx::serialize_trainer(incoming) + "malformed trailing row\n";
+        check(!load_trainer_text(ui, malformedTrainer, &error) && trainer_unchanged(),
+              "trainer UI malformed suffix leaves cheats, metadata, target and hotkey state unchanged");
+        for (const auto& destination : destinations) incoming.*(destination.member) = std::string(destination.capacity - 1, 'x');
+        std::string incomingText = hx::serialize_trainer(incoming);
+        check(!incomingText.empty() && load_trainer_text(ui, incomingText, &error) && ui.cheats.size() == 1 &&
+              std::string(ui.cheats[0].label) == "incoming cheat" && std::string(ui.trainerTitle).size() == 63 &&
+              std::string(ui.trainerGithub).size() == 159 && std::string(ui.trainerDiscord).size() == 159 &&
+              std::string(ui.trainerAuthor).size() == 63 && std::string(ui.trainerVersion).size() == 23 &&
+              ui.trainerTarget == "loaded.exe" && ui.attachedName == (attached ? "loaded.exe" : "") && ui.hotkeysDirty,
+              "trainer UI publishes exact destination-size boundaries without truncating metadata");
+        if (attached) {
+            hx::TrainerDoc wrongTarget = incoming;
+            wrongTarget.target = "other.exe";
+            if (!wrongTarget.cheats.empty()) {
+                wrongTarget.cheats[0].addr = base + 4;
+                wrongTarget.cheats[0].freeze = true;
+                copy_ui_text(wrongTarget.cheats[0].value, "777");
+            }
+            std::string before((const char*)storage, sizeof(storage));
+            check(!load_trainer_text(ui, hx::serialize_trainer(wrongTarget), &error) && ui.cheats.size() == 1 &&
+                  !ui.cheats[0].freeze && ui.attachedName == "loaded.exe" && memcmp(storage, before.data(), sizeof(storage)) == 0 &&
+                  error.find("does not match") != std::string::npos, "trainer UI refuses an explicitly mismatched target before publishing persisted freezes");
+            hx::TrainerDoc matchingCase = incoming;
+            matchingCase.target = "LOADED.EXE";
+            check(load_trainer_text(ui, hx::serialize_trainer(matchingCase), &error) && ui.attachedName == "loaded.exe",
+                  "trainer target checks remain case-insensitive without retargeting an attached process");
+        }
+        if (!ui.cheats.empty()) {
+            ui.cheats[0].kind = 2; ui.cheats[0].script = "armed source"; ui.cheats[0].rtApplied = true;
+            ui.cheats[0].rtScript.restore = {{0x10000, {0x90}}};
+        }
+        check(!load_trainer_text(ui, incomingText, &error) && ui.cheats.size() == 1 && ui.cheats[0].rtApplied &&
+              ui.cheats[0].script == "armed source" && ui.cheats[0].rtScript.restore.size() == 1 &&
+              error.find("disable active") != std::string::npos, "trainer UI refuses active table replacement and preserves runtime ownership");
+
+        std::wstring savePath = exe_dir() + L"hexforge-selftest-ui-save.hexforge";
+        const std::string sentinel = "existing destination bytes\n";
+        bool seeded = hx::save_file(savePath, sentinel, &error);
+        check(seeded, "UI save-refusal fixture creates an existing destination");
+        if (seeded) {
+            copy_ui_text(ui.trainerFile, "hexforge-selftest-ui-save.hexforge");
+            ui.cheats = {hx::Cheat{}};
+            if (!ui.cheats.empty()) ui.cheats[0].type = 6;
+            save_trainer(ui);
+            std::string bytes;
+            check(hx::read_file(savePath, 128, bytes, &error) && bytes == sentinel,
+                  "trainer save refuses empty invalid serialization without replacing an existing destination");
+            ui.structFields = {invalidField};
+            check(!save_struct_layout(ui, w2u(savePath)) && hx::read_file(savePath, 128, bytes, &error) && bytes == sentinel,
+                  "hxs save refuses an unterminated generated name without truncating or replacing the destination");
+            invalidChain = kept; invalidChain.offsets.clear(); ui.ptrChains = {invalidChain};
+            check(!save_ptrmap(ui, w2u(savePath)) && hx::read_file(savePath, 128, bytes, &error) && bytes == sentinel,
+                  "ptrmap save refuses invalid generated data before atomically replacing any destination");
+            ui.ptrChains = {kept}; ui.ptrResolved = {0x55}; ui.ptrScanTarget = 0x77;
+            copy_ui_text(ui.ptrAddr, "00077"); ui.ptrStatus = "IO preserved cache";
+            load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|io field");
+            if (attached) begin_struct_edit(ui, 0, base);
+            copy_ui_text(ui.structEditBuf, "17"); ui.structClass = "IOClass"; ui.structStatus = "IO preserved layout";
+            check(hx::save_file(savePath, mapPrefix + "malformed suffix\n", &error) && !load_ptrmap(ui, w2u(savePath)) &&
+                  same_chains(ui.ptrChains, std::vector<hx::PtrChain>{kept}) && ui.ptrResolved == std::vector<uintptr_t>{0x55} &&
+                  ui.ptrScanTarget == 0x77 && std::string(ui.ptrAddr) == "00077" && ui.ptrStatus == "IO preserved cache" &&
+                  std::string(ui.structEditBuf) == "17", "ptrmap file Load reads a complete snapshot and refuses a malformed suffix without publishing");
+            check(hx::save_file(savePath, layoutPrefix + "0|unknown|bad\n", &error) && !load_struct_layout(ui, w2u(savePath)) &&
+                  ui.structFields.size() == 1 && ui.structClass == "IOClass" && ui.structStatus == "IO preserved layout" &&
+                  std::string(ui.structEditBuf) == "17" && (!attached || struct_edit_context_valid(ui, base)),
+                  "hxs file Load refuses a malformed suffix without changing the layout or captured editor");
+        }
+        DeleteFileW(savePath.c_str());
+        if (attached) {
+            check(load_struct_layout_text(ui, "HEXSTRUCT1\n4|uint32|counter") && begin_struct_edit(ui, 0, base),
+                  "target-detach fixture opens a captured Struct edit");
+            open_scalar_edit(ui, base + 16, hx::ScanType::I64);
+            std::string before((const char*)storage, sizeof(storage));
+            ui.target.detach();
+            check(!write_scalar_edit(ui) && !ui.editAddr && !ui.editBuf[0] && !ui.wantEditPopup,
+                  "detached target cancels a scalar editor without reusing its address");
+            check(!commit_struct_edit(ui, base) && ui.structEdit == -1 && !ui.structEditBuf[0] &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0, "detached target cancels a Struct editor without writing or indexing stale state");
+        }
+        ui.cheats.clear();
+        hx::TrainerDoc offlineA;
+        offlineA.target = "first.exe"; offlineA.title = "first trainer"; offlineA.github = "old link";
+        offlineA.discord = "old discord"; offlineA.author = "old author"; offlineA.version = "old version";
+        offlineA.cheats.emplace_back();
+        check(load_trainer_text(ui, hx::serialize_trainer(offlineA), &error) && ui.trainerTarget == "first.exe" &&
+              ui.attachedName.empty(), "offline trainer target is retained separately from the runtime attachment");
+        hx::TrainerDoc offlineB;
+        offlineB.target = "second.exe"; offlineB.title = "second trainer";
+        offlineB.cheats.emplace_back();
+        offlineB.cheats[0].addr = base + 4; offlineB.cheats[0].freeze = true;
+        copy_ui_text(offlineB.cheats[0].value, "777");
+        check(load_trainer_text(ui, hx::serialize_trainer(offlineB), &error) && ui.trainerTarget == "second.exe" &&
+              std::string(ui.trainerTitle) == "second trainer" && !ui.trainerGithub[0] && !ui.trainerDiscord[0] &&
+              !ui.trainerAuthor[0] && !ui.trainerVersion[0], "loading another offline trainer replaces target and clears empty incoming branding");
+        hx::TrainerDoc offlineExport;
+        check(trainer_doc(ui, offlineExport, &error) && offlineExport.target == "second.exe",
+              "offline export uses the loaded table's target rather than the previous table or selection");
+        bool reattached = ui.target.attach(GetCurrentProcessId(), error);
+        check(reattached, "table target-binding fixture reattaches to its controlled test process");
+        if (reattached && ui.cheats.size() == 1) {
+            ui.attachedName = "different.exe";
+            std::string before((const char*)storage, sizeof(storage));
+            tick_trainer(ui);
+            check(ui.cheats[0].freeze && !ui.cheats[0].rtError.empty() &&
+                  memcmp(storage, before.data(), sizeof(storage)) == 0,
+                  "load-before-attach value freezes stay paused on a mismatched target without clearing saved settings");
+            check(!set_cheat_value(ui, ui.cheats[0]) && memcmp(storage, before.data(), sizeof(storage)) == 0,
+                  "manual and hotkey Set also respect the retained table target");
+            ui.cheats[0].kind = 2; ui.cheats[0].script = "not executable code";
+            tick_trainer(ui);
+            check(ui.cheats[0].freeze && !ui.cheats[0].rtApplied && ui.cheats[0].rtScript.allocs.empty(),
+                  "mismatched-target code activation is paused before assembly or allocation");
+            ui.cheats[0].kind = 0;
+            ui.attachedName = "SECOND.EXE";
+            tick_trainer(ui);
+            int32_t value = 0;
+            check(ui.target.read(base + 4, &value, sizeof(value)) && value == 777 && ui.cheats[0].freeze,
+                  "retained freezes resume on a case-insensitively matching target");
+            copy_ui_text(ui.cheats[0].value, "778");
+            check(set_cheat_value(ui, ui.cheats[0]) && ui.target.read(base + 4, &value, sizeof(value)) && value == 778,
+                  "matching-target manual Set still writes exact typed bytes");
+            check(trainer_doc(ui, offlineExport, &error) && offlineExport.target == "second.exe",
+                  "a later attachment never retargets the loaded trainer during save or export");
+        }
     }
-    return fails;
+
+    // Close retries independent byte owners instead of silently dropping them.
+    // These fixture-owned data pages do not claim executable patch admission.
+    {
+        App closing;
+        std::string error;
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size_t page = info.dwPageSize;
+        uintptr_t site = (uintptr_t)VirtualAlloc(nullptr, page * 3, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        bool attached = closing.target.attach(GetCurrentProcessId(), error);
+        check(site && attached, "close fixture owns independent data pages and a held self-process attachment");
+        if (site && attached) {
+            const uint8_t originals[] = {0xA1, 0xB2, 0xC3};
+            for (size_t i = 0; i < 3; ++i) *(uint8_t*)(site + i * page) = originals[i];
+            const uint64_t identity = closing.target.pin_session().identity();
+            hx::Cheat nop;
+            nop.kind = 1;
+            nop.freeze = true;
+            nop.rtApplied = true;
+            nop.rtPid = closing.target.pid();
+            nop.rtSessionID = identity;
+            nop.rtAddr = site + 2 * page;
+            nop.rtOrigLen = 1;
+            nop.rtOrig[0] = originals[2];
+            closing.cheats.push_back(std::move(nop));
+            hx::ActiveScript script;
+            script.pid = closing.target.pid();
+            script.sessionID = identity;
+            script.restore = {{site + page, {originals[1]}}};
+            closing.aaActive.push_back(std::move(script));
+            closing.patches.push_back({site, {originals[0]}, "close retry fixture"});
+            const uint8_t patch = 0xCC;
+            bool changed = true;
+            for (size_t i = 0; i < 3; ++i) changed = closing.target.write(site + i * page, &patch, 1) && changed;
+            check(changed, "close fixture records and changes all three independently owned byte ranges");
+            bool decommitted = VirtualFree((void*)site, page, MEM_DECOMMIT) != FALSE;
+            check(decommitted, "close refusal fixture makes one independent restore temporarily inaccessible");
+            struct AppScope {
+                App* previous;
+                explicit AppScope(App& current) : previous(g_app) { g_app = &current; }
+                ~AppScope() { g_app = previous; }
+            } active(closing);
+            check(!prepare_app_close() && closing.target.attached() && closing.patches.size() == 1 &&
+                  closing.aaActive.empty() && !closing.cheats[0].freeze &&
+                  !hx::code_cheat_owns_memory(closing.cheats[0]) &&
+                  *(uint8_t*)(site + page) == originals[1] && *(uint8_t*)(site + 2 * page) == originals[2],
+                  "close failure retains its failed owner and held handle while other undo succeeds and Freeze stays off");
+            bool recommitted = VirtualAlloc((void*)site, page, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+            check(recommitted, "close retry fixture restores complete access to the retained original-byte range");
+            check(recommitted && prepare_app_close() && !closing.target.attached() && closing.patches.empty() &&
+                  closing.aaActive.empty() && *(uint8_t*)site == originals[0],
+                  "explicit close retry restores remaining originals before closing the exact held target handle");
+        }
+        if (site) VirtualFree((void*)site, 0, MEM_RELEASE);
+    }
+
+    char tail[128];
+    snprintf(tail, sizeof(tail), "\n%d checks, %d failed\n", checks, fails);
+    record(tail);
+    if (!CloseHandle(report)) reportFailed = true;
+    return fails + (reportFailed ? 1 : 0);
 }
 
 // ── entry point ──────────────────────────────────────────────────────────────
@@ -4209,7 +6291,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) running = false;
+            if (msg.message == WM_QUIT && prepare_app_close()) running = false;
         }
         if (!running) break;
 
@@ -4239,6 +6321,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (app.scanThread.joinable()) app.scanThread.join();
     app.ptrCancel = true;
     if (app.ptrThread.joinable()) app.ptrThread.join();
+    app.ptrRevalCancel = true;
+    if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
 
     ImGui_ImplDX11_Shutdown();

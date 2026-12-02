@@ -13,9 +13,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hx {
+
+inline constexpr size_t kMaxTrainerText = 32u << 20;
+inline constexpr size_t kMaxTrainerEntries = 16384;
+inline constexpr size_t kMaxTrainerImage = 32u << 20;
+inline constexpr size_t kMaxTrainerMetadata = 4096;
+inline constexpr size_t kMaxTrainerRow = 2 * kMaxAsmSource + 2 * kMaxTrainerMetadata + 2048;
+
+// Complete, checked tokens; decimal unless the caller requests hexadecimal.
+bool parse_uint64(std::string_view text, int base, uint64_t& out);
+bool parse_int64(std::string_view text, int base, int64_t& out);
+// Prepare one of the six shared scalar types without a double intermediary.
+// `out` must have room for type_size(type) bytes; failure leaves it unchanged.
+bool parse_typed_value(ScanType type, std::string_view text, void* out, std::string* error = nullptr);
+// Preserve exact integers and the existing double-precision floating predicate.
+// Failure leaves the previous query unchanged; F32 still validates its own range.
+bool parse_scan_value(ScanType type, std::string_view text, ScanValue& out, std::string* error = nullptr);
+
+// Reads publish only a complete bounded snapshot. Saves replace the destination
+// only after writing/flushing/closing a sibling temporary file successfully.
+bool read_file(const std::wstring& path, size_t limit, std::string& out, std::string* error = nullptr);
+bool save_file(const std::wstring& path, std::string_view bytes, std::string* error = nullptr);
 
 // A single cheat entry.
 //   mode 0 = Toggle   : the hotkey flips Freeze on/off (god mode, infinite ammo).
@@ -38,6 +60,9 @@ struct Cheat {
     // transient runtime state for code patches (never serialized)
     uintptr_t rtAddr = 0;
     bool rtApplied = false;
+    bool rtRecoveryPending = false;
+    uint32_t rtPid = 0;
+    uint64_t rtSessionID = 0;
     uint8_t rtOrig[16] = {};
     int rtOrigLen = 0;
     ActiveScript rtScript;   // kind 2: what to undo
@@ -46,6 +71,10 @@ struct Cheat {
 
 inline bool is_code_cheat(const Cheat& c) { return c.kind == 1 || c.kind == 2; }
 inline bool is_value_cheat(const Cheat& c) { return c.kind == 0 || c.kind == 3; }
+inline bool code_cheat_owns_memory(const Cheat& c) {
+    return is_code_cheat(c) && (c.rtApplied || c.rtRecoveryPending ||
+           (c.kind == 2 && (!c.rtScript.restore.empty() || !c.rtScript.allocs.empty())));
+}
 
 std::string format_pointer_chain(const PtrChain& chain);
 uintptr_t resolve_value_address(const Target& t, Cheat& c);
@@ -84,32 +113,23 @@ inline const char* scan_type_name(int i) {
 
 // Read `addr` as type `ty` and format it for display. "??" if unreadable.
 inline std::string fmt_value_at(const Target& t, uintptr_t addr, ScanType ty) {
+    if (ty < ScanType::I8 || ty > ScanType::F64) return "??";
     uint8_t b[8] = {};
     if (!t.read(addr, b, type_size(ty))) return "??";
     char out[64];
     switch (ty) {
-        case ScanType::I8:  snprintf(out, 64, "%d", *(int8_t*)b); break;
-        case ScanType::I16: snprintf(out, 64, "%d", *(int16_t*)b); break;
-        case ScanType::I32: snprintf(out, 64, "%d", *(int32_t*)b); break;
-        case ScanType::I64: snprintf(out, 64, "%lld", (long long)*(int64_t*)b); break;
-        case ScanType::F32: snprintf(out, 64, "%.4f", *(float*)b); break;
-        case ScanType::F64: snprintf(out, 64, "%.4f", *(double*)b); break;
+        case ScanType::I8: { int8_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%d", v); break; }
+        case ScanType::I16: { int16_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%d", v); break; }
+        case ScanType::I32: { int32_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%d", v); break; }
+        case ScanType::I64: { int64_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%lld", (long long)v); break; }
+        case ScanType::F32: { float v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%.9g", (double)v); break; }
+        case ScanType::F64: { double v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%.17g", v); break; }
     }
     return out;
 }
 
-inline bool write_typed(const Target& t, uintptr_t addr, ScanType ty, double v) {
-    uint8_t b[8] = {};
-    switch (ty) {
-        case ScanType::I8:  *(int8_t*)b  = (int8_t)v; break;
-        case ScanType::I16: *(int16_t*)b = (int16_t)v; break;
-        case ScanType::I32: *(int32_t*)b = (int32_t)v; break;
-        case ScanType::I64: *(int64_t*)b = (int64_t)v; break;
-        case ScanType::F32: *(float*)b   = (float)v; break;
-        case ScanType::F64: *(double*)b  = v; break;
-    }
-    return t.write(addr, b, type_size(ty));
-}
+bool write_typed(const Target& t, uintptr_t addr, ScanType type, std::string_view text,
+                 std::string* error = nullptr);
 
 // Forget the transient state of every code cheat. Call this whenever the target
 // process goes away or its pid changes: those patches died with the old process,
@@ -120,6 +140,9 @@ inline void reset_code_cheat_state(std::vector<Cheat>& cheats) {
     for (auto& c : cheats) {
         if (!is_code_cheat(c) && c.kind != 3) continue;
         c.rtApplied = false;
+        c.rtRecoveryPending = false;
+        c.rtPid = 0;
+        c.rtSessionID = 0;
         c.rtAddr = 0;
         c.rtOrigLen = 0;
         c.rtScript = ActiveScript{};
@@ -130,28 +153,24 @@ inline void reset_code_cheat_state(std::vector<Cheat>& cheats) {
 // Collect the game bytes currently owned by armed code cheats, so arming a new
 // one can be refused rather than double-patching the same address (undoing them
 // out of order would otherwise restore stale bytes or a dead jump).
-inline std::vector<ActiveScript> armed_code_patches(const std::vector<Cheat>& cheats) {
+inline std::vector<ActiveScript> armed_code_patches(const Target& target, const std::vector<Cheat>& cheats) {
     std::vector<ActiveScript> v;
     for (const auto& c : cheats)
-        if (c.kind == 2 && c.rtApplied) v.push_back(c.rtScript);
+        if (c.kind == 2 && code_cheat_owns_memory(c))
+            v.push_back(c.rtScript);
     ActiveScript nops;
     nops.name = "an armed AOB patch cheat";
     for (const auto& c : cheats)
-        if (c.kind == 1 && c.rtApplied && c.rtAddr && c.rtOrigLen > 0)
+        if (c.kind == 1 && code_cheat_owns_memory(c) && c.rtAddr && c.rtOrigLen > 0)
             nops.restore.push_back({c.rtAddr,
                                     std::vector<uint8_t>(c.rtOrig, c.rtOrig + c.rtOrigLen)});
     if (!nops.restore.empty()) v.push_back(std::move(nops));
+    ActiveScript lifetimes;
+    lifetimes.name = "target executable lifetime ownership";
+    for (const auto& cave : target.exec_allocations())
+        lifetimes.allocs.push_back({cave.addr, cave.size, cave.span});
+    if (!lifetimes.allocs.empty()) v.push_back(std::move(lifetimes));
     return v;
-}
-
-inline std::string patch_conflict(uintptr_t at, size_t size, const std::vector<ActiveScript>& busy) {
-    if (!at || !size || size > UINTPTR_MAX - at) return "invalid patch range";
-    for (const auto& owner : busy) for (const auto& r : owner.restore) {
-        if (r.second.size() > UINTPTR_MAX - r.first) return "invalid active patch range";
-        if (at < r.first + r.second.size() && r.first < at + size)
-            return "address is already patched by '" + owner.name + "'; disable it first";
-    }
-    return {};
 }
 
 // Apply or revert a code cheat.
@@ -167,19 +186,35 @@ inline std::string patch_conflict(uintptr_t at, size_t size, const std::vector<A
 inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err = nullptr,
                               const std::vector<ActiveScript>* busy = nullptr) {
     auto fail = [&](const char* m) { if (err) *err = m; return false; };
+    if (!c.rtRecoveryPending && t.attached() && debugger_process_reserved(t.pid()))
+        return fail("debugger or injection ownership is reserved; code intent is paused");
 
     // ── kind 2: auto-assembler script (code caves) ──
     if (c.kind == 2) {
         if (enable) {
-            if (c.rtApplied) return true;
+            if (c.rtRecoveryPending) return fail("script undo is pending; retry Disable before enabling again");
+            if (c.rtApplied) {
+                if (c.script != c.rtScript.source)
+                    return fail("active script source changed; Disable the captured original before applying edited source");
+                auto session = t.pin_session();
+                if (!session || c.rtScript.pid != session.pid() || c.rtScript.sessionID != session.identity() ||
+                    session.liveness() != TargetLife::Running) {
+                    c.rtApplied = false;
+                    c.rtRecoveryPending = true;
+                    return fail("applied script belongs to a different, exited or unknown process session");
+                }
+                return true;
+            }
+            if (!c.rtScript.restore.empty() || !c.rtScript.allocs.empty())
+                return fail("script cleanup still owns memory; Disable it before enabling again");
             if (c.script.empty()) return fail("this cheat has no script");
-            if (t.is_32bit()) return fail("script cheats emit x64 code; this target is 32-bit");
             AsmResult res;
             ActiveScript act;
             if (!asm_enable(t, c.script, c.label, act, res, false, busy)) {
                 if (!act.restore.empty() || !act.allocs.empty()) {
                     c.rtScript = std::move(act);
-                    c.rtApplied = true; // cleanup still owns memory even though Enable failed
+                    c.rtRecoveryPending = true;
+                    c.rtApplied = false;
                 }
                 if (err) {
                     *err = res.error;
@@ -189,56 +224,54 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
             }
             c.rtScript = std::move(act);
             c.rtApplied = true;
+            c.rtRecoveryPending = false;
             return true;
         }
-        if (c.rtApplied) {
-            if (!asm_disable(t, c.rtScript, err)) return false;
+        if (code_cheat_owns_memory(c)) {
+            if (!asm_disable(t, c.rtScript, err)) {
+                c.rtRecoveryPending = true;
+                c.rtApplied = false;
+                return false;
+            }
             c.rtScript = ActiveScript{};
             c.rtApplied = false;
+            c.rtRecoveryPending = false;
         }
         return true;
     }
 
     if (c.kind != 1) return fail("not a code-patch cheat");
     if (enable) {
-        if (c.rtApplied) return true;
-        char* end = nullptr;
-        long count = strtol(c.value, &end, 10);
-        if (end) while (*end == ' ' || *end == '\t') ++end;
-        if (end == c.value || !end || *end || count < 1 || count > 16)
-            return fail("NOP length must be an integer from 1 to 16, not a value to freeze");
-        int n = (int)count;
-        std::vector<uint8_t> pat;
-        std::vector<bool> mask;
-        if (!parse_aob(c.aob, pat, mask))
-            return fail("not a valid byte pattern (hex bytes, ?? for wildcards)");
-        std::string why;
-        uintptr_t a = t.aob_find_code_site(pat, mask, why);
-        if (!a) { if (err) *err = why; return false; }
-        if (busy) {
-            std::string conflict = patch_conflict(a, (size_t)n, *busy);
-            if (!conflict.empty()) { if (err) *err = conflict; return false; }
-        }
-        if ((size_t)n > pat.size())
-            return fail("NOP length is longer than the signature - it would overwrite "
-                        "past the matched instruction");
-        if (!t.read(a, c.rtOrig, (size_t)n)) return fail("could not read the original bytes");
-        uint8_t nops[16];
-        memset(nops, 0x90, (size_t)n);
-        c.rtAddr = a;
-        c.rtOrigLen = n;
-        c.rtApplied = true;
-        if (!t.write(a, nops, (size_t)n)) {
-            if (t.write(a, c.rtOrig, (size_t)n)) c.rtApplied = false;
-            return fail("write failed; any incomplete restore retains its undo state");
-        }
-        return true;
+        return fail("NOP patches change instruction boundaries and are not admitted by the restricted verified publisher");
     }
-    if (c.rtApplied && c.rtAddr && c.rtOrigLen > 0) {
-        if (!t.write(c.rtAddr, c.rtOrig, (size_t)c.rtOrigLen)) return fail("could not restore original NOP bytes");
-        c.rtApplied = false;
+    if (code_cheat_owns_memory(c)) {
+        const auto session = t.pin_session();
+        if (session && c.rtSessionID == session.identity() && c.rtPid == session.pid() && session.liveness() == TargetLife::Exited) {
+            c.rtApplied = c.rtRecoveryPending = false;
+            return true;
+        }
+        return fail("uncertified NOP undo is retained; live bytes cannot be blindly restored");
     }
     return true;
+}
+
+// Closing an owner disables freezes and attempts every independent byte undo.
+// Failed records remain in their cheats; published cave lifetime stays in Target.
+inline bool disable_code_cheats(Target& target, std::vector<Cheat>& cheats, std::string* error = nullptr) {
+    if (error) error->clear();
+    auto session = target.pin_session();
+    for (auto& c : cheats) c.freeze = false;
+    bool complete = true;
+    for (auto& c : cheats) {
+        if (!code_cheat_owns_memory(c)) continue;
+        std::string why;
+        if (!apply_patch_cheat(target, c, false, &why)) {
+            complete = false;
+            c.rtError = why;
+            if (error && error->empty()) *error = std::string(c.label) + ": " + why;
+        }
+    }
+    return complete;
 }
 
 // Hotkey mapping: combo index 0 = none, 1..12 = F1..F12.
@@ -247,6 +280,26 @@ inline int hk_index(int vk) {
     return 0;
 }
 inline int hk_vk(int index) { return index == 0 ? 0 : VK_F1 + (index - 1); }
+
+// Returns the index of an earlier cheat that already uses the same non-zero
+// hotkey, or -1 when this key is free. RegisterHotKey silently fails on a
+// duplicate, so the UI must be able to name the owner instead of dropping the
+// binding.
+inline int hotkey_owner(const std::vector<int>& keys, size_t index) {
+    if (index >= keys.size() || keys[index] == 0) return -1;
+    for (size_t i = 0; i < index; ++i)
+        if (keys[i] == keys[index]) return static_cast<int>(i);
+    return -1;
+}
+
+// Every index whose hotkey duplicates an earlier one. Used for a one-line
+// conflict summary after a binding changes.
+inline std::vector<int> hotkey_conflicts(const std::vector<int>& keys) {
+    std::vector<int> conflicts;
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (hotkey_owner(keys, i) >= 0) conflicts.push_back(static_cast<int>(i));
+    return conflicts;
+}
 inline const char* hk_name(int vk) {
     static const char* names[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6",
                                    "F7", "F8", "F9", "F10", "F11", "F12" };
@@ -260,7 +313,8 @@ inline const char* hk_name(int vk) {
 //   #TARGET=<exe name>
 //   <label>|<addr hex>|<type>|<value>|<freeze 0/1>|<hotkey vk>|<mode 0/1>
 std::string serialize_trainer(const TrainerDoc& doc);
-bool parse_trainer(const std::string& text, TrainerDoc& out);
+// Failure leaves `out` unchanged, including metadata, image and runtime state.
+bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error = nullptr);
 
 // Overlay embedding: an exported trainer .exe carries its TrainerDoc appended
 // to the end of the file. v1 is text-only; v2 also carries the cover image:
@@ -269,7 +323,9 @@ bool parse_trainer(const std::string& text, TrainerDoc& out);
 // read_embedded_trainer understands both.
 extern const char kTrainerMagic[8];    // "HXFTRN1"
 extern const char kTrainerMagic2[8];   // "HXFTRN2"
-bool read_embedded_trainer(TrainerDoc& out, const std::wstring& exe_path = {}); // own exe by default
-bool append_trainer_overlay(const std::wstring& exe_path, const TrainerDoc& doc);
+bool read_embedded_trainer(TrainerDoc& out, const std::wstring& exe_path = {}, std::string* error = nullptr);
+bool append_trainer_overlay(const std::wstring& exe_path, const TrainerDoc& doc, std::string* error = nullptr);
+bool export_trainer(const std::wstring& output, const std::wstring& runner, const TrainerDoc& doc,
+                    std::string* error = nullptr);
 
 } // namespace hx
