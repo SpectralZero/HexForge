@@ -1,17 +1,64 @@
 # Hexforge — Engineering Handoff
 
-_Last updated: 2026-10-25. Repo: `SpectralZero/Falcon_Hock`, branch `main`.
-This handoff describes the pointer-cheat/safety checkpoint and earlier roadmap
-phases. Use `git log -1 --oneline` for the exact checkpoint commit._
+_Last updated: 2026-11-18 UTC. Repo: `SpectralZero/Falcon_Hock`, branch `main`.
+This handoff includes the working-tree A1 and A2 input/typed-write tranches, the earlier
+pointer-cheat checkpoint and roadmap phases. Use `git log -1 --oneline` for the
+exact committed checkpoint; the new tranche has not been committed._
 
 This is a deep, self-contained handoff for whoever continues Hexforge (human or AI).
-Read `HEXFORGE_REPORT.md` for the product/status overview, `LUA_DEMO.md` for the
+Read `IMPLEMENTATION_PLAN.md` for the current sequenced plan and acceptance gates,
+`HEXFORGE_REPORT.md` for the product/status overview, `LUA_DEMO.md` for the
 scripting walkthrough + end-to-end test checklist, and `TEST_REPORT.md` (bottom
 section) for the test-by-test resolution status.
 
-`handoff2.md` was read as a roadmap source and left unchanged. Its unfinished
-items are consolidated in section 7 below. That section and the current test
-counts here supersede older estimates/completion claims in the historical notes.
+`handoff2.md` now contains the current robustness checkpoint, exact verification,
+remaining manual rows and the researched A3 implementation gate. Its opening
+section and TEST_REPORT Phase 34 supersede older counts and roadmap estimates.
+
+## Latest Verified Checkpoint - 2026-12-01
+
+- All **14** declared Debug targets build (exit 0). `CMakeLists.txt` now declares
+  14 targets; the historical "9 targets" is obsolete.
+- Actually executed this checkpoint: synthetic controller **402/0** (exit 0),
+  patch admission **432/0** (exit 0), model-only injection **151/0** (exit 0),
+  `HX_DATA_TEST_ONLY=controller` **402/0** (exit 0). Owned native debugger fixture
+  **9/10 runs green (855/0)**; ~1/10 still fails on a late-`#DB` churn race, so
+  A3 remains uncertified. The earlier 4 deterministic failures were removed by a
+  real pre-attach debug-register baseline (`DebugOps::baseline_registers`) that
+  now survives Windows' attach-time DR normalization.
+- The debugger watch-release state machine was repaired: removed the extra
+  staged-disarm/TF acknowledgement barrier, restored one post-disarm barrier with
+  an `EXIT_THREAD` sentinel, discharged terminal-thread register obligations,
+  preserved a pending exit-confirmation across detach, and resumed safe
+  suspensions after a failed drain. The nine previously failing controller
+  assertions now pass.
+- NOT re-run this checkpoint: full `umf_test` (569), encoder (168), elevated GUI
+  `--selftest` (1,245), full headless data suite. Those totals are historical and
+  must not be cited as current.
+- A3 baseline is now implemented (pre-attach DR snapshot, used as the restore
+  `original`, masked reserved DR7 bit 10, baseline forwarded through the native
+  test bridge). Release fixes in the same tranche: restore-then-resume scope guard
+  (no suspension leak), late owned `#DB` acknowledged instead of forwarded (was
+  killing the child with `STATUS_SINGLE_STEP`), and churn-tolerant post-disarm
+  capture. Residual: ~1/10 runs still lose a late `#DB`; A3 is NOT certified and
+  A3 publication must not start. No best-effort freezer or self-target bypass.
+- Existing dirty work is preserved. Nothing was staged, committed or pushed.
+
+## Earlier Verified Checkpoint - 2026-11-18
+
+- All 9 Debug targets build; elevated tool self-test: **1,093 checks, 0 failed**;
+  headless data/backend: **573 checks, 0 failed**; engine: **569 checks, 0 failed**;
+  focused encoder: **168 checks, 0 failed**. Headless/encoder subsets overlap their
+  parent suites and must not be counted twice.
+- Fixed the duplicate TargetOps declaration/build blocker, exact signed-int64
+  scanner queries/history and bounded preflight UI input, native float-range/SIMD
+  boundaries, fail-closed architecture detection, and debugger worker replacement.
+- Native debugger regressions use only a fixture-owned subprocess, verify owned
+  child handle closure, and preserve exact repeated handle-count balance after
+  one-time native initialization. LOAD_DLL event-file handles are now closed.
+- A3 remains **not implemented/certified**; no best-effort freezer or private-NTDLL
+  workaround was shipped. All pending real-game/UI rows remain unexecuted.
+- Existing dirty work is preserved. Nothing was staged, committed or pushed.
 
 
 ---
@@ -33,7 +80,8 @@ single user can use end-to-end:
 
 Guiding principle from the owner: **be proactive** — research what real mod creators
 need (Cheat Engine / x64dbg / ReClass / FLiNG / BepInEx) and build toward that, not
-just one-off requests. Keep every build green and the engine tests at **399/399**.
+just one-off requests. Keep every build and existing regression green; the current
+engine suite has **569 checks**, including the historical 399-check core.
 
 ---
 
@@ -43,9 +91,11 @@ just one-off requests. Keep every build green and the engine tests at **399/399*
 - `cmake --build build --target hexforge_tool --config Debug` builds the tool **and**
   `hexforge_trainer.exe` (export runner).
 - `cmake --build build --target umf_test --config Debug` + run `build\Debug\umf_test.exe`
-  -> `546 checks, 0 failed`.
+  -> `569 checks, 0 failed`.
 - `build\Debug\hexforge_tool.exe --selftest` → writes `hexforge-selftest.txt`,
-  expect `101 checks` all `[ ok ]` and `0 failed`.
+  expect `839 checks` all `[ ok ]` and `0 failed` (exit code 0).
+- `build\Debug\hexforge_data_test.exe` runs the shared data regressions headlessly:
+  `343 checks, 0 failed`. The normal elevated tool suite still runs separately.
 - `VCPKG_ROOT` for this machine: `C:/Users/RTX/AppData/Local/Temp/kilo/vcpkg`.
 - Run `hexforge_tool.exe` **as admin**.
 
@@ -82,15 +132,68 @@ not proof that Keystone cannot be integrated on a correctly provisioned machine.
 
 ### Current Verification
 
-All 8 Debug targets build. The engine suite passed **546 checks**, and the tool
-passed **101 self-test checks**, both with **0 failures**. New tests cover pointer
-relocation/null hops, signed offsets, exact int64 writes, legacy parsing, exported
-pointer payloads, invalid encodings/Lua errors and deterministic restore failure.
+All 9 Debug targets build. The engine suite passed **569 checks**, the tool
+passed **839 self-test checks** (exit code 0), and the headless data suite passed
+**343 checks**, all with **0 failures**. Those 343 cases are also included in
+the tool's 839, not an additional unique set. The focused encoder suite remains
+**168 checks**. A1 safety and earlier pointer/export/Lua regressions remain green;
+A2 adds complete-input/state, typed-byte, editor-transfer and table-target tests.
 GUI/game behavior is not independently verified by those tests. Manual rows in
 `TEST_REPORT.md` Phases 29-30 are explicitly pending where appropriate.
 
 ### Latest Implementation
 
+- **A2 backend recovery gate:** Target owns a process-bound page-protection/cache
+  journal. Complete committed coverage and all records are prepared before any
+  acquisition; every affected page's full original protection is retained.
+  Every attempted byte write is flushed, including false/short/zero-reported
+  transfers. Independent failed obligations survive retry without replaying input.
+- Acquisitions and executable restorations use `PAGE_TARGETS_NO_UPDATE`, retaining
+  CFG metadata rather than merely restoring numeric permission bits. Eight native
+  controlled RX/RO-page checks supplement the deterministic per-instance fault model.
+- Four-state held-handle liveness prevents enumeration/query failures or code259
+  from masquerading as exit. Failed attach/detach keeps old handles, scans and debt.
+  Stable read leases permit writes while scans run; generations reject stale scan
+  publication. App/runner close checks run before window destruction and recover
+  both current and exceptionally retained orphan ownership by explicit IDs.
+- Assembler Disable drains backend recovery before undo or cave release, including
+  initialization failures without byte-restore records. This is not quiescent
+  instruction patching or safe reclamation of reachable code.
+- **A2 input/typed-write tranche:** complete, bounded, staged `.hexforge`,
+  HXFTRN1/2, `.ptrmap` and `.hxs` parsing; malformed suffixes cannot replace prior
+  data, caches, edit context or metadata. Existing legacy rows, escaped scripts,
+  named types and each pointer-hop encoding remain compatible.
+- Shared scalar preparation preserves exact int64 and finite float/double values.
+  Scanner/Watch Set no longer narrows through double. Struct edits prepare all
+  declared bytes (bool, unsigned/hex/pointer, vector and 32-byte string), retain
+  round-trip editable precision, and bind edits to captured PID/type/address.
+  Unsupported Struct-to-Trainer types refuse instead of writing as int32.
+- AA file/trainer/template/active-script imports check the full source before
+  copying into the 65,535-byte editor. Stored/executable scripts keep the shared
+  1 MiB limit. Armed source replacement refuses without losing ownership.
+- Saves and exports prepare complete data, stage a sibling file, preserve existing
+  file metadata when replacing, and publish by one same-directory rename. No
+  destructive copy-to-final-file occurs before export validation.
+- Loaded table target metadata is separate from the current attachment. Wrong-
+  target freezes/code activation and manual/hotkey Set pause before writes;
+  attaching another process cannot silently retarget save/export. Incoming empty
+  branding fields clear the preceding table's data.
+- **Next gate:** genuine A3 thread-quiescent patch lifecycle, including saved return
+  paths and safe cave reachability, followed by A4 script identity/manual gates.
+- **Phase A1 validation tranche:** shared script planning checks integer/address
+  arithmetic and every instruction range before writes. Source/expanded-line/
+  aggregate-cave budgets are 1 MiB / 65,536 / 64 MiB; per-cave limit stays 16 MiB.
+  Embedded NUL and truncating encoder input are refused, not accepted as prefixes.
+- Allocation records retain base, declared size and page-rounded ownership. Cave
+  overruns, padding writes, repeated/overlapping origins and cross-owner cave writes
+  are refused. Auto Asm, Disasm and trainer arming share the same busy collector.
+- All required originals and host bookkeeping are prepared before publication.
+  Caves are fully NOP-initialized and filled before entry patches; initialization,
+  early validation, dry-run and apply failures use retryable cleanup. An already
+  owning output cannot be overwritten. This is not thread-quiescent reclamation.
+- The tool self-test writes live results and an explicit check-count footer. A new
+  failed-release fixture's vector assertion was corrected: an unaligned address
+  can release successfully on Windows, so it is not a deterministic failure.
 - `kind=3` pointer-chain value cheats save/load/export and share one write path
   between tool and runner. Pointer Scan's Add to Trainer preserves the selected
   type and path, not a session address. Every write resolves the root and hops again.
@@ -246,7 +349,7 @@ addressed (see TEST_REPORT.md → "Resolution Status"). Highlights now working:
 
 | `src/sandbox/umf_lua_sandbox.c` | Sandbox creation (removes os/io/debug/ffi; memory + instruction budget). |
 | `src/core/...`, `src/mem/umf_aob.c`, hooks | Trampoline pool, IAT/EAT/vtable/HWBP hooks, Zydis relocator, AOB (`umf_aob_scan`), overlay. |
-| `tests/` | 399 checks via `umf_test`. |
+| `tests/` | 569 checks via `umf_test`. |
 
 ### Build / docs
 - `CMakeLists.txt` — targets `umf_runtime` (DLL, + CRT-copy step), `umf_test`,
@@ -415,8 +518,9 @@ back-compatible (missing trailing fields default sensibly). Overlay magic: `HXFT
 **Testing workflow that works well:** the owner runs the whole suite in one pass and
 writes findings into `TEST_REPORT.md` (phase, test#, expected, result, repro). Keep
 appending resolution status rather than rewriting. Always finish a change with a green
-`hexforge_tool` build, `umf_test` = **546/546**, and `hexforge_tool.exe --selftest` =
-**101 checks / 0 failed**.
+`hexforge_tool` build, `umf_test` = **569/569**, and `hexforge_tool.exe --selftest` =
+**839 checks / 0 failed**, plus `hexforge_data_test` = **343/343**. Confirm the actual elevated process exits; a native GUI
+launch that returns immediately is not proof the self-test finished.
 
 Three of the five bugs found so far came from *writing the test matrix*, not from
 running it — stating the expected result forces you to trace the code. Keep doing
@@ -455,6 +559,10 @@ complete. The priority order below puts reliability before additional power.
 - Extend fail-closed validation to script sizes, overlapping/overflowing segments,
   cave bounds, field/layout files, and legacy UI writes. Audit all cancellation,
   target-exit, unload/reload and failed-cleanup paths with deterministic regressions.
+  The script-size/range/cave/overlap validation tranche is now implemented and
+  verified; persisted-file/legacy-write hardening and exhaustive operation-fault
+  injection are still outstanding. Per-region protection/cache cleanup also needs
+  a real transaction; the current backend stores only one old protection value.
 - Finish low-level Lua cave lifecycle/undo examples. Correct instruction lengths,
   relocation, register preservation and retained undo state must not be guessed.
 

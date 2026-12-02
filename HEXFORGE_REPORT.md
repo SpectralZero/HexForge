@@ -1,16 +1,17 @@
 # Hexforge — Status Report
 
 _Native memory + injection toolkit (external scanner/trainer tool + injectable runtime engine)._
-_Last updated: 2026-10-25._
+_Last updated: 2026-12-01._
 
 ---
 
 ## 0. TL;DR
 
 - **Build:** VS 2022 + vcpkg. Configure/build the `build/` dir (preset `x64-debug`). Targets: `hexforge_tool.exe` (the app), `hexforge_trainer.exe` (the exported-trainer runner), `umf_runtime.dll` (injectable engine), `umf_test.exe` (engine tests).
-- **Engine tests:** `546 / 546` passing, including encoder rejection and actual Lua error-propagation regressions.
-- **Tool self-test:** `hexforge_tool.exe --selftest`: **101 checks, 0 failed**, including pointer export/relocation, invalid NOP counts, null paths and failed-restore retention.
-- **Latest checkpoint:** pointer-chain value cheats (`kind=3`) save/load/export; both binaries re-resolve paths before writing. Pre-push review findings were corrected. Manual GUI/game re-tests are in `TEST_REPORT.md` Phases 29-30.
+- **Engine tests:** `569 / 569` passing, including integer/truncation rejection, decode/execution tests and actual Lua error propagation.
+- **Tool self-test:** `hexforge_tool.exe --selftest`: **839 checks, 0 failed**, exit code 0. Includes A1/A2 input, typed-byte, page/cache recovery, lifecycle, concurrency and CFG regressions.
+- **Headless data/backend tests:** `hexforge_data_test.exe`: **343 checks, 0 failed**. These are included in the tool suite, not an extra unique 343. All **9 Debug targets** build.
+- **Latest working-tree milestone (2026-12-01):** a real pre-attach debug-register baseline was added and the debugger Stop/Retry release path repaired (restore-then-resume guard, late owned `#DB` acknowledged instead of forwarded, churn-tolerant post-disarm capture, DR7 reserved-bit masking). Synthetic controller **402/0**, patch admission **432/0**, model-only injection **151/0**, all exit 0; all **14** declared Debug targets build. The owned native debugger fixture is **9/10 runs green (855/0)** with a remaining ~1/10 late-`#DB` churn race, so A3 is not certified. Engine/encoder/elevated-GUI totals below are historical and were not re-run. No commits or pushes were made.
 - **Build recovery:** the old temporary vcpkg directory is gone. The verified Debug build uses packages already installed in `build/vcpkg_installed`; see `HANDOFF.md` for the configure command.
 - **Run:** close any open window, then launch `build\Debug\hexforge_tool.exe` (asks for admin — needed to read/write other processes).
 - **Recent focus:** **Auto Assembler + code caves**, then Phase 1: cave **relocation safety**, a fuller instruction set with `pushad`/`popad`, and **cave scripts exportable as trainer cheats** (`kind=2`) — the pipeline now runs Find Writes → Disasm → Auto Asm → Trainer → Export. Phase 2: background **pointer scan** with `.ptrmap` save/revalidate, an **AVX2** scan fast path (proven identical to scalar), and scanner paging. Phase 3: the **Struct** tab became a ReClass-style named-field dissector with RTTI class detection and `.hxs` layouts.
@@ -43,7 +44,7 @@ Shared with the engine:
 | `include/umf/umf_asm.h`, `src/mem/umf_asm.c` | **Dependency-free x64 instruction encoder** (compiled into the tool, the runtime DLL and the test harness). Verified against Zydis. |
 
 ### 1b. `umf_runtime.dll` — the injectable engine (optional, advanced)
-A C engine you inject into a target for in-process power: inline/IAT/vtable/EAT hooks, a Lua sandbox, a mod loader, a DX11/GDI overlay, AOB scanning, mitigations. The tool's **Runtime** tab talks to it over IPC. The current engine suite contains 546 checks.
+A C engine you inject into a target for in-process power: inline/IAT/vtable/EAT hooks, a Lua sandbox, a mod loader, a DX11/GDI overlay, AOB scanning, mitigations. The tool's **Runtime** tab talks to it over IPC. The current engine suite contains 569 checks.
 
 ---
 
@@ -343,9 +344,10 @@ Ordered by impact. This is the "don't make me list features" backlog, drawn from
 ## 6. Testing status & known limitations
 
 **Verified**
-- Engine unit tests: `526/526` (x64 assembler suite: Zydis round-trip + **executed** machine code, incl. shifts/imul/idiv/cmov and a `pushad`/`popad` register-preservation test).
-- Tool self-test (`--selftest`): **48 checks, 0 failed** — code cave, detour, byte-level verification, exact revert, cave freed, overlap refusal, relocation safety, the `kind=2` serialize→parse→arm→disarm trainer path, `.ptrmap` and `.hxs` round-trips, SIMD-vs-scalar equivalence, and the struct analyzer.
-- `hexforge_tool.exe` and `hexforge_trainer.exe` compile clean (Debug); all 8 targets build.
+- Engine unit tests: `569/569`, including 168 encoder checks with Zydis round-trip, actual execution, integer boundaries, truncation refusal and register preservation.
+- Tool self-test (`--selftest`): **839 checks, 0 failed**, exit code 0. Includes A1/A2 input, typed-byte, protection/cache ownership, lifecycle, concurrent-reader and CFG regressions. Results are recorded as they execute.
+- Headless shared-data/backend suite: **343 checks, 0 failed**, also included in the tool's count.
+- `hexforge_tool.exe` and `hexforge_trainer.exe` compile clean (Debug); all 9 targets build.
 - Scanner no longer freezes/crashes on big processes; Next Scan race fixed.
 
 **Needs a manual smoke test (GUI, can't be unit-tested here)**

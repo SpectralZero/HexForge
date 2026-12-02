@@ -1410,3 +1410,545 @@ are also unfinished; `.hxs` layouts and `.ptrmap` chain lists do not provide the
 `HANDOFF.md` consolidates the remaining `handoff2.md` roadmap; the latter is
 unchanged. Earlier pending game rows (21.2, 22.4, 19.12, 19.18, 21.7 and Phases
 23-28) remain the owner's testing work unless already filled in above.
+
+---
+
+# Phase 31 - Static Patch Transaction Validation (2026-10-25)
+
+This section is appended. Historical results and pending game/UI rows above are
+not rewritten. The first implementation tranche follows `IMPLEMENTATION_PLAN.md`
+Phase A1, not the entire Phase A reliability roadmap.
+
+## Observed Verification
+
+| Check | Executed Result |
+|---|---|
+| `cmake --build build --config Debug` | All 8 Debug targets built |
+| `build\Debug\umf_test.exe` | 569 checks, 0 failed |
+| Encoder-only suite (`UMF_TEST_ONLY=asm`) | 168 checks, 0 failed |
+| Elevated `hexforge_tool.exe --selftest` | 159 checks, 0 failed; exit code 0 |
+| `git diff --check` | Passed; ordinary LF/CRLF warnings only |
+
+The baseline was 546 engine checks and 101 tool checks. This tranche adds 23
+engine checks and 58 tool checks. The tool's final report was read after the
+actual elevated process exited successfully; an earlier canceled UAC invocation
+and old report were not treated as verification of the new tests.
+
+## Implemented And Tested
+
+| # | Scenario | Expected | Result |
+|---|---|---|---|
+| 31.1 | Oversized integers, checked address add/subtract/multiply, divide by zero | Refused before target-site writes | PASS |
+| 31.2 | Source, physical/expanded-line and aggregate cave boundaries | Exact limits work; limit+1 fails cleanly | PASS |
+| 31.3 | Embedded NUL, overlong instruction/operand/data token, trailing text | No valid-prefix acceptance | PASS |
+| 31.4 | Cave exact fit, sequential overrun, logical-end origin, page slack and crossing write | Only declared cave bytes writable; oversized bodies never become entry patches | PASS |
+| 31.5 | Duplicate, partial, contained and reverse-order overlaps | Refused; adjacent ranges still work and restore | PASS |
+| 31.6 | Trainer-to-Auto-Asm and Auto-Asm-to-trainer conflicts | Same ownership collector blocks both directions | PASS |
+| 31.7 | Another script writes into an owner's page-rounded cave padding | Refused while the allocation is owned | PASS |
+| 31.8 | Unreadable later original-byte segment | Earlier detour is never installed | PASS |
+| 31.9 | Signed constants, negative-symbol memory/immediate arithmetic, uppercase byte lists and spaced data arithmetic | Correct encoded/actual execution results; exact restore | PASS |
+| 31.10 | Existing output owns undo records; refused release record; cleanup retry | Ownership is not overwritten/lost | PASS |
+| 31.11 | Invalid near-allocation preference | Refused, not wrapped into another address | PASS |
+| 31.12 | Existing pointer/export, restore-failure, scalar/AVX2, layout and engine regressions | Remain green | PASS |
+| 31.13 | Re-run after fixing the failed-release fixture assertion | Fresh complete report; no vector assertion; exit code 0 | PASS |
+| 31.14 | Full GUI/game smoke test and exported-runner game execution | Manual evidence required | NOT TESTED |
+| 31.15 | Concurrent patching and cave reclamation | Requires a genuine quiescence protocol | NOT TESTED / NOT IMPLEMENTED |
+
+## Assertion Found During This Pass
+
+The new failed-release test originally used `allocation + 1` to provoke a release
+failure. Windows accepted that unaligned address and released the allocation,
+so `asm_disable` correctly removed its ownership record. The test then indexed
+the empty vector, producing the reported Debug assertion and crash dialog.
+
+The fixture now uses a null release base, which `Target::free_exec` deterministically
+refuses. It verifies retention, checks the vector size before access, corrects the
+base, and verifies successful retry. This is a synthetic refused-release record,
+not proof that every real OS release failure has been fault-injected.
+
+The report is created at test startup and records every check immediately, with
+a final count footer. The assertion's partial report stopped at the failed-release
+row; the corrected run contains all 159 successful rows and `0 failed`. Reporting
+errors also make the process return failure instead of silently reporting success.
+
+## Remaining Reliability Work
+
+- Apply/revert and cave release are still not thread-quiescent. Saved return paths
+  from callees and partially written/restored instruction streams need real handling.
+- Per-region page protection and cache-failure ownership need a backend transaction.
+- Persisted `.hexforge`/`.ptrmap`/`.hxs`/overlay parsing, script-editor transfer and
+  legacy Scanner/Watch/Struct typed writes remain Phase A2 work.
+- Exhaustive injected allocation/initialization/write/restore/free-failure sequences
+  and target-exit/unload/reload/cancellation combinations remain additional tests.
+- CE assertions/module AOB symbols and pending manual rows remain unfinished.
+
+No dependency installation, core-architecture replacement, saved-format rewrite,
+elevation-manifest weakening, commit or push was performed.
+
+---
+
+# Phase 32 - Transactional Inputs And Exact Typed Writes
+
+Implemented during 2026-10-25/26; reverified 2026-11-12. This is A2's input and
+typed-write tranche, not completion of its backend protection-recovery gate.
+Historical counts and pending manual rows above remain unchanged.
+
+## Executed Gates
+
+| Check | Result |
+|---|---|
+| `cmake --build build --config Debug` | All 9 Debug targets built |
+| `build\Debug\umf_test.exe` | 569 checks, 0 failed |
+| `build\Debug\hexforge_data_test.exe` | 113 checks, 0 failed |
+| Elevated `hexforge_tool.exe --selftest` | 609 checks, 0 failed; awaited exit code 0 |
+| `git diff --check` | Passed; ordinary LF/CRLF warnings only |
+
+The tool grows from 159 to 609 checks: 113 shared data tests and 337 app-specific
+cases. The console executable independently runs those same shared 113; they are
+not counted again as unique coverage. No visible game or exported trainer process
+was launched by these regressions; memory writes use controlled self-process data.
+
+## Verified Cases
+
+| # | Area | Verified Behavior | Result |
+|---|---|---|---|
+| 32.1 | Trainer text | Complete fields/tokens, bounds and malformed suffix rejection; whole previous document retained | PASS |
+| 32.2 | Legacy data | Six-field/headerless rows, empty optional defaults, escapes and disarmed code load preserved | PASS |
+| 32.3 | HXFTRN1/2 | Checked unsigned lengths, full text/image reads, binary NUL allowed in images, publication only after success | PASS |
+| 32.4 | Serialization | Fixed field/source/metadata budgets, maximum escaped source plus pointer metadata remains loadable | PASS |
+| 32.5 | Ptrmap | Exact two's-complement hops, 16-hop bound, full UTF-8 names, comma-containing modules, 100,000-row limit and staged target/cache | PASS |
+| 32.6 | Hxs | Named case-insensitive types, checked offsets/name budgets, retained field order/overlap and remainder-name compatibility | PASS |
+| 32.7 | Scalar writes | Exact signed limits/int64; finite decimal/hex floats; malformed, overflowing and misplaced-sign inputs refuse without writes | PASS |
+| 32.8 | Struct bytes | Signed/unsigned/bool/pointer/hex64/vector values and all 32 string bytes prepared before writing | PASS |
+| 32.9 | Edit context | Round-trip text precision; PID/type/address/span binding; changed base/layout/follow/type/removal/detach cancels stale edits | PASS |
+| 32.10 | Script transfers | Exact 65,535-byte editor boundary; oversized/NUL/alias input cannot shorten source; stored 1 MiB scripts stay intact | PASS |
+| 32.11 | Armed replacement | Editing a live cheat's stored script/table is refused without dropping runtime ownership | PASS |
+| 32.12 | Saves/exports | Complete staged data; read-only/replacement refusals retain destination; retry succeeds; no prevalidation final-file overwrite | PASS |
+| 32.13 | Table identity | Load-before-attach freezes and code activation pause on wrong target; manual Set guarded; offline target/export remains stable | PASS |
+| 32.14 | Metadata | New empty branding clears old fields; validation precedes table publication | PASS |
+| 32.15 | Unsupported conversion | Struct types without an exact trainer scalar mapping refuse, not int32 fallback | PASS |
+| 32.16 | Full GUI/game interaction | Owner-operated UI and authorized game testing required | NOT TESTED |
+| 32.17 | Backend protection/cache debt | Per-region original protection and durable failed-restoration recovery | NOT IMPLEMENTED |
+| 32.18 | Live cave reachability | Concurrent execution, saved return paths and genuine quiescent reclamation | NOT IMPLEMENTED |
+
+## Limits And Policies
+
+- Trainer text: 32 MiB, 16,384 entries, 4,096-byte shared metadata; each script
+  retains the A1 1 MiB limit. GUI metadata capacities are checked separately.
+- Images: 32 MiB binary data. Prepared exported executable: 256 MiB bound.
+- Ptrmap: 128 MiB, 100,000 rows, 4,096 UTF-8 module bytes, 8,192-byte physical row,
+  1-16 nonempty two's-complement hexadecimal hops. Runtime-unresolved chains load.
+- Hxs: 8 MiB, 16,384 fields, named types and nonnegative representable offsets;
+  field names retain 47 bytes and the remainder after the second delimiter.
+- Header-only documents are explicit valid empties; headerless valid legacy rows
+  remain supported. Empty or malformed headerless input is not a successful load.
+- Script editor: 65,535 source bytes/63 name bytes. Larger shared-valid stored
+  scripts remain executable/exportable; Open refuses rather than truncating them.
+- Struct strings: at most 31 payload bytes, preserved whitespace, NUL termination
+  and zero-padding across all 32 bytes. Vectors require exactly three finite values.
+- Bulk scalar Set prepares once and reports actual per-address successes/failures;
+  it does not claim all-or-nothing remote-memory rollback.
+
+## Review And Regression Corrections
+
+Independent review identified a documented `ReplaceFileW` failure state in which
+cleanup could lose both file versions. Saving now stages complete content and
+uses one same-directory `MoveFileExW` rename; existing destination metadata is
+copied to the staged file before its primary data is replaced. Copy/rename/IO
+failure is reported, not treated as success. Exhaustive filesystem failure
+injection and manual encrypted/remote-filesystem testing are still pending.
+
+Other review fixes reject signs placed after `0x` in floating literals, include
+encoded pointer metadata in the row budget, allow valid comma-containing module
+names, and separate table target identity from runtime attachment. The old
+negative comma fixture was replaced by a genuine pipe-delimiter error; the
+positive comma round-trip is independently tested. Final results contain no
+assertions or failed checks.
+
+## Next Reliability Gates
+
+Backend writes still need distinct per-region protection restoration, flushing
+after attempted partial writes, and durable cleanup ownership across retry,
+attach/detach/free/close. A2 is not fully complete until that gate passes. A3 must
+handle real thread quiescence and saved return paths, not a best-effort RIP check.
+Scalar scan-comparison APIs still use double; exact writes do not imply exact
+int64 scan predicates. CE assertions/module AOB identity and pending manual rows
+remain later work. No Git commit or push was performed.
+
+---
+
+# Phase 33 - Per-Region Protection And Cache Recovery
+
+Verified 2026-11-13. This completes the implemented A2 backend recovery gate; it
+does not establish A3 thread quiescence. Historical Phase 32 results above remain
+as observed at that checkpoint.
+
+| Gate | Observed Result |
+|---|---|
+| Full Debug build | All 9 targets built |
+| Headless data/backend suite | 343 checks, 0 failed |
+| Elevated tool self-test | 839 checks, 0 failed; awaited exit code 0 |
+| Full engine suite | 569 checks, 0 failed |
+| Diff whitespace check | Passed |
+
+The 230 added backend checks are included in both the headless and tool runs:
+221 deterministic operation/lifecycle/concurrency cases, eight native self-process
+page cases and one CFG-bitmap regression. Do not count duplicate executions as
+extra unique coverage.
+
+## Implemented Contract
+
+- Complete page coverage is preflighted and journal storage allocated before the
+  first protection mutation. Actual original DWORDs are captured per acquired page.
+- Nth acquisition failure writes no bytes. Every earlier acquisition is eligible
+  for restoration; individual failed records stay owned with actionable errors.
+- Every attempted byte write arms and attempts full-span cache cleanup, including
+  false, short, prefix and zero-reported transfer outcomes. Restores and flushing
+  run independently, and retry never replays the caller's input buffer.
+- Prior debt blocks new write/allocation/free/session changes. Assembler undo and
+  cave cleanup drain it first, even if cave initialization failed before a detour.
+- Held-handle wait state distinguishes Detached/Running/Exited/QueryFailed. A
+  signaled handle, not name enumeration or `STILL_ACTIVE` numeric exit code, proves
+  exit. Replacement handles open first; failed transitions preserve old ownership.
+- Stable session leases allow concurrent RPM/scans and serialized writers. Close
+  refuses active readers rather than joining under Target locks. Scan generations
+  prevent an older/cancelled operation from republishing stale results.
+- Per-instance immutable callbacks own their shared fake context. Exceptional
+  Target destruction/rejected-candidate close failure retain allocated state in
+  explicit orphan recovery IDs; successful recovery closes and retires one owner.
+- App/runner switch and close check before default window destruction. Workers
+  cancel/join outside Target locks; cleanup errors retain the owner/UI for retry.
+
+## Executed Coverage
+
+| # | Case | Result |
+|---|---|---|
+| 33.1 | Unaligned three-page RX/RO/modifier write across reservations; only requested bytes change | PASS |
+| 33.2 | Nth query/acquisition failure; no bytes written; earlier pages unwind | PASS |
+| 33.3 | Independent Nth restoration/cache failure; original records survive and retry does not replay bytes | PASS |
+| 33.4 | False/short/prefix/zero-reported writes; whole requested cache span still flushed | PASS |
+| 33.5 | Unknown/remapped coverage retained rather than silently retired | PASS |
+| 33.6 | Pending debt blocks write/alloc/free/attach/detach and preserves scans/PID/handle | PASS |
+| 33.7 | Cave-initialization failure and later Disable preserve cave/undo until backend recovery | PASS |
+| 33.8 | Failed open/close/wait, confirmed exit with code259 and explicit PID reuse transition | PASS |
+| 33.9 | Concurrent writers serialize; direct reads and every scan family keep a stable lease; no join/closed-handle failure | PASS |
+| 33.10 | Older scan cannot overwrite newer generation/type/result state | PASS |
+| 33.11 | Destructor and rejected-candidate quarantine retain shared context and targeted retry is idempotent | PASS |
+| 33.12 | Native Windows two-page fixture retains actual RX/RO protections and unchanged surrounding bytes | PASS |
+| 33.13 | CFG bitmap preserved independently of the saved protection number | PASS (fault model) |
+| 33.14 | Visible window close/retry and external game mutation/remapping/failure behavior | NOT TESTED |
+
+Independent review found that plain executable `VirtualProtectEx` transitions can
+mark all CFG targets valid. Acquisition and executable restoration now include
+`PAGE_TARGETS_NO_UPDATE`; the journal still retains the unmodified original DWORD.
+The fake model tracks a separate bitmap so numeric protection equality cannot
+mask CFG weakening. Native RX/RO tests exercise the real Windows API; they do not
+claim native CFG bitmap inspection.
+
+## Remaining Gates
+
+Normal permissions/cache recovery is not atomic instruction execution. Remote
+mapping ABA and arbitrary saved return/callback paths are not proven absent.
+A3 must provide genuine target/thread-stop and cave-lifetime contracts before
+claiming reachable caves can be reclaimed. Process-controller termination or OS
+failure cannot be treated as successful remote cleanup. Manual UI/game rows and
+filesystem/architecture expansion remain explicitly pending. No commit or push
+was performed and no dependency or elevation-manifest fallback was introduced.
+
+---
+
+# Phase 34 - Exact Scanner And Robustness Checkpoint (2026-11-18 UTC)
+
+## Executed Gates
+
+| Gate | Observed Result |
+|---|---|
+| Full Debug build | 9/9 targets built |
+| Elevated hexforge_tool.exe --selftest | 1,093 checks, 0 failed; process exit code 0 |
+| hexforge_data_test.exe | 573 checks, 0 failed; exit code 0 |
+| Full umf_test.exe, UMF_TEST_ONLY cleared | 569 checks, 0 failed; exit code 0 |
+| UMF_TEST_ONLY=asm | 168 checks, 0 failed; exit code 0 |
+| git diff --check | Passed; existing LF/CRLF conversion notices only |
+
+The headless suite is included in the tool suite; the encoder is included in the
+engine suite. The repaired pre-change headless baseline was 356: 13 exact-session
+checks already existed beyond the older documented 343. No manual gameplay or
+visible-window results are inferred from these automated executions.
+
+## Added And Extended Coverage
+
+| # | Case | Result |
+|---|---|---|
+| 34.1 | Stray duplicate TargetOps declaration removed; tool, trainer, data and all engine targets rebuild | PASS |
+| 34.2 | Exact signed-int64 First Scan and native integral calls distinguish adjacent values beyond 2^53 and both signed bounds | PASS (fault model) |
+| 34.3 | Known/Unknown Next Scan Exact/Changed/Unchanged/Increased/Decreased preserve exact updated integer history | PASS (fault model) |
+| 34.4 | Invalid, fractional, nonfinite, overflow and unsigned-out-of-range queries preserve prior results/type/progress/generation | PASS (fault model) |
+| 34.5 | Raw F32 overflow/underflow/nonfinite queries reject before reads or publication; valid zero/subnormal/extreme queries and F64 range remain usable | PASS (fault model) |
+| 34.6 | Rejected int64/F32 input cannot suppress an in-flight generation or corrupt its updated history | PASS (fault model) |
+| 34.7 | Scalar/AVX2 comparison: 33 cases x 4 lengths, 49,043 hits identical; float band bounds avoid out-of-range casts | PASS; avx2=yes |
+| 34.8 | Scanner/Wizard preflight, current result type for Exact Next, oversized input, paging/worker/cancel preservation | PASS (direct UI-helper calls) |
+| 34.9 | Unterminated 64-byte First/Next token immediately before a native inaccessible page cannot read past the input bound or mutate scan state | PASS (native/helper) |
+| 34.10 | Detached/exited/unknown process or failed WOW64 query cannot authorize x64 Check/Enable; non-AMD64 native hosts refuse publication | PASS (fault model) |
+| 34.11 | Failed native debugger attach can be retried without Stop; concurrent start/stop serialize worker ownership | PASS (native threads) |
+| 34.12 | Controlled suspended cmd.exe child is adopted before reporting, watched, explicitly resumed, exits, and permits worker replacement before Stop | PASS (native) |
+| 34.13 | Fixture child handles close independently; two repeated cycles return exactly to a post-initialization process-handle baseline | PASS (native) |
+| 34.14 | Actual ImGui rendering, RE3 cave/pointer export/restart/hotkeys and debugger cleanup API failure behavior in gameplay | NOT TESTED |
+
+## Native Handle Counter Interpretation
+
+An initial cold-start comparison failed with 76 -> 78 in the headless process.
+Repeated measurements showed 78 -> 78 for both subsequent cycles. The elevated
+tool showed 124 -> 126 on initialization and 126 -> 126 for both measured cycles.
+The test therefore establishes its baseline after one successful native cycle;
+it still verifies both fixture-owned handles close from the first cycle and
+requires exact before/after equality for repeated operations. A cold count alone
+does not identify a leaked object or prove per-watch growth.
+
+LOAD_DLL_DEBUG_EVENT.hFile closure is retained as the actual ownership fix. A
+speculative native-connection prototype did not change the cold observation and
+was removed rather than introducing a mandatory private-NTDLL workaround. System-
+managed event process/thread handles are not blindly double-closed. Test timeout
+termination is restricted to the subprocess created by the fixture itself.
+
+## Remaining Scope
+
+This checkpoint does not implement A3 thread quiescence, instruction-site
+admission, saved-return/callback reachability proof, safe general cave reclamation,
+or durable debugger-affine failure recovery. Reserved debug operation declarations
+are explicitly documented as unbound scaffolding. No self-test bypass, dependency
+substitution, manifest weakening, commit or push was introduced.
+
+Keep all 62 manual game/UI rows in phases 23-30 pending, along with outstanding
+19.12/19.18/21.7, requested 21.2/22.4 retests and later visible UI/recovery gates.
+The continuation protocol and next implementation boundaries are in the current
+opening section of handoff2.md.
+
+---
+
+# Phase 35 - Conservative Published-Cave Lifetime (2026-11-19 UTC)
+
+## Executed Gates
+
+| Gate | Observed Result |
+|---|---|
+| Full Debug build | 9/9 targets built |
+| Elevated hexforge_tool.exe --selftest | 1,245 checks, 0 failed; actual process exit code 0 |
+| hexforge_data_test.exe | 716 checks, 0 failed |
+| Full umf_test.exe, UMF_TEST_ONLY cleared | 569 checks, 0 failed |
+| UMF_TEST_ONLY=asm | 168 checks, 0 failed |
+| Diff whitespace | Passed for tracked edits; updated untracked files checked separately |
+| Standalone trainer dependency boundary | Generated link dependencies remain Zydis/runtime-free |
+
+The inherited Phase 34 headless/tool baseline was 573/1,093. This tranche adds
+143 shared checks (119 deterministic/shared lifecycle and 24 native child checks)
+and nine further tool UI/helper checks, for 152 additional tool checks. Headless
+checks are included in the tool; encoder checks are included in the engine. Do
+not sum those executions or duplicate repeated runs as unique coverage.
+
+## Implemented Contract
+
+- Exact-session allocation ownership is prepared before successful allocation
+  returns. It records declared bytes, page-rounded span and publication/retirement.
+- Every attempted outside byte write publishes matching held-process caves before
+  WriteProcessMemory, including NX code-pointer data and false/zero/short outcomes.
+  No byte-write attempt means protection-preflight failure alone is not publication.
+- Published/retired full spans reject ordinary Target-mediated write/free before
+  remote mutation. Shared collectors and assembler Check see retained ownership
+  even with empty UI/cheat owners or a second held attachment.
+- Original byte undo precedes release. Unpublished caves retain checked free and
+  retry behavior; published caves transfer into Retired backend ownership without
+  remote free, including after successful rollback of a failed pointer publication.
+- Confirmed exit from the original held handle discharges its address space. PID
+  reuse, failed waits, a different exited session or a UI flag do not authorize
+  replaying/freeing through another process. Exceptional destruction retains the
+  allocated state, immutable operation context and held handle in orphan recovery.
+- Trainer Applied and RecoveryPending are distinct. Refused stale/foreign Enable
+  and failed/refused NOP/script undo cannot leave a false successful ON state.
+  Explicit retry preserves byte originals and keeps Freeze off on cleanup failure.
+- App/runner close performs independent code undo before fallible detach. Failed
+  byte owners survive for retry; AA owner insertion is reserved before publication
+  and completed before allocating diagnostic strings.
+
+## Executed Coverage
+
+| # | Case | Result |
+|---|---|---|
+| 35.1 | Declared/page-rounded ownership precedes publication; padding writes and inexact frees refuse before mutation | PASS (fault model) |
+| 35.2 | Full, false/no-byte, short, false-prefix, zero-reported and failed-full outside transfers all publish caves conservatively | PASS (fault model) |
+| 35.3 | Published/retired code and padding reject raw write/free; unpublished allocations still free normally | PASS (fault model) |
+| 35.4 | Byte rollback after failed NX pointer publication restores originals but retains the cave | PASS (fault model) |
+| 35.5 | Live detach/switch and failed liveness queries preserve the exact owner; reopening cannot bypass retained ranges | PASS (fault model) |
+| 35.6 | Empty trainer/shared Check without caller busy list still includes backend retired spans | PASS (shared helper/fault model) |
+| 35.7 | Failed trainer activation/undo remains recovery-pending with independent originals; close leaves Freeze off and retry retires cave lifetime | PASS (shared helper/fault model) |
+| 35.8 | NOP/script idempotent Enable and NOP undo validate exact session; a different exited session cannot discharge stale undo | PASS (fault model) |
+| 35.9 | Destructor/orphan retention and PID/address reuse retire only the confirmed exited owner, with no stale remote free | PASS (fault model) |
+| 35.10 | Source replacement refuses pending/original ownership despite cleared rtApplied/Freeze; ordinary close retries all independent trainer/AA/Disasm undo | PASS (direct UI-helper calls) |
+| 35.11 | Fixture-owned suspended external cmd.exe: NX pointer publication, actual retained code/protection, raw write/free refusal, original-suspension release and held exit | PASS (native) |
+| 35.12 | Two external lifetime cycles close both fixture handles and return exactly to the measured process-handle baseline | PASS (native) |
+| 35.13 | Concurrent execution, threads/callees returning to caves, independent original-site admission and a production outstanding-event stop barrier | NOT TESTED / NOT IMPLEMENTED |
+| 35.14 | Actual visible-window close/retry, standalone cave export and game restart/hotkey behavior | NOT TESTED |
+| 35.15 | General debugger attach/context/continue/resume/detach failure recovery and reservation shared with Find Writes | NOT TESTED / NOT IMPLEMENTED |
+
+The native lifetime fixture never invokes or patches a child execution site. It
+uses independent machine bytes and a real NX pointer cell under ordinary production
+APIs, releases only its own initial suspension and terminates only its own child
+on timeout. Self-process executable scratch sites are fixture-owned native pages,
+not managed production caves. Published caves follow one all-PID retention rule;
+no production selftest/already-stopped exemption, manifest weakening or dependency
+substitution was added.
+
+Static review identified two stale-session/refused-undo ON-state defects. Both
+were corrected and covered by regression checks. Review and native retention do
+not certify instruction-entry correctness, atomic publication or saved-reference
+reachability.
+
+## Remaining Scope And Cost
+
+Published reservations deliberately survive Disable and accumulate until target
+exit. Owning close/switch can remain refused even with no active entry undo; the
+UI reports retained caves and does not force-terminate a game. Existing allocation
+budgets are unchanged; no target-memory/performance benchmark is claimed.
+
+Immutable means enforcement through the shared Target write/free APIs, not proof
+against target/external mutation or mapping ABA. Full A3 still requires a durable
+debugger-affine controller, shared Find Writes reservation, complete context/thread
+reconciliation, independent restricted instruction admission, stopped rereads and
+rollback/release recovery, and an external running-code fixture. A4 and all pending
+manual rows, including the 62 game/UI rows in phases 23-30, remain outstanding.
+No files were staged, committed or pushed in this continuation.
+
+---
+
+# Phase 36 - Debugger Stop/Retry Release Repair (2026-12-01 UTC)
+
+## Scope
+
+Repair the A3 debugger watch-release path in `tool/debug_controller.cpp` and
+re-baseline the gates. No executable patching, DLL injection, native mod load,
+or remote code execution was added. The native fixture used below only attaches
+to its own child and writes a private, non-executable marker.
+
+## Executed Gates
+
+| Gate | Observed Result |
+|---|---|
+| `cmake --build build --config Debug` | 14/14 targets built, exit 0 |
+| `hexforge_controller_test.exe` | 402 checks, 0 failed, exit 0 |
+| `hexforge_patch_admission_test.exe` | 432 passed, 0 failed, exit 0 |
+| `hexforge_injection_test.exe` (explicit fake ops) | 151 checks, 0 failed, exit 0 |
+| `hexforge_data_test.exe`, `HX_DATA_TEST_ONLY=controller` | 402 checks, 0 failed, exit 0 |
+| `hexforge_debugger_native_test.exe` | 4 stable failed checks, exit 1 (executed total 62-621) |
+| Tracked diff whitespace (`git diff --check`) | exit 0; pre-existing LF/CRLF notices only |
+
+The controller suite was 402 checks / 9 failed at the start of this tranche and
+is 402 checks / 0 failed after it. The native suite is unchanged in purpose and
+remains fail-closed; it always reports the same 4 failures, while the executed
+check total varies (62 in the shortest run, up to 621) because the fixture aborts
+later cases after unresolved owned cleanup.
+
+## Implemented Contract
+
+- Removed the per-thread TF release-acknowledgement step and staged disarm. It
+  created a third debug barrier where the accepted contract has at most two, and
+  it published disarmed slots as still-pending register restores.
+- `restore_registers` now writes each owned thread's exact original DR0/DR1/DR2/
+  DR3/DR6/DR7 in one pass. A confirmed terminal thread/process event discharges
+  that thread's register obligation instead of retaining `restorePending`.
+- `drain_watch_events` acquires one genuine post-disarm break barrier, verifies
+  every owned slot against its original, then proves drain completion via the
+  independently identified debugger-break thread's `EXIT_THREAD`, consuming
+  queued owned `#DB` events first. The sentinel is rebound per barrier so Retry
+  cannot wait on a stale exited thread.
+- A pending exit-confirmation is preserved when the exact held-process signal
+  lags the continued terminal event; it is no longer overwritten to "no
+  confirmation" by an already-set `ERROR_BUSY`.
+- A failed drain resumes every owned increment whose register debt is discharged,
+  so explicit Retry can progress without leaking suspensions.
+
+## Controller Assertions Now Green (were failing)
+
+1. one failed restore does not prevent independent original DR restores/owned closes
+2. retry restores under the existing creation barrier then verifies a post-disarm drain barrier
+3. wait-error retry acquires genuine pre-restore and post-disarm events on the original worker
+4. detach requires a verified post-disarm barrier and no retained owned watch events
+5. queued exceptions preserve known pre-restore context or classify late DR6 by historical owned-slot provenance
+6. normal signal lag completes on the worker; actual query errors need explicit retry, never numeric detach
+7. a real exit-confirmation wait error stops automatic confirmation and retains debt
+
+## Native Residual (NOT a pass)
+
+Stable failures in `hexforge_debugger_native_test.exe`:
+
+| Case | Result |
+|---|---|
+| warm-up Find Writes/prior count watch 2 restores exact DR0/DR6/DR7 and untouched parent-seeded DR1-3 | FAIL |
+| warm-up ... returns to genuine original-call progress and serial churn | FAIL (cascade) |
+| warm-up verifies actual child exit 0, original==total, ... | FAIL (cascade) |
+| warm-up aborts remaining native cases after unresolved OWNED cleanup | FAIL (explicit abort, no manufactured skip) |
+
+Root cause: `tests/test_debugger_native.cpp:777-794` seeds DR0-DR3 on a
+parent-suspended worker and enables DR1 before `DebugActiveProcess`;
+`:796-808` expects those seeds restored after release. Windows normalizes
+inactive debug-register addresses at attach, so the controller's first
+(post-attach) capture in `arm()` observes zeros. Restoring the seed needs a
+pre-acquisition register baseline under a proven stop, which is not implemented.
+The diagnostic line reports `parentContext=0 dr0=<seed>/0 dr1=<seed>/0 ...`,
+and increments/resumes stay balanced, so the failure is the missing baseline,
+not a suspension leak in this path.
+
+## Not Executed
+
+- Full `umf_test.exe` (historical 569), encoder-only (historical 168), elevated
+  `hexforge_tool.exe --selftest` (historical 1,245), and the full headless data
+  suite. Do not cite those totals as current.
+- All manual game/UI rows in phases 23-30, plus 19.12, 19.18, 21.7 and the
+  requested 21.2/22.4 retests.
+- A4 assertions/AOB binding against a controlled module, and milestones B-F.
+
+## Next Step
+
+Implement pre-attach debug-register baseline acquisition (or refuse threads whose
+baseline cannot be proven) and re-run the native fixture to 0. Then proceed to
+stopped apply/readback/rollback with independent instruction admission. No files
+were staged, committed or pushed.
+
+## Phase 36 Addendum - A3 Pre-Attach Baseline (2026-12-01, same day)
+
+### What changed
+
+- `DebugOps::baseline_registers` + `DebugRegisterBaseline`; `DebugOps::win32()` populates it.
+  `native_baseline_registers` enumerates, suspends, reads DR0-DR3/DR6/DR7, resumes and
+  closes per thread. A provably exited thread is skipped; a real open/suspend/context/
+  resume failure aborts with no partial baseline.
+- `acquire_initial(captureBaseline)` runs the baseline only for `start_watch`. `arm()` and
+  the DR0 preflight use the baseline as `original`, so Windows' attach-time normalization
+  of inactive DR addresses no longer discards a parent-seeded DR1-DR3.
+- The native fault-injection bridge forwards `baseline_registers` (it previously built a
+  field-by-field op table and dropped the callback; that was the `baseline=0` cause).
+- `kDr7Defined = 0xFFFF23FF` masks reserved DR7 bit 10 in all release comparisons.
+- Restore-then-resume scope guard in the drain (previously suspended threads were never
+  resumed, stalling the target and breaking the held worker).
+- Late owned `#DB` is acknowledged (DR6.B0 provenance, DBG_CONTINUE) instead of forwarded;
+  forwarding was terminating the child with `STATUS_SINGLE_STEP` (0x80000004).
+- Drain completion is re-evaluated after the sentinel provably returns, not only on its
+  `EXIT_THREAD`; post-disarm capture skips provably exited/unarmed threads.
+
+### Executed gates
+
+| Gate | Result |
+|---|---|
+| `cmake --build build --config Debug` | 14/14, exit 0 |
+| `hexforge_controller_test.exe` | 402 checks, 0 failed, exit 0 |
+| `hexforge_patch_admission_test.exe` | 432 passed, 0 failed, exit 0 |
+| `hexforge_injection_test.exe` (fake ops) | 151 checks, 0 failed, exit 0 |
+| `hexforge_debugger_native_test.exe` x10 | 9 runs 855/0; 1 run 4 failed |
+
+### Residual (NOT a pass)
+
+~1 in 10 runs still fails: the held worker dies with `STATUS_SINGLE_STEP`, i.e. at least
+one late `#DB` still escapes classification under aggressive thread create/exit churn.
+Deterministic failures are gone, but this race is not fixed. A3 is **not certified**;
+A3 publication must not start. Regression history: 4/4 deterministic failures -> ~1/10.
+
+Test-only change: `tests/test_debugger_native.cpp` gained additive held-worker diagnostics
+(`wait`, `exitOk`, `exit`, `lastErr`). No assertion was weakened or removed.

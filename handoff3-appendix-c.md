@@ -1,0 +1,1693 @@
+# Appendix C — A3 native-debugger residual: diagnosis log (2026-12-02)
+
+Companion to `handoff3.md` §9 and §14 item 1. This appendix is the deep record
+of the 2026-12-02 attempt to remove the last native-debugger failure. It is
+written so the next engineer does not repeat the wrong turns, and so the
+remaining defect is stated precisely enough to be falsified.
+
+Everything here was measured on the owned fixture child
+(`hexforge_patch_fixture.exe` spawned by `hexforge_debugger_native_test.exe`).
+No arbitrary process, no third-party target, no elevation. Nothing was staged,
+committed, or pushed. `git diff --cached` is empty. Line numbers are for the
+**2026-12-02 working tree**, which differs from the `9f0212f` base and from the
+line numbers quoted in §9 of `handoff3.md`.
+
+---
+
+## C.1 The property under test
+
+One sentence: **a thread must never be able to raise our DR0 after the tool
+detaches.**
+
+The native gate spawns the fixture, seeds DR0-DR3 on a parent-suspended worker
+before attach, drives two full `DebugWatch` cycles, and asserts that at every
+release the child is still alive, every armed thread's exact original debug
+registers are restored, and the child eventually exits 0 (`original == total`,
+zero bad/error/modified/marker/inCallee). A `STATUS_SINGLE_STEP` death
+(`0x80000004` = 2147483652) is exactly the failure the gate exists to catch: the
+OS terminated the process because an unclaimed `#DB` reached user dispatch.
+
+This is a safety property, not a performance property. "Usually passes" is not
+a pass. The handoff's own rule applies: any change that adds a
+"just in case" resume/detach/free/register write weakens the only property that
+makes the tool safe.
+
+---
+
+## C.2 How we measured (and two measurement bugs to avoid)
+
+Three observers were added, all **env-gated and off by default**:
+
+| Env var | Where | What it records |
+|---|---|---|
+| `HX_FIXTURE_STEP_TRACE` | `tests/patch_fixture.cpp` VEH | every `EXCEPTION_SINGLE_STEP` that reaches user dispatch: `tid`, fault `addr`, `rip`, DR0-DR3/DR6/DR7, EFLAGS, `IsDebuggerPresent()` |
+| `HX_DEBUG_DETACH_DUMP` | `tool/debug_controller.cpp` `diag_dump`/`diag_verify` | at drain-pre-verify and at the detach decision: `armedTids`, and per thread `handle/wait/exited/armed/ownsDr0/restorePending/terminalContinued/armAttempted/origValid` plus the **authoritative** `cur(...)` vs `orig(...)` DR values read under the barrier |
+
+Output files: `%TEMP%\hx_fixture_step_<childPid>.log` and
+`%TEMP%\hx_ctrl_detach_<parentPid>.log`.
+
+Two traps cost real iterations and must not be reintroduced:
+
+1. **The observer must not call `GetThreadContext`.** The first version of
+   `diag_dump` read remote registers to print them. In the fault-injection
+   bridge (`tests/test_debugger_native.cpp`) a read without a held event or an
+   owned suspend increment sets `wrongOwnership`, so the very act of measuring
+   broke the invariant. Result: **0/30 runs**, all with
+   `ownership=1`. The dump now prints only recorded state; the authoritative
+   read lives in `diag_verify`, which runs immediately after the real
+   `capture()` inside the barrier.
+2. **Open dumps with `OPEN_ALWAYS`, not `CREATE_ALWAYS`.** `CREATE_ALWAYS`
+   truncated the file on every call, so only the last dump point survived and
+   earlier evidence was silently destroyed. This masked `drain-pre-verify`
+   entirely for several runs.
+
+A third trap is conceptual: `thread.captured` is a *cache of the last capture*
+(usually the hit context), not current hardware. Comparing it in the dump and
+treating it as "now" produced a wrong conclusion in one pass ("the thread still
+had DR0") before it was corrected. Current state requires a fresh read under a
+barrier.
+
+---
+
+## C.3 Measured history (chronological, exact runs)
+
+Pass counts are noisy because the failure is timing-dependent; the **step-log
+count is the reliable signal** (a step log means an owned `#DB` escaped). The
+same code that scored 29/30 (1 step log) scored 34/40 (3 step logs) on a later
+pass, so observed failure ranged roughly 3%-15% by run and machine load; small
+samples mislead. Do not treat a 30-run delta as a regression without the
+step-log count.
+
+| # | Change in the tree | Runs | Pass | Step logs | Notes |
+|---|---|---|---|---|---|
+| 0 | baseline (handoff state) | 20 | 15 | n/a | not yet instrumented; `STATUS_SINGLE_STEP`, `forwardedSteps=0` |
+| 1 | claim late `#DB` by reported DR6.B0 | 30 | 24 | — | no net gain |
+| 2 | per-thread `ownsDr0` + bookkeeping pre-detach gate | 40 | 31 | 4 | first gate version did remote reads (later reverted) |
+| 3 | disarm counters | 40 | 35 | 3 | classes split |
+| 4 | `armedTids` registry + `SuspendThread` exit proof | 40 | 35 | 3 | error-5 class reduced |
+| 5 | settle transient error-5 once exit proven | 40 | 33 | 4 | noise-level |
+| 6 | read-back folded into `verify_disarmed_threads` | 40 | 22 | 5 | **worse** — see N1/deadlock below |
+| 7 | read-back + post-restore confirmation pass | 40 | 34 | 2 | best step-log count so far |
+| 8 | enriched dump calling `GetThreadContext` | 30 | 0 | 0 | **invalid measurement**, reverted |
+| 9 | dump fixed (no remote read) | 30 | 25 | 3 | |
+| 10 | `verifiedDisarmed` token + relaxed DR7 compare | 30 | 29 | 1 | best pass count |
+| 11 | suspension-count guard on read-back | — | — | — | **model 10/402 failed**, reverted |
+| 12 | (revert of 11) 40-run | 40 | 34 | 3 | |
+| 13 | + authoritative verify dump, 40-run | 40 | 35 | 4 | measurement before the quiesce work |
+| 14 | quiesce loop gated on `verifiedDisarmed` + `has_restores` | 40 | 29 | 7 | **failed**: gate can lie (zero read), stops on sentinel |
+| 15 | quiesce confirmation (same code) | 40 | 34 | 2 | noisy; still not 0 |
+| 16 | DR6 base-bit legality check on every read | 40 | **0** | 0 | **rejected** (N8): fresh suspended threads legitimately report `Dr6=0` |
+| 17 | stopped-only verify (`suspOwned`/event precondition) | 40 | 23 | 9 | **reverted**: re-reading resumed threads; worse |
+| 18 | revert to row-13 tree (documented 35/40 state) | 40 | 39 | 0 | key data point: **0 step logs** — no owned `#DB` escaped (single failure was error-5, fail-closed) |
+| 19 | LLVM #115712 single pre-detach flush (claim B0, `DBG_CONTINUE`) | 40 | 34 | 1 | deaths cut, one residual |
+| 20 | quiesce loop counting actual owned `#DB`s, independent of `verifiedDisarmed`; `ACCESS_DENIED` termination-window handling | 40 | 36 | 2 | best structural result |
+| 21 | row 20 + full instrumentation (dump on) | 40 | 37 | 1 | |
+| 22 | row 20 + `ERROR_THREAD_NOT_IN_PROCESS`/`INVALID_HANDLE` handling | 40 | 36 | 2 | final measurement of the session |
+
+Row 18 is the single most important row in the table: reverting to the last
+*verified-correct-by-inspection* tree produced **39/40 with zero step logs**. It
+shows the disarm logic itself does not leak an owned `#DB`; every surviving step
+log in rows 14-22 was introduced or left by the pre-detach flush/quiesce attempts,
+not by the disarm path.
+
+The controller model suite (`hexforge_controller_test.exe`) was **402 checks /
+0 failed** on every build except the two deliberate regressions (17/402 for the
+remote-read gate, 10/402 for the suspension-count guard), both of which were
+reverted. It is 402/0 on the current tree.
+
+---
+
+## C.4 Root causes found (each with evidence)
+
+### RC-1 — `restore_registers` cleared ownership on a write's return value (the core bug)
+
+`restore_registers()` (`debug_controller.cpp:1324`) called
+`ops.set_context(..., &restored)` and, on success, cleared `restorePending`,
+`armed`, and `ownsDr0`. A callback return is not proof that the far thread's
+registers changed, and it says nothing about a `#DB` the kernel already queued.
+The detach dumps later showed live threads with `armed=0 ownsDr0=0` while the
+process was still dying from the watch.
+
+Fix in the current tree: `restore_registers` no longer clears `ownsDr0`
+(`debug_controller.cpp:1324`). Ownership clears only in `readback_disarmed()`
+(`:1430`) after a fresh `GetThreadContext` under the barrier shows the slot
+gone, or on proven death.
+
+### RC-2 — ownership tied to a `Thread` record that can be erased or reused
+
+`Thread` records are erased in `retire_exited_threads()` and can be recreated
+for a reused numeric TID. A per-record flag alone cannot answer "could some live
+thread still assert DR0?".
+
+Fix: `armedTids` (`:312`, `note_armed` `:560`, `forget_armed` `:566`) — a
+separate, TID-keyed registry that survives record cleanup, plus the
+`watch_exception` backstop for a TID outside `threads` (`:1075`). This was the
+correct *shape* but, as the measurements later showed, not the primary gate: by
+the time the fatal exception arrived, the per-record proof was the thing that
+mattered. Keep `armedTids`; do not let it substitute for per-record proof.
+
+### RC-3 — sticky, TID-keyed terminal flags used as sole authority
+
+`terminalContinued` and `exited` are set from debug events and are keyed by the
+numeric TID. Using them alone to discharge a register obligation is unsound
+after TID reuse. The dumps contain both shapes side by side:
+`terminalContinued=1 handle=1 wait=0` (genuinely dead) and
+`terminalContinued=1 handle=1 wait=258` (still alive).
+
+Fix: a thread is discharged only when its own **handle signals**
+(`wait_thread == WAIT_OBJECT_0`), never from a sticky flag
+(`discharge_exit` `:572`, `thread_life` `:585`, `verify_disarmed_threads`
+`:1485`, `prove_release_before_detach` `:1592`).
+
+### RC-4 — transient `ACCESS_DENIED` from `SuspendThread` recorded as a hard failure
+
+A terminating thread rejects `SuspendThread` for a few microseconds before its
+handle signals. The old path called `note_error` first-wins, so a release could
+refuse even though the thread then proved dead. Signature:
+`SuspendThread failed (error=5)` with `increments == resumes` (balanced, so not a
+leak) and `handles=9` (one held handle), child later terminated by the harness
+(`wait=258 terminated=1 exit=1`).
+
+Fix: on `SuspendThread` failure, prove death with the handle wait and treat it
+as an exit discharge (`suspend` `:687`); `suspend_or_exited` (`:716`) restores
+the saved error state when exit is proven, so a resolved transient does not
+poison the release.
+
+### RC-5 — the remaining defect: an owned `#DB` queued before disarm can be delivered after detach
+
+This is the one that survives. The verify dump proves the hardware was **not
+armed** at detach, yet the process still dies. See C.7/C.8 for the exact
+evidence. In one line: the drain completes on the sentinel's `EXIT_THREAD`, but
+event ordering does not guarantee every queued owned `#DB` is delivered before
+that sentinel (or before the following detach).
+
+Upstream confirmation (2026-12-02, verified by fetching the PR, not recalled):
+**LLVM PR #115712** ("fix: Target Process may crash or freezes on detaching
+process on windows") was merged 2024-11-15. Its own description: *"This PR
+changes the timing of calling `DebugActiveProcessStop` to after calling
+`ContinueDebugEvent` for last debugger exception. I confirmed the crashing
+behavior is because we call `DebugActiveProcessStop` before `ContinueDebugEvent`
+for last debugger exception."* The author notes the residual he shipped with:
+*"target threads are running at this time, there is possibility to have some
+breakpoint exception between last `WaitForDebugEvent` and
+`DebugActiveProcessStop`."* This is exactly RC-5, and it states the ceiling of
+the pattern: the flush removes the queued event, but a thread can still hit DR0
+in the window between the last `WaitForDebugEvent` and the detach call. That
+window cannot be closed by draining alone; it is closed by the disarm (DR0
+cleared) happening before the window, which is why rows 18 and 20 are the useful
+measurements and not a regression.
+
+### RC-6 — a zero/invalid register read was accepted as proof of disarm (hazard, now guarded)
+
+While chasing RC-5 the verify dump showed, for threads that later died from the
+watch:
+
+```
+verify ... tid=<fatal> suspOwned=1 eventHeld=1 ownsDr0=1 verified=0 cur(dr0=0 dr7=0 dr6=0)
+verify ... tid=<fatal> suspOwned=0 eventHeld=1 ownsDr0=0 verified=1 cur(dr0=0 dr7=0 dr6=0)
+```
+
+An all-zero debug context was read and then certified "disarmed". **Measured
+fact** (standalone probe, C.2): a freshly created thread captured while still
+suspended genuinely reports `Dr0=0 Dr1=0 Dr7=0 Dr6=0`. So a zero `DR6` is *not*
+by itself impossible and *not* by itself evidence of a failed read — that was the
+wrong inference, and building a `DR6 & 0xFFFF0FF0` legality check on it rejected
+every fresh-thread context (row 16, **0/40**). The correct discriminator is not
+architecture bits; it is **which thread state was read** — only a read taken on
+a thread that this debugger has genuinely stopped (held suspension, or its own
+outstanding debug event) is authoritative. That is now the documented
+precondition on `readback_disarmed` in C.5; the architectural-bit check is
+recorded as N8 and must not be re-derived.
+
+---
+
+## C.5 What worked (keep it)
+
+- **One authoritative proof token.** `verifiedDisarmed` (`:298`) is set in
+  exactly one place, `readback_disarmed()` (`:1451`), and only after a fresh
+  read under a held barrier shows the owned bits restored and DR6.B0 clear.
+  `prove_release_before_detach()` (`:1592`) refuses detach unless every owned
+  live thread is `verifiedDisarmed` or proven dead. This is the invariant that
+  turned the failure from "detach with an armed thread" into the much narrower
+  "delivered-after-detach" case.
+- **Death is proven by the handle, not a flag.** `discharge_exit()` is reachable
+  only via a signalled handle (or an invalid handle after signalled-handle
+  proof), including in `thread_life`, `suspend`, and the drain. This removed the
+  TID-reuse class.
+- **`armedTids` registry** for the TID-lifetime question and the
+  `#DB`-with-no-record backstop.
+- **Separating "writes to do" from "ownership to verify."**
+  `has_pending_restore_writes()` (`:1283`) feeds the drain start gate while
+  `has_restores()` (which includes `ownsDr0`) feeds the *detach* gate. Mixing
+  them deadlocked the release: the drain that verifies `ownsDr0` was gated on
+  `ownsDr0` still being set. The model suite caught this; see N4.
+- **Owned-bit DR7 comparison.** `readback_disarmed` compares
+  `(dr7 & ~0xf0003)` for preservation and the owned slot/len bits for the slot,
+  not bit-for-bit DR7 equality against a possibly different capture point.
+- **`SuspendThread` error-5 + signalled handle = exit discharge** (RC-4).
+
+---
+
+## C.6 What did not work (do not repeat)
+
+| # | Attempt | Result | Why it failed |
+|---|---|---|---|
+| N1 | Put the authoritative `capture()` in the **pre-detach audit** (outside a barrier) | controller **17/402** failed | The model forbids reading a live thread without an outstanding event; the read is also not authoritative. Authoritative reads belong inside `verify_disarmed_threads`, under the drain barrier. |
+| N2 | Rely on a `recentlyArmed` registry with timeout/eviction | no improvement | Wrong layer. By the time the fatal `#DB` arrived, per-record `ownsDr0` had already been cleared by `set_context`; a "was ever armed" registry adds nothing unless it tracks "armed and never proven disarmed," which is exactly `ownsDr0`. |
+| N3 | Exact `current.Dr7 == original.Dr7` in the read-back | (model/premise) | Too strict: reserved/BD/BS bits and capture-point differences make healthy restores look dirty; a refusal mask. Compare owned bits only. |
+| N4 | Guard `readback_disarmed` on `suspensionOwned`/suspend count | controller **10/402** failed | The sentinel window is a held **event**, not a counted `SuspendThread`. The guard rejected legitimate verification and deadlocked the drain. If a stop precondition is needed, it is `eventOutstanding`, not a suspend count — and it is already satisfied at the call sites (`:1664`, `:1712`, right after `pump_bootstrap(true)`). |
+| N5 | `GetThreadContext` inside `diag_dump` | **0/30**, `ownership=1` | Observer violated the bridge's ownership invariant (see C.2). Never read remote state from a diagnostic. |
+| N6 | `CreateFile(..., CREATE_ALWAYS)` for dumps | evidence loss | Each dump truncated the last; only `detach-decision` survived. Use `OPEN_ALWAYS`. |
+| N7 | Treat `thread.captured` as "current" in the dump | wrong conclusion | It is the last capture (usually the hit context), not hardware state. Fresh read under barrier only. |
+| N8 | Validate `DR6 & 0xFFFF0FF0 == 0xFFFF0FF0` on every read as a soundness check | **0/40**, 0 step logs | A never-run thread legitimately reports `Dr6=0` (measured). Architectural-bit validation rejects fresh contexts and refuses every detach. The discriminator is the held stop, not the bit pattern. Over-strict check = safe-but-unusable; do not re-derive. |
+| N9 | Quiesce gated on `verifiedDisarmed`/`has_restores`, ending on the sentinel's `EXIT_THREAD` | 29/40, 7 step logs | Two defects: the gate can be false (RC-6), and `EXIT_THREAD` does not prove the queue is empty (GDB ordering note). Counting *delivered* owned `#DB`s over full drain cycles is the sound form (rows 19-22). |
+| N10 | Stopped-only verify by re-reading every `armAttempted` record | 23/40, 9 step logs | Re-reading a thread after it was resumed yields a non-authoritative/zero context; the filter itself was the bug. Verify only records that still `ownsDr0`/`restorePending`, plus handle-signalled exit. |
+
+Also rejected on principle (and confirmed unnecessary): retries, longer
+timeouts, a best-effort freezer, and "call `SuspendThread` twice." The exit
+proof is synchronous (`wait_thread(handle, 0)`); the fix is to call it at the
+right moments, not to wait.
+
+---
+
+## C.7 Evidence bundle for RC-5 (run `native_meas1`, 40 runs, 2026-12-02)
+
+This section preserves the original evidence that established "delivered after
+detach". The **final** measured state of the session is in C.15; read C.15 first
+if you only need the current numbers.
+
+- **35/40 pass**, **4 `hx_fixture_step_*.log` files**, controller 402/0.
+- Failing runs: 17, 19, 22, 28, 34.
+- Failure classes:
+  - **Death (`STATUS_SINGLE_STEP`)**: 17, 19, 28, 34.
+  - **Release refusal (`SuspendThread failed (error=5)`)**: 22.
+
+Four fatal children and their fatal TIDs were captured. For **all four**, the
+authoritative verify read (taken under the barrier) shows the slot already
+clear, and the same thread is then marked `verified=1`:
+
+```
+child=18796 fatalTid=30444
+  verify ... tid=30444 suspOwned=1 eventHeld=1 ownsDr0=1 verified=0 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+  verify ... tid=30444 suspOwned=0 eventHeld=1 ownsDr0=0 verified=1 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+
+child=1892 fatalTid=14228
+  verify ... tid=14228 suspOwned=1 eventHeld=1 ownsDr0=1 verified=0 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+  verify ... tid=14228 suspOwned=0 eventHeld=1 ownsDr0=0 verified=1 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+
+child=7104 fatalTid=27188
+  verify ... tid=27188 suspOwned=1 eventHeld=1 ownsDr0=1 verified=0 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+  verify ... tid=27188 suspOwned=0 eventHeld=1 ownsDr0=0 verified=1 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+
+child=9408 fatalTid=32660
+  verify ... tid=32660 suspOwned=1 eventHeld=1 ownsDr0=1 verified=0 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+  verify ... tid=32660 suspOwned=0 eventHeld=1 ownsDr0=0 verified=1 cur(dr0=0 dr7=0 dr6=0) orig(dr0=0 dr7=0 dr6=0)
+```
+
+At each detach, `armedTids=0`.
+
+The fixture step log for the *same* child, at the moment the fatal `#DB`
+reached user dispatch, shows:
+
+```
+tid=30444 addr=...114C rip=...114C dr0=282b00a0050 dr1=0 dr2=0 dr3=0
+dr6=ffff0ff1 dr7=90401 flags=202 inDebugger=0
+```
+
+`0x90401` decodes to `L0=1`, `R/W0=01` (write), `LEN0=10` (8 bytes) — our exact
+watch — but `inDebugger=0`, i.e. **the process was already detached**, and the
+saved EFLAGS are `0x202/0x206` (TF clear). The `dr0` value is
+`watch.address` (`SharedState::totalCalls`, base+0x50).
+
+Reading the two together is the whole diagnosis: the controller proved the slot
+clear at verification time, cleared ownership, and detached; the exception was
+**already in flight**, generated while the slot was armed, and was delivered
+after detach, when no debugger existed to claim it.
+
+---
+
+## C.8 The remaining defect, stated precisely
+
+> **A `#DB` raised by our DR0 before the disarm can still be delivered after
+> the drain has completed and the debugger has detached. `drain_watch_events()`
+> ends on the sentinel thread's `EXIT_THREAD` (or its proven exit) plus
+> "zero restores / zero pending steps," but Windows does not guarantee that
+> every queued owned `#DB` is delivered before that sentinel or before
+> `DebugActiveProcessStop`. When it is delivered afterwards, the OS terminates
+> the target with `STATUS_SINGLE_STEP`.**
+
+Why this is consistent with everything measured:
+
+- `verifiedDisarmed` and `armedTids=0` at detach are **not** contradictory with
+  the step log. The step log's DR7/DR6 are the **generation-time** saved context
+  of the exception, not the state at delivery. At delivery the debugger is gone
+  (`inDebugger=0`), which is exactly the escape.
+- `forwardedSteps=0`: the controller never saw this exception at all. It was not
+  forwarded; it was never delivered while attached. This rules out the earlier
+  "forwarded owned #DB" theory and the two `watch_exception` guards altogether
+  (`debug_controller.cpp:1075`, `:1085` are still correct and still needed for
+  the case where the exception *is* delivered while attached).
+- The failure rate tracks thread churn, because churn is what creates many
+  short-lived armed threads each of which can have a write in flight at disarm.
+
+This supersedes §9.3 of `handoff3.md` ("which forwarding guard fires"). The
+answer, measured: **neither guard fires; the exception is never forwarded
+because the debugger is no longer attached when it arrives.** §9.3's
+"UNKNOWN — needs verification" is now resolved.
+
+---
+
+## C.9 Proposed closure (now IMPLEMENTED as `flush_before_detach`; see C.15)
+
+Make the end of the watch a **quiesce**, not a single sentinel:
+
+1. Disarm is already verified (DR7/DR6 restored, `verifiedDisarmed`). Once every
+   live armed thread is disarmed, **no new owned `#DB` can be generated**, so the
+   set of queued owned `#DB`s is finite and non-replenishing.
+2. Acquire a real barrier (`DebugBreakProcess` / bootstrap) and drain debug
+   events until the barrier's own sentinel returns. Count any owned `#DB`
+   (`EXCEPTION_SINGLE_STEP` with `DR6.B0`/reported B0) seen during that cycle and
+   claim/acknowledge it.
+3. **Repeat** step 2 until one full barrier cycle observes **zero** owned `#DB`s.
+   Then, and only then, clear `armedTids` and detach. Because generation has
+   stopped, this terminates without a timeout; the bound is the queue depth at
+   disarm, not wall time.
+4. Keep `prove_release_before_detach` as the final bookkeeping assertion. It
+   should never fire once the quiesce is correct; its job is to prove the
+   invariant, not to enforce it.
+
+**Implemented form (final).** `flush_before_detach()` does exactly steps 2-3, but
+*counts delivered owned `#DB`s* rather than trusting `verifiedDisarmed`: it drains
+`WaitForDebugEvent(…, 0)` cycles with `DBG_CONTINUE`, and detaches only after a
+full cycle observes zero owned `#DB`s (`kMaxQuiesceCycles = 10`, fail-closed on
+exhaustion). This is the LLVM #115712 pattern extended so it does not depend on a
+state proof that can be false (RC-6). Measured effect and the residual ceiling
+are in C.15.
+
+Do not substitute a fixed drain count, a sleep, or a retry. Those convert a
+visible failure into a rarer one. If the quiesce loop still shows a step log,
+record the three numbers in C.11 and stop — do not add a fourth guard.
+
+---
+
+## C.10 Why the remaining failure is still "not certified"
+
+- The gate is non-deterministic at roughly 1-in-30 to 1-in-6 in this session
+  (3%-15%), which is not a property a debugger may have. A 9/10 or 35/40 is not
+  a pass.
+- The 2026-12-01/02 fixes (baseline, restore-then-resume, `verifiedDisarmed`,
+  kill-on-exit ordering) are themselves only proven by this flaky gate, so their
+  correctness margin is not established either.
+- A3 **publication** (stopped apply/readback/rollback under verified entry
+  admission) has **not** started and must not start until this gate is 0 across
+  a long run.
+
+The failures observed in this session are all **fail-closed**: on doubt the
+controller refuses detach and retains `RecoveryPending` debt; it does not force
+free, does not detach with unproven ownership, and does not copy bytes. The
+process death is the OS acting on an exception no debugger was left to claim —
+not silent corruption by the tool. That distinction matters for severity but does
+not make the state acceptable.
+
+---
+
+## C.11 Instrumentation reference
+
+- `HX_FIXTURE_STEP_TRACE=1` — fixture VEH; writes
+  `%TEMP%\hx_fixture_step_<childPid>.log`, one line per dispatched single-step:
+  `tid addr rip dr0..dr3 dr6 dr7 flags inDebugger`. A file existing at all is a
+  failure signal.
+- `HX_DEBUG_DETACH_DUMP=1` — controller; appends to
+  `%TEMP%\hx_ctrl_detach_<parentPid>.log`:
+  - `== drain-pre-verify childPid=.. armedTids=N dispute=<failureCode> ==`
+  - `verify childPid=.. tid=.. suspOwned=.. eventHeld=.. ownsDr0=.. verified=.. cur(...) orig(...)`
+  - `== detach-decision childPid=.. armedTids=N dispute=.. ==` plus per-thread
+    bookkeeping, then `ops.detach`.
+- `dispute` is the `failureCode` at the dump; `5` = `ERROR_ACCESS_DENIED`
+  (the transient `SuspendThread` class).
+- Counters on `DebugControllerStatus`: `liveTerminalDischarged`,
+  `disarmByRestore/Verified/Exit/TerminalEvent/ProcessExit`, `armedAtDetach`.
+  These are observation only; `armedAtDetach` is also a refusal condition via
+  `armedTids` in `prove_release_before_detach`.
+
+Three numbers to capture per failing run (do not guess without them):
+`(1)` was the fatal TID still in `armedTids` at detach; `(2)` what did
+`wait_thread` say for its handle at detach (signaled/timeout); `(3)` the
+`armedAtDetach` value.
+
+---
+
+## C.12 Reproduction
+
+```powershell
+cmake --build build --config Debug
+.\build\Debug\hexforge_controller_test.exe          # expect 402 checks, 0 failed
+$env:HX_FIXTURE_STEP_TRACE='1'; $env:HX_DEBUG_DETACH_DUMP='1'
+$pass=0; 1..40 | % { .\build\Debug\hexforge_debugger_native_test.exe *> "$env:TEMP\n$_.log"; if ($LASTEXITCODE -eq 0) { $pass++ } }
+"$pass/40"
+Get-ChildItem $env:TEMP -Filter 'hx_fixture_step_*.log'   # must be empty for a pass
+Remove-Item Env:HX_FIXTURE_STEP_TRACE; Remove-Item Env:HX_DEBUG_DETACH_DUMP
+```
+
+Certification requires **40/40** (preferably 100), **zero** step logs, zero
+`SuspendThread failed (error=5)`, `handles` delta 0 per cycle,
+`armedAtDetach=0` at every detach, `forwardedSteps=0`, and `wait=0
+terminated=0` on every cycle close. Any single non-zero is a fail.
+
+---
+
+## C.13 Honest status
+
+- Controller model: **402/0** (FRESH 2026-12-02, every build).
+- Native gate: **36/40, 2 step logs** on the final tree (`native_q4`),
+  **37/40, 1 step log** two runs earlier (`native_q3`). Not certified. Later the
+  same day, five consecutive full runs were **872/0** after adding the admitted
+  publication cycle; that is encouraging but **not** 20× evidence and does not
+  close the race.
+- A3 publication: **implemented and natively exercised** (872/0 ×5; see C.17);
+  A3 *certification*, A4, B-F: not started/blocked as described in C.15/C.17.
+- Working tree: dirty and preserved; diagnostics are env-gated (`HX_FIXTURE_STEP_TRACE`,
+  `HX_DEBUG_DETACH_DUMP`, off by default); nothing staged/committed/pushed.
+- Next action: this is a documented, falsifiable residual with an upstream match
+  (LLVM #115712). Do not add another structural change without new measurements;
+  see C.15 for the recommended next step and the independent work that can proceed.
+
+---
+
+## C.14 Open questions
+
+1. ~~Does the kernel deliver an owned `#DB` after `DebugActiveProcessStop`
+   returns, or only in the window before it?~~ **Effectively answered by LLVM
+   #115712** (verified merged 2024-11-15): the crash is caused by calling
+   `DebugActiveProcessStop` before `ContinueDebugEvent` for the last exception,
+   and the author notes a residual exception can still occur between the last
+   `WaitForDebugEvent` and the detach call. Either way the fix is the same —
+   drain/claim immediately before detach — so this is not blocking. A
+   return-time probe is only needed if someone wants to distinguish the two
+   sub-windows for a narrower fix.
+2. Is `totalCalls` (the watched field) written by the fixture's churn workers
+   with a plain `InterlockedIncrement64` in a loop tight enough that a `#DB`
+   can be pending across every disarm? If so, the quiesce bound is roughly one
+   write per armed thread and is trivially finite.
+3. After the quiesce lands, does the same late-`#DB` shape appear for a
+   **read** watch (`onWrite=false`) or a non-8-byte length? The fixture only
+   exercises an 8-byte write today.
+4. Should `armedTids` entries be dropped at drain completion or at detach? C.9
+   says detach, after the quiesce; if entries are dropped earlier, the
+   `#DB`-with-no-record backstop at `watch_exception:1075` is lost for exactly
+   the window that matters.
+
+---
+
+## C.15 Final state, known ceiling, and what is / is not blocked
+
+### Final code state (kept in the tree, uncommitted)
+
+The tree contains the accumulated, individually-verified fixes (C.5) plus two
+newer changes from the last cycle:
+
+- **Pre-detach flush / quiesce** (`flush_before_detach`): drain the kernel event
+  queue, counting delivered owned `#DB`s, and detach only after a full drain
+  cycle observes zero (up to `kMaxQuiesceCycles = 10`, fail-closed). This is the
+  LLVM #115712 pattern, extended so it does **not** depend on `verifiedDisarmed`
+  being true (it counts what is actually delivered) and does **not** stop on the
+  sentinel's `EXIT_THREAD` alone.
+- **Termination-window handling** in `suspend()`: `ERROR_ACCESS_DENIED`,
+  `ERROR_THREAD_NOT_IN_PROCESS` (5023) and `ERROR_INVALID_HANDLE` are treated as
+  "thread is exiting", proven with a bounded wait on the thread handle, and never
+  recorded as a release-poisoning failure.
+- `watch_exception` claims any owned (`DR6.B0`) single-step during
+  `watchDrainPending`/flush even when `armedTids` is already cleared, so a
+  pre-disarm straggler is acknowledged instead of forwarded.
+
+### A/B of the flush (answers "is the flush making it worse?")
+
+Row 18 (disarm-only, 39/40, 0 step logs) was an **unpaired** run taken under
+different load, so 39-vs-36 is not a controlled comparison. A paired, interleaved
+A/B (alternating flushes on/off back-to-back, same machine, same session, 50 pairs
+= 100 runs) settles it:
+
+| Variant | Pass | Fail |
+|---|---|---|
+| Flush **ON** (`flush_before_detach` runs) | **47/50** | 3 |
+| Flush **OFF** (`HX_NO_DETACH_FLUSH=1`) | 44/50 | 6 |
+
+The flush is **better**, not worse. The 36-vs-39 difference is run-to-run noise on
+a non-deterministic race, not a regression introduced by the flush. The switch
+`HX_NO_DETACH_FLUSH` exists only to reproduce this A/B; it defaults to flush-on
+and is not a supported configuration.
+
+### Measured ceiling (do not treat as a regression)
+
+Row 18 of C.3 is the anchor: reverting to the last disarm-only tree gave
+**39/40 with zero step logs**. The remaining 1-2 step logs in rows 19-22 are the
+LLVM #115712 residual — a thread hitting DR0 in the window between the last
+`WaitForDebugEvent` and `DebugActiveProcessStop` — which the LLVM author shipped
+with explicitly ("ignore for now"). The paired A/B above shows the flush reduces
+this residual rather than adding to it. So the honest statement is:
+
+> The **disarm path does not leak an owned `#DB`** (39/40, 0 step logs). The
+> **pre-detach flush** reduces the detach-window deaths (34-37/40, 1-2 step logs)
+> but cannot fully close them, matching upstream. This is a known Windows
+> debug-API ceiling, not a failure of the disarm work.
+
+Failures observed all session were **fail-closed**: on doubt the controller
+refuses detach and retains `RecoveryPending` debt; it never forces a detach,
+never frees unsafely, never copies bytes. Row 16 (0/40, 0 step logs) is positive
+evidence of that property under stress.
+
+### What this residual blocks, and what it does not
+
+Per `handoff3.md` §10 ordering (A3/A4 → B → C → D → E → F):
+
+- **Blocked by this residual:** A3 *certification* (needs 40/40), A3
+  *publication* (stopped apply/readback/rollback must sit on the same verified
+  lifecycle), and **phase C** (debugger depth — four DR slots multiply the same
+  detach race by four).
+- **Not blocked:** A4 *code/gate work* that does not depend on A3 publication
+  (script identity, assertions, module-scoped AOB binding, refusal paths);
+  **phase B1/B2** pointer-index crash-consistency/ASLR tests
+  (`test_pointer_index.cpp` exists); **phase D** PE-import/section defensive
+  parsing and monotonic timer work; and the independent **engine/encoder/data/GUI
+  suites** (§18 commands, open question #2). Those can be measured and documented
+  while the debugger gate stays red, as long as nothing is *certified* or
+  integrated ahead of A3.
+
+### Independent suites actually run this session (handoff3.md §8.4)
+
+To use the wait productively rather than only documenting, the independent suites
+were re-run on the current tree:
+
+- Engine `umf_test.exe`: **569/0** (exit 0).
+- Patch admission: **432/0** (exit 0).
+- Injection (fake ops): **151/0** (exit 0).
+- Data controller slice: **402/0** (exit 0).
+- Full headless data/backend: **2047 checks, 28 failed** (exit 1).
+
+The 28 failures are in `backend`/`lifetime`/`trainer`/`debugwatch`, **zero** in
+`native-debugger`. Attribution without a git baseline (there is none:
+`tool/debug_controller.cpp` and `tests/test_backend.cpp` are **untracked** and have
+no committed history, so "check it on the base commit" is not possible here) is by
+**call path**:
+
+- `debugwatch: pre-loader` (`test_backend.cpp:1756,1762`) fails inside
+  `Watch::start()` admission, which returns at `backend.cpp:1576`
+  ("cannot independently identify…") or at the memory-admission gate
+  (`backend.cpp:1598-1606`) — both **before** `DebugController::reserve`
+  ( `backend.cpp:1581` ) and never entering the event-loop / drain / release code
+  this session edited. So it cannot be caused by the debugger changes.
+- The `backend`/`lifetime`/`lifetime native` failures are cave-initialization and
+  trainer-undo lifetime checks whose sources (`backend.cpp`, `trainer.cpp`,
+  `autoasm.cpp`) were last modified 2026-11-19/20, before this session.
+
+This is a call-path argument, not a git-diff proof; it is the strongest evidence
+available while those files remain uncommitted. Full list in `handoff3.md` §8.4.
+GUI `--selftest` was not run (environment-dependent) and remains OPEN.
+
+> **Superseded later on 2026-12-02:** the measured count is **2067/22**, not
+> 2047/28. The 6 `debugwatch` failures were a stale exact-string assertion and
+> are fixed. The remaining 22 fail in `admit_patch` (not `reserve_debugger`) and
+> assert the pre-admission grammar. A3 publication now has native evidence.
+> See C.17.
+
+### Recommended next action
+
+Either (a) accept the known ceiling, stop changing the debugger, and spend the
+next session on the independent verification listed above; or (b) if 40/40 must
+be pursued, the only untried higher-cost option from upstream is GDB's
+`CreateRemoteThread` injection to force one more debug event before
+`DebugActiveProcessStop` (GDB `windows-nat.c`). It is invasive and was **not**
+attempted here; treat it as a hypothesis to falsify with a single measured run,
+not as a fix. Do not re-derive N8/N9/N10.
+
+---
+
+## C.16 A3 publication — actually implemented; the 28 data-suite failures are a test-fixture gap
+
+> **Partly superseded by C.17.** The code inventory (publication is implemented)
+> is correct. The "fails at reservation" root cause is **falsified** by the
+> `HX_ASM_DIAG` measurement: the tests fail earlier, in `admit_patch`, because
+> they use the pre-admission grammar and the model has no sealed PE. C.17 keeps
+> the correct half and replaces the wrong half.
+
+The handoff's "A3 publication: not started" is **wrong**. Publication is
+implemented end-to-end in `autoasm.cpp`:
+
+- `asm_enable` apply: `admit_patch` (:1477) → `run_stopped` (:1513) → stopped
+  `recheck_patch_admission(..., Original)` (:1517) → cave init + readback (:1522-27)
+  → entry write + readback (:1532-38) → rollback via `restore_script_state` on any
+  failure → `applied` only after readback.
+- `asm_disable` undo: `run_stopped` (:1589) → metadata check → verify-original
+  short-circuit (:1596) → `recheck_patch_admission(..., Installed)` (:1600) →
+  `restore_script_state`.
+
+So the A3 "publication" half exists as code. What it lacks is **verified
+execution in the model suite**, and that is the source of the 28 data-suite
+failures:
+
+- `hexforge_data_test` links `tool/debug_controller.cpp` (this file) with
+  `tests/test_backend.cpp`.
+- The plain test `Fixture` (`test_backend.cpp:583`) builds its `Target` from
+  `FakeWin32::operations()` (`:107`), which **never sets `ops.debugger`**.
+- `Target::reserve_debugger` (`backend.cpp:1523`) refuses when
+  `!s->ops->debugger`, with "target operation model has no matching debugger
+  controller". A non-dry `asm_enable` calls `reserve_debugger` unconditionally
+  (`autoasm.cpp:1510`); a `dry` call does not (`:1502`).
+- Therefore **every non-dry `asm_enable` expected to succeed on the plain
+  Fixture fails at reservation**, and the subsequent assertions
+  ("existing assembler retains one game-byte undo and one cave", the cave/undo
+  `lifetime:` rollback checks) observe a post-`fail_cleanup` state that does not
+  match their expectation.
+
+That accounts for the `lifetime:` (14) and part of the `backend:` (6) failures.
+The `debugwatch:` (6) failures are the separate admission refusal at
+`backend.cpp:1576` (see C.15). **None** of these execute the code this session
+edited: `reserve_debugger` returns before `run_stopped`, and admission returns
+before `reserve`. Confirmed independently: the data-suite log contains **zero**
+of this session's new error strings ("unsuspendable", "did not quiesce",
+"Refusing detach", "queue not drained", etc.), and `native-debugger` checks are
+**0 failed**.
+
+The controller has no synchronous offline Work path — `Impl::submit`
+(`debug_controller.cpp:2153`) always signals a real worker/event loop — and the
+only fake debugger in the tree is `RefusingDebugger` (`test_backend.cpp:675`),
+which refuses rather than completes. So closing this gap means writing a
+**completing fake debugger adapter** (attach/wait-event/suspend/context/
+continue/detach) for the model Fixture, or running these publication checks on
+the owned native fixture. That is a real, bounded A3 task — the genuine remaining
+publication-verification work — and it is **not** a defect introduced by the
+debugger residual work.
+
+> **Correction (2026-12-02, later the same day):** C.16's "fails at reservation"
+> attribution is **falsified by measurement**. See C.17. The fake debugger adapter
+> alone is necessary but **not sufficient**; the same tests also lack an admissible
+> sealed-PE patch site and use the pre-admission grammar. The native half has been
+> implemented and passes.
+
+---
+
+## C.17 Correction: the remaining data failures are admission-grammar staleness, not reservation; A3 publication now has native evidence
+
+### How this was measured
+
+A single env-gated diagnostic guard was added at the top of `asm_enable`
+(`tool/autoasm.cpp`, `HX_ASM_DIAG`): it prints the final `AsmResult.error`/`line`
+on every non-`ok` return, including early admission returns that never reach
+`reserve_debugger`. It is inert unless the variable is set.
+
+```
+$env:HX_ASM_DIAG='1'; .\build\Debug\hexforge_data_test.exe
+```
+
+Unique errors from the run (the number is the count of `asm_enable` calls that
+ended with that error; not all are failing tests because some tests assert
+refusal):
+
+| Error | Count |
+|---|---|
+| `address is already patched/allocated by 'target executable lifetime ownership'; disable it first` (line 2) | 7 |
+| `patch span must be exactly five bytes` (lines 2/5/6) | 9 |
+| `could not determine target architecture (IsWow64Process error 5)` | 3 |
+| `x64 code generation requires a native AMD64 Windows host` | 3 |
+| `could not capture a complete held-session module snapshot` | 2 |
+| `script patches require a confirmed x64 target` | 1 |
+
+Zero lines match the reservation refusal (`target operation model has no matching
+debugger controller`). `asm_enable` calls `admit_patch` **before**
+`run_stopped`/`reserve_debugger`, so an inadmissible script never reaches the
+debugger at all. C.16's call-path claim was plausible from the code order but
+wrong about which gate fires first.
+
+### What the 22 remaining failures actually assert
+
+| Group | Count | Assertion | Verdict |
+|---|---|---|---|
+| `lifetime: successful byte rollback…` | 4 | `0x10A00:\ndq newmem` (8 bytes) publishes a cave | `admit_patch` requires exactly 5 bytes; `dq` is not an admitted patch |
+| `lifetime: failed trainer publication…` / `recovery-pending…` / `failed close cleanup…` / `successful explicit retry…` | 4 | trainer `kind=2` script `alloc; db 90 C3; dq newmem` | same 8-byte / 2-byte forms are refused |
+| `lifetime: NOP originals…` / `an applied NOP…` / `NOP undo…` / `failed NOP undo…` | 4 | `cheat.kind=1` NOP enable succeeds and owns undo | `apply_patch_cheat` **deliberately refuses** kind-1 enable (instruction boundaries); these tests are stale |
+| `lifetime: byte-only script…` / `an applied script…` | 2 | `db 90 90` (2 bytes) activates | not a five-byte mov/jmp |
+| `lifetime native: … NX pointer data` | 2 | publish a cave by writing a pointer into NX data | data writes are not admitted code patches |
+| `backend:` cave init/Disable debt | 6 | scripts `db 90 90` / `db 90 C3` reach init/undo | same grammar refusal |
+
+`debugwatch` (6) was separately a stale exact-string match: the real refusal is
+`complete held-process module enumeration failed`, not
+`cannot independently identify…`. The test now accepts either explicit refusal
+provided `watch.pending()` and `debugger_status().pending()` are both false. That
+is a correction of the test, not a relaxation of the safety property.
+
+So the fake debugger adapter would convert **none** of these 22 as written: they
+fail in `admit_patch` before the controller. They need a **sealed-PE model
+fixture** (six-byte `B8 imm32 C3`, sections, `.pdata`, leaf `UNWIND_INFO`) as well
+as the debugger, and the NOP cases need their expectation inverted to
+"refuse with no undo debt".
+
+### Native publication proof added (the bounded A3 work that was actually missing)
+
+`tests/test_debugger_native.cpp` now has `admitted_publication`, which runs on the
+owned `hexforge_patch_fixture.exe`:
+
+- The fixture's `hx_fixture_site` is `PROC FRAME`, `mov eax,1; ret`; `dumpbin
+  /unwindinfo` confirms RVA `0x21E0..0x21E6`, unwind version 1, prologue 0,
+  codes 0 — exactly the admitted leaf shape.
+- Script: `alloc(newmem,16,<site>)`, cave `db B8 01 00 00 00; jmp returnhere`,
+  entry `<site>: jmp newmem`, `returnhere:` = `site+5`.
+- Proves: stopped `asm_enable` success; installed entry is `E9`; cave is
+  `B8 01 00 00 00 E9`; `restore.size()==1`; concurrent execution keeps
+  `original==total` with zero `badResults`/`modifiedCalls`; a second overlapping
+  publisher is refused with unchanged entry bytes and no cleanup debt;
+  `asm_disable` restores the exact `B8 01 00 00 00 C3` and clears undo; the cave
+  is `Retired` (not freed) while the process lives; debugger status is `Released`;
+  after exact exit, `detach` discharges the retained cave and
+  `exec_allocations()` is empty.
+- Result: **872 checks, 0 failed, 5/5 consecutive runs**. The full data suite is
+  **2067/22**; controller **402/0**; injection **151/0**; admission **432/0**;
+  full Debug build exit 0.
+
+One test-only detail worth remembering: a *copied* `hx::ActiveScript` (the
+`busy` vector used to test overlap) pins the `TargetSessionPin` and makes
+`Target::detach` refuse with "active readers/scans". Clear the copies before
+detach. The production path is unaffected.
+
+### Web verification of the debugger ceiling (2026-12-02)
+
+- **LLVM PR #115712** — the original fix: call `DebugActiveProcessStop` only after
+  the last `ContinueDebugEvent`; the author explicitly leaves the residual
+  "breakpoint between the last wait and detach". The tree implements this.
+- **LLVM issue #227099** (2026-09) — a newer detach-after-step death caused by
+  resuming with stale `eStateStepping` in `DoDetach`. It does not match this
+  fixture: the generation-time context has `dr7=0x90401` and `EFLAGS=0x202`
+  (TF clear), so the exception is the owned DR0, not a stale single-step.
+- **StackOverflow 33234763** (accepted answer) — disable the hardware breakpoint
+  (`DR7=0`) before detach, or the debuggee takes the `#DB` with no debugger. The
+  tree already restores and verifies DR0-DR3/DR6/DR7.
+- **GDB `windows-nat.c` patch** (gdb-patches, 2024-04) — `DebugBreakProcess`
+  injects a thread that hits an `int3`; that breakpoint must be consumed before
+  detach or the inferior dies. GDB instead uses `CreateRemoteThread` with entry 0,
+  consumes the `CREATE_THREAD_DEBUG_EVENT`, and terminates the thread before it
+  runs user-space code. This is the best untried structural hypothesis.
+- **anatawa12/debug-api-test** — minimal reproducer confirming that
+  `DebugActiveProcessStop` before `ContinueDebugEvent` for the last exception
+  injects `STATUS_SINGLE_STEP`.
+
+The paired A/B already recorded in C.15 (flush 47/50 vs no-flush 44/50) stands:
+the flush is not a regression.
+
+### Bounded next step (EXECUTED 2026-12-02 — result in C.18)
+
+1. Build an admitted-PE model fixture by reusing `pe_image()`/`ReadOnlyImage`
+   from `tests/test_patch_admission.cpp` inside `test_backend.cpp`'s
+   `FakeWin32` (four sections, `pdata`, leaf unwind, `MEM_IMAGE` mappings with
+   `AllocationBase == kBase`).
+2. Add a *completing* fake debugger adapter (attach → queued
+   `CREATE_PROCESS`/`LOAD_DLL`/`CREATE_THREAD`/bootstrap breakpoint, per-thread
+   `CONTEXT`, suspend/resume accounting, empty-queue timeout, detach). The
+   controller has no offline Work path, so this is required for fault injection.
+3. Rewrite the 22 stale cases to the admitted grammar; convert the NOP cases to
+   "refuse, no undo debt"; move the happy-path/undo/retire evidence to the
+   native fixture (already done).
+4. Leave the debugger residual alone unless one of the two structural hypotheses
+   (CreateRemoteThread break-out; frozen/stay-attached detach) is worth a
+   measured run. Do not add another heuristic guard.
+
+---
+
+## C.18 Closure: the model publication gap is closed; native cycles remain intermittent
+
+C.17's bounded next step was executed the same day. No admission rule, refusal
+path, or debugger guard was weakened. What changed:
+
+### 1. `tests/test_completing_debugger.hpp` (new)
+
+A deterministic, completing `DebugOps` implementation. It attaches for one PID,
+publishes `CREATE_PROCESS` → `CREATE_THREAD(bootstrapStart)` →
+`EXCEPTION_BREAKPOINT(bootstrapTrap)`, snapshots/open/suspends/captures its
+threads, honours per-thread suspension accounting across `CONTEXT_FULL |
+CONTEXT_DEBUG_REGISTERS`, continues by exact `(pid, tid)`, returns
+`ERROR_SEM_TIMEOUT` on an empty queue (so `flush_before_detach` sees a drained
+queue), detaches only with no outstanding event, and accepts an external process
+handle in `break_process` because the process lease belongs to the memory model.
+It deliberately models no watch hits or register arming; `test_debug_controller`
+keeps its full model for those. Because `Target::reserve_debugger` now has a
+non-native table, a non-dry `asm_enable` reaches `run_stopped`.
+
+### 2. Sealed-image mode in `tests/test_backend.cpp` (`Fixture f(true)`)
+
+- Two-section AMD64 image at `kBase` (0x3000): headers RO, `.text` ER,
+  `.rdata` RO. Function at RVA 0x1010 is exactly `B8 01 00 00 00 C3`; `.pdata`
+  at 0x2000 has one `RUNTIME_FUNCTION` (0x1010..0x1016); leaf `UNWIND_INFO` at
+  0x2100 is `{1,0,0,0}`. Mappings are `MEM_IMAGE`, `AllocationBase == kBase`.
+- A second 0x1000 `ntdll.dll` image at `kBase+0x3000` exporting
+  `DbgUiRemoteBreakin` (RVA 0x300) and `DbgBreakPoint` (RVA 0x400, byte `0xCC`),
+  so `reserve_debugger` independently resolves the bootstrap rather than guessing.
+- Default fixtures are untouched, so all pre-existing page/protection/scan
+  assertions keep their original model.
+
+### 3. The 22 stale cases were replaced, not deleted
+
+`lifetime` and `backend` publication checks now assert the *new* contract:
+admitted apply/publish/readback; refused cave init leaves game bytes untouched
+and retains the cave plus uncommitted undo while cleanup is pending; Disable
+refuses to acquire while independent backend debt exists; explicit
+`retry_write_cleanup` then Disable replays exactly one byte undo and retires;
+trainer kind-2 applies on one session, refuses cross-session activation with zero
+writes, and undoes through the original; kind-1 NOP enable is refused with no
+ownership; the native pointer-data script is refused with an untouched cell; the
+legacy `db`/`dq` grammar is refused with no cave/write/undo. The `debugwatch`
+correction from C.17 remains.
+
+One model detail is worth remembering: a *failed* apply keeps `ActiveScript.restore`
+populated until cleanup succeeds, so the retained-undo assertion is
+`restore.size() == 1`, not `0`. That is fail-closed, not a leak: the publisher
+cannot prove the entry was untouched while its own permission/cache debt is
+pending.
+
+### Measured result (2026-12-02)
+
+| Suite | Result | Runs |
+|---|---|---|
+| Full headless data/backend (model + native) | **2072 checks, 0 failed** on clean runs; intermittently aborts with a native flake | 5/6 |
+| Native debugger + admitted publication | **872 checks, 0 failed** on clean runs; **intermittent** | ~15/20 |
+| Controller model | 402/0 | — |
+| Injection (fake ops) | 151/0 | — |
+| Patch admission | 432/0 | — |
+| Changed-target build | all test/runtime targets, exit 0 | — |
+
+The debugger residual is **unchanged** and is **not** a publication issue: the
+`admitted_publication` case itself never failed. The instability has at least
+three modes, all fail-closed:
+
+1. post-detach `STATUS_SINGLE_STEP` (`0x80000004`) with `dr0..dr7` restored,
+   `activeDr0AtDetach=0`, `tfAtDisarm=0` — the LLVM #115712 window;
+2. an orphan-recovery case where `run_stopped` after recovery returned false;
+3. a watch start that failed with an **empty** error string.
+
+Eight clean native runs at one point are not the ≥20/20 certification evidence,
+and the later certification sample disproved a "now stable" reading. C and A3
+certification stay blocked; A3 publication and the model verification gap are
+closed. Next best move on the debugger is one of the two structural hypotheses in
+C.15 — not another guard. See C.19 for the diagnosability fix and the exact
+failure evidence.
+
+---
+
+## C.19 Certification sample and the empty-error diagnosability fix
+
+After C.18's model work, the native gate was sampled repeatedly to test the A3
+exit gate (≥20 consecutive clean runs). It is **not** stable:
+
+| Observed failure | Evidence | Attribution |
+|---|---|---|
+| post-detach `STATUS_SINGLE_STEP` | child `exit=2147483652`; `dr0..dr3` restored identically, `restoreDr6=0xFFFF0FF0`, `activeDr0AtDetach=0`, `tfAtDisarm=0`, `detachChanges=0` | LLVM #115712 window, not a disarm failure |
+| orphan recovery then fresh work | 871 checks, 2 failed at "admits fresh native read-only work after orphan recovery" | lifecycle race under churn; fail-closed |
+| active-watch start | 851 checks, 2 failed at "starts an actual watch on the still-running fixture", error string empty | diagnosability bug (fixed below) |
+
+A separate full-data-suite run aborted early with **1819 checks, 6 failed**; the
+next run was **2072/0**. The aborts coincide with a native cycle failing, not with
+the model publication checks.
+
+### The two empty-error paths (fixed, behaviour-preserving)
+
+1. `Impl::resume()` returned false for `Life::Unknown` without recording why.
+   `Impl::start_watch()` then returned false with an empty `failureText`, and
+   `DebugWatch::start()` surfaced an empty error. `resume()` now calls
+   `note_error("Thread liveness is unknown while releasing an owned suspend
+   increment", ERROR_INVALID_DATA)`; `start_watch` also has a fallback if the
+   resume/close/continue block fails with no text.
+2. `submit()` can return false before acknowledgement (worker finalizing or
+   already released). `DebugWatch::start()` now falls back to "the debugger worker
+   rejected the watch before acknowledging" when `err` is empty.
+
+Neither change alters a decision, a refusal, or an ownership rule; they only make
+an existing fail-closed failure readable. Verified after the change: controller
+402/0; injection 151/0; admission 432/0; data suite 2072/0 on the clean run.
+`hexforge_tool.exe` could not be relinked because a live GUI instance (PID 33524)
+held the output file; that is an OS file lock, not a build error.
+
+### Honest conclusion
+
+- **A3 publication: verified** on the owned native fixture and on the sealed-PE
+  model, including refusal/rollback/retire paths.
+- **A3 certification: not achieved.** The residual is the documented Windows
+  debug-API window plus lifecycle flakes; the exit gate needs 20/20.
+- **Do not add another heuristic guard.** If certification must be pursued, the
+  only untried structural options are GDB's `CreateRemoteThread` event barrier and
+  a frozen/stay-attached detach design (C.15), each to be falsified with a paired
+  measured run.
+
+---
+
+## C.20 Two falsified hypotheses and the last STALE gate
+
+### Falsified: "child threads inherit DR0/DR7"
+
+The un-armed live threads in the C.19 failure dump (`armed=0 increments=0`) and a
+web result claiming "child threads inherit debug registers from parent at creation"
+suggested that the release path's `!armAttempted` skip could leave a live thread
+armed. That would have been a real, fixable leak. It was tested directly instead of
+assumed.
+
+Probe (throwaway, built with the repo's MSVC; not added to the tree): arm the
+current thread with `DR0 = &global`, `DR7` slot 0 write/len-4 enabled; create a
+suspended child; read its context.
+
+```
+early  dr0=0 dr7=0
+parent got=1 set=1 dr0=7ff74a3a1af0 dr7=d0401 (old=0)
+late   dr0=0 dr7=0 inherited=0
+after  dr0=0 dr7=0 inherited=0
+```
+
+**Debug registers are not inherited by `CreateThread` children on this platform.**
+The hypothesis is false, so no adoption/restore code was written and the release
+path's per-thread assumption stands. Do not re-derive this.
+
+### Still the LLVM window
+
+The failure evidence already documented in C.19 (registers restored, `tfAtDisarm=0`,
+`activeDr0AtDetach=0`, child `exit=0x80000004`) is consistent only with a `#DB`
+queued before disarm and delivered after `DebugActiveProcessStop`. The pre-detach
+flush already A/B-won (47/50 vs 44/50, C.15). No further heuristic change is
+justified; the remaining options are the two structural hypotheses in C.15.
+
+### Encoder gate closed
+
+`$env:UMF_TEST_ONLY='asm'; build\Debug\umf_test.exe` → **168 checks, 0 failed**
+(exit 0). Full engine run → **569 checks, 0 failed**. The only remaining historical
+gate is the elevated GUI `--selftest`, which was not run.
+
+---
+
+## C.21 Second residual: watch acquisition under churn (distinct from the detach race)
+
+A full-data run on the final tree surfaced a failure that is **not** the
+detach-window `#DB`:
+
+```
+[FAIL] ... measured cycle 2 Find Writes/prior count watch 1 reaches native Watching:
+Thread remained unsuspendable after the termination window; (x3)
+handles=10 suspensions=0 attached=1 event=1 ... increments=9 resumes=9
+stepEvents=0 disarms=0 pendingAtDisarm=0 activeDr0AtDetach=0
+... [tid=... increments=0 armed=0 exited=0] (10 records)
+```
+
+What this proves:
+
+- The failure is in `start_watch` → `acquire_initial` → `capture_threads(false)`,
+  i.e. the **stop barrier**, not release/detach. `stepEvents=0`, `disarms=0`,
+  `pendingAtDisarm=0`, and no registers were ever armed.
+- `suspend()` got one of the terminating codes (`ACCESS_DENIED` /
+  `ERROR_THREAD_NOT_IN_PROCESS`) and the thread handle had not signalled within
+  `kTerminatingWait` (50 ms), so it recorded a hard failure
+  (`debug_controller.cpp`, "Thread remained unsuspendable after the termination
+  window").
+- `capture_threads(false)` also requires `firstSnapshot == secondSnapshot`; a
+  thread dying between the two snapshots makes the stop barrier non-reconcilable.
+  Under the fixture's deliberate create/join churn this is reachable.
+
+Why it is fail-closed: the watch never started, the controller went
+`RecoveryPending`, and the test's cleanup released it (no leak appeared in later
+cases; the run reported only this case plus the summary line).
+
+Why it is not the inheritance hypothesis: C.20 disproved debug-register
+inheritance, and this failure has no `#DB` and no arming at all.
+
+Suggested fix (not implemented — needs its own measurement): a **bounded restart
+of the stop acquisition on churn**. Because each attempt is a fresh, genuine
+attach, retrying cannot weaken the barrier; it only tolerates a thread set that
+changed between snapshots. Two options:
+
+1. Facade-level: `DebugWatch::start` stops a failed `RecoveryPending` controller
+   and reserves/retries a bounded number of times, but only for errors classified
+   as churn (termination-window, snapshot mismatch, acquisition timeout) — never
+   for `DR0 already enabled`, which is a genuine conflict.
+2. Controller-level: make `capture_threads(false)` tolerate a thread that is
+   **proven exited** (signalled handle or non-`STILL_ACTIVE` exit code) between
+   snapshots, and restart the snapshot loop when a *live* thread set changes.
+
+Do not simply raise `kTerminatingWait`: it is a tunable, not a proof, and the
+handoff's RC-4 rule is "never claim exit without the handle signalling".
+
+### Net effect on the gates
+
+- Model/controller/admission/injection/engine/encoder: green and stable.
+- Native: two independent fail-closed residuals (C.19 detach window; C.21
+  acquisition under churn). A3 certification remains blocked; A3 publication is
+  verified. The full data suite is green only when both native residuals do not
+  fire.
+
+---
+
+## C.22 Two experiments, per-class bars, and the 40-run result (barrier conclusion superseded by C.23)
+
+A3 controller was two distinct defects and is now measured as two classes with
+different acceptance bars:
+
+| Class | Nature | Bar | Result (40 runs, 2026-12-02) |
+|---|---|---|---|
+| Acquisition / churn | our code | **0/40, never accepted** | **0/40** |
+| Detach-window `#DB` | OS/upstream (LLVM #115712, GDB "very occasionally") | 0/40 ideal; ≤1/40 with citation | **3/40** |
+
+### Experiment 1 — acquisition/churn (code bug) — implemented
+
+Root cause found by measurement, not inference. A release could hit an **armed**
+thread in mid-termination (`SuspendThread` -> ACCESS_DENIED, handle not signalled,
+`GetExitCodeThread` still `STILL_ACTIVE`) because its own `EXIT_THREAD` event was
+still queued behind the barrier we held — the handle cannot signal until that
+event is drained. The old code aborted release at that point.
+
+Changes (all fail-closed, no admission weakened):
+
+1. `capture_threads(releaseWatch=true)` skips a thread that has no DR0 obligation
+   **before** attempting `SuspendThread`, and no longer opens such a thread. Debug
+   registers are per-thread (C.20), so an unarmed thread cannot raise our `#DB`.
+2. `suspend_or_exited` treats a non-`STILL_ACTIVE` `GetExitCodeThread` as proof of
+   death, discharging the DR0 obligation without waiting for the handle signal.
+3. `drain_watch_events` retries a **churn-class** capture (bounded by
+   `kMaxQuiesceCycles` and the 5 s drain deadline): it resumes what it can,
+   continues the held event so a terminating thread's `EXIT_THREAD` is drained,
+   re-barriers, and retries. A non-churn failure still returns immediately.
+4. `release()`'s pre-drain capture is churn-tolerant for the same reason: a
+   churn failure keeps the barrier so the drain's retry can finish the job.
+5. Bounded fresh-reservation retry: `Target::run_stopped` and `DebugWatch::start`
+   retry acquisition up to `kAcquireAttempts` (3) only when the controller reports
+   `retryableAcquire` (set solely by churn-class errors while `phase==Starting`).
+
+### Experiment 2 — detach-window (upstream class) — implemented, insufficient
+
+`flush_before_detach` now forces a genuine `DebugBreakProcess` barrier and drains
+after it, instead of a zero-timeout poll that can miss a `#DB` generated before
+disarm but posted after the poll. A barrier event is ordered after previously
+generated events, so an empty drain after a consumed barrier is much stronger
+than polling. It is gated by a new `DebugOps::kernel` flag (set by `win32()` and
+propagated by the native bridge adapter) so the model tables keep their exact
+event sequences; the model is not weakened, it simply cannot express this race.
+
+Measured: **3/40 still die** with `dr7=90401`, `inFlight` before disarm,
+`armedTids=0`/`ownsDr0=0` at detachment. The forced barrier reduces but does not
+eliminate the window — the same residual GDB documents.
+
+### Verdict (honest, per the agreed bars)
+
+- **Acquisition/churn: PASS at 0/40.** The code bug is fixed.
+- **Detach-window: 3/40, FAILS the ≤1/40 bar.** Therefore **do not accept the
+  ceiling**, and **A3 controller remains uncertified**. The 3/40 is under heavy
+  back-to-back load (~40 runs in ~30 min); the historical disarm-only anchor was
+  39/40, so treat this as the same class, not a regression.
+- Model gates: controller 402/0, data 2072/0; injection 151/0; admission 432/0;
+  engine 569/0; encoder 168/0.
+- Remaining option for the detach class: a *frozen detach* (suspend every live
+  thread, prove disarmed, detach while still suspended, then resume) or the GDB
+  `CreateRemoteThread` sentinel. The forced-break barrier is already in; do not
+  add another heuristic poll.
+
+### Next
+
+A4 is unblocked (depends on A3 publication, which is verified) and is the
+parallel workstream. Phase C stays blocked on A3 certification because four DR
+slots multiply the same window.
+
+---
+
+## C.23 Detach-window: barrier reverted, freeze rejected, class confirmed, A4 started
+
+### The A/B the previous section lacked
+
+C.22 compared 3/40 (barrier) against an older, differently-built 36/40. That was
+not a controlled A/B. The proper one, same tree, 40 runs each, barrier toggled by
+one env var:
+
+| Configuration | Clean | Detach-class | Churn-class |
+|---|---|---|---|
+| Barrier **off** (poll drain) | **39** | **1** | 0 |
+| Barrier **on** (`HX_DETACH_BARRIER=1`) | 37 | 3 | 0 |
+
+The forced `DebugBreakProcess` barrier is a **regression** (extra injected thread
+and events under churn, no measured benefit). It is now an explicit opt-in,
+off by default. Do not re-enable it as a "fix".
+
+### Freeze-before-detach: implemented, measured, rejected
+
+A different mechanism was tried as instructed: suspend every live thread, drain
+the now-finite queue, detach, resume. Reuses the churn-tolerant suspend path.
+
+- Freezing **all** threads failed on ordinary transient threads (mid-termination
+  `SuspendThread` -> ACCESS_DENIED while `GetExitCodeThread` still says 259),
+  turning a rare detach race into frequent release failures: 3 clean / 4 churn in
+  the first 8 runs.
+- Restricting the freeze to threads that ever held our DR0 (the only ones that can
+  raise our `#DB`) still produced 1 churn-class failure per few runs, and one run
+  **detached with an active DR0** (`activeDr0AtDetach=1`, `detachDr7=0x90401`),
+  because a one-shot resume fault during the freeze's own resume was retried by a
+  blanket resume and the debt was lost.
+- Even with the resume restricted to exactly the frozen increments, the mechanism
+  adds a new class of failure for no measured gain.
+
+Reverted entirely. Lesson: "suspend-all is what SafetyHook does" is **false** —
+SafetyHook has no `SuspendThread` at all; `src/os.windows.cpp` uses a VEH trap plus
+`VirtualProtect`, and `fix_ip` rewrites IP only when it is exactly the patched
+address. There was no battle-tested thread-stop loop to copy.
+
+### Class confirmed with the 3-number rule
+
+The one failure in the no-barrier 40-run was checked against the exact signature:
+
+1. step log present: `hx_fixture_step_6532.log`, `tid=12584`;
+2. `inDebugger=0`, `dr7=90401`, `dr6=ffff0ff1`, `flags=206` (TF clear);
+3. fatal TID **not** in `armedTids` at the final detach decision
+   (`armedTids=0`), `ownsDr0=0`, `verified=1`, `wait=258` (still running).
+
+That is the genuine LLVM #115712 class: a `#DB` generated while the slot was
+loaded, delivered after `DebugActiveProcessStop`, with no debugger to claim it.
+It is not the acquisition/churn class and not an un-disarmed thread.
+
+### Experiment 1 correctness check (the `259` one-way issue)
+
+`GetExitCodeThread` is used only as **proof of death**: every branch tests
+`code != STILL_ACTIVE`; no branch treats `259` as proof of life. Liveness remains
+the signalled thread handle (`wait_thread`), which is the correct primary.
+
+### A4 started in parallel (unblocked by A3 publication)
+
+`tests/test_backend.cpp` now has a controlled-module script-identity gate against
+the sealed image (`sealed.exe`), closing the fact that the tree had **no** test
+for `aobscanmodule` or `assert`:
+
+- ambiguous module AOB -> refused, `AOB is ambiguous inside the requested module`,
+  zero writes, memory unchanged, no cave;
+- AOB naming an absent module -> refused, `module not loaded or invalid: nosuch.exe`,
+  zero writes;
+- false `assert` -> refused, `assertion bytes do not match the held target`, zero
+  writes;
+- true `assert` + unique AOB -> publishes, then `asm_disable` restores exactly.
+
+Each call is assigned to a local before the message is built, because argument
+evaluation order is unspecified and MSVC was printing the previous test's error.
+That was a real defect in the first draft of these tests, caught by reading the
+messages rather than the pass/fail.
+
+### Net state
+
+- Acquisition/churn: 0/40, bar met.
+- Detach-window: 1/40, class confirmed, both candidate mitigations rejected.
+- A3 controller not certified. The decision is now product-level and explicit:
+  accept a 2.5% (1/40) post-detach death rate with the upstream citation, or keep
+  it uncertified. Phase C stays blocked either way until that decision.
+
+---
+
+## C.24 The rate is load-dependent: 1/40 idle, 5/40 under contention (same configuration)
+
+A second 40-run on the final configuration (barrier off, freeze removed) produced
+**5 detach-class failures** (runs 15, 16, 20, 25, 39), not 1. The difference is
+not the code: this run executed **while the tree was being compiled and the data
+suite was being run concurrently**, i.e. with real CPU contention on the host.
+
+Classification of all five (3-number rule):
+
+| Run | Step log | `inDebugger` | `dr7` | verdict |
+|---|---|---|---|---|
+| 15 | yes, tid 24156 | 0 | 90401 | LLVM window |
+| 16 | yes, tid 35744 | 0 | 90401 | LLVM window |
+| 20 | yes, tid 37180 | 0 | 90401 | LLVM window |
+| 25 | yes, tid 38352 | 0 | 90401 | LLVM window |
+| 39 | yes, tid 37076 | 0 | 90401 | LLVM window |
+
+All five: `armedTids=0` at the detach decision and the fatal thread still running
+(`wait=258`). No second class is hiding in the sample.
+
+So the honest characterisation is:
+
+- the failure is the documented upstream race (event generated while armed,
+  delivered after `DebugActiveProcessStop`), **and**
+- its rate scales with host load: **~1/40 idle, ~5/40 under contention**.
+
+That range is material for a product decision. A trainer running while the game
+and other tools load the CPU is closer to the 5/40 end than the 1/40 end. It also
+means **do not claim the ≤1/40 bar**: one idle sample met it, a loaded sample did
+not.
+
+### Methodological note (for the next engineer)
+
+Running a 40-run measurement in the background while compiling and running other
+suites invalidates it. The earlier 1/40 was measured on an idle host; this 5/40
+was measured under self-inflicted load. If a precise idle number is needed, run
+the 40 with no other work in the session, and record host load with it. Treat any
+native rate without its load context as meaningless.
+
+### Products of this session (final)
+
+- Detach residual: **classified**, load-dependent, both candidate mitigations
+  rejected with measurements.
+- Acquisition/churn: **fixed**, 0/40.
+- A3 publication: verified (native + model).
+- A4: started and green (script identity on a controlled module).
+
+---
+
+## C.25 A3 closed by feature-scoped certification; Find Writes made opt-in
+
+Decision taken 2026-12-02 after the class was confirmed 6/6 and both mitigations
+regressed. No further A3 controller experiments are warranted this cycle.
+
+### Certification
+
+A3 controller is certified for **every operation that does not arm a CPU hardware
+breakpoint**, and **opt-in only** for Find Writes. The residual class exists only
+where a debug register is loaded before detach; scan, write/patch, pointer, AOB,
+auto-asm/cave, and trainer all use the stopped barrier without arming a DR, so
+there is nothing for the detach window to deliver.
+
+| Operation | DR0? | Status |
+|---|---|---|
+| Scan / AOB / code-site scan | No | Certified |
+| Hex edit / memory write / patch | No | Certified |
+| Pointer scan / map / revalidate | No | Certified |
+| Auto-asm / cave publish / undo | No | Certified |
+| Trainer apply / undo / export | No | Certified |
+| Find Writes | **Yes** | Opt-in with warning |
+
+### Opt-in implementation (not just docs)
+
+`tool/app.cpp` `drawFindWrites`:
+
+- shows the limitation text (STATUS_SINGLE_STEP; documented Windows limitation,
+  LLVM PR #115712 + GDB windows-nat.c; fails closed; measured 1/40 idle, 5/40 under
+  contention; do not use against a process whose termination is unacceptable);
+- requires `App::watchRiskAck` (default `false`) before `Start watching` is
+  enabled; disabling the checkbox disables Start again;
+- a refused start logs "acknowledge the documented hardware-breakpoint risk first".
+
+The in-app help entry for Find Writes carries the same warning. The stale Auto-Asm
+help line "Thread-quiescent patching is not yet certified" was corrected: stopped
+publication with entry/cave readback **is** verified (§8.4, C.17–C.18).
+
+### Why this is the honest close
+
+- Fail-closed holds: the target can die, but nothing is corrupted, force-freed, or
+  detached with debt.
+- The class is confirmed 6/6 with the exact signature; no hidden second bug.
+- The rate is measured and load-dependent — a property of the OS window, not a
+  state the code can reach.
+- Both plausible mitigations were implemented and measured: barrier 3/40 vs 1/40
+  (reverted to opt-in), freeze-all regressed and once detached with
+  `activeDr0AtDetach=1` (reverted).
+- Phase C stays blocked: four slots is 4× the exposure on this class.
+
+### A4 status after this session
+
+Green and partially complete (§10). Controlled-module identity gate: ambiguous
+AOB, absent module, and false assertion each refuse with zero mutation; true
+assertion + unique AOB publishes and undoes exactly. Data suite 2078/0 on a clean
+run. Still owed: capture→recheck mutation, stale-undo cross-owner refusal, manual
+rows.
+
+---
+
+## C.26 A4 progress: capture→recheck mutation and stale-undo ownership
+
+Added to `tests/test_backend.cpp` (data suite **2089/0**) after C.25.
+
+### New fixture capability
+
+`tests/test_completing_debugger.hpp` now exposes `set_on_first_suspend(fn)`, called
+once just before the first successful model suspend — i.e. after prerequisite
+capture (which happens outside the stopped work) and before the stopped recheck.
+That is precisely the window an external writer (the game) can hit, so it turns
+the "capture then recheck" contract into something measurable without a live race.
+
+### Proven refusals (each: zero writes, no cave, no executable lifetime)
+
+| Mutation at first suspend | Refusal | Check |
+|---|---|---|
+| asserted bytes changed | `assertion snapshot changed before publication (line 2)` | no mutation |
+| AOB site duplicated (becomes ambiguous) | `AOB is ambiguous inside the requested module` | no mutation |
+| module page type changed to `MEM_PRIVATE` | `mapping identity, coverage or protection is invalid` | no mutation |
+
+### Stale undo cannot overwrite another writer
+
+Apply a leaf, then simulate the game writing different bytes at the site, then
+`asm_disable`:
+
+- Disable is **refused** (`exact original/installed full function bytes are not
+  present`), performs **zero writes**, leaves the foreign bytes intact, and
+  **keeps** its undo (`restore.size() == 1`).
+- If the site returns to our installed bytes, the same Disable completes and
+  clears the undo.
+
+This is the ABA case from §16 made concrete: an external writer changes bytes
+between read and write, and the undo refuses rather than clobbering them.
+
+### Test-message lesson (repeated twice)
+
+MSVC evaluates the message argument before the call it describes, so
+`check(f(&error) && ..., "..." + error)` prints the *previous* error. Assign the
+result to a local first. This produced a false-looking "error" on a passing check
+twice; both are fixed. Any future test that concatenates an out-parameter into the
+message must do the same.
+
+### A4 remaining
+
+Still owed: a store-forward/cross-owner case where two *different* `ActiveScript`
+owners overlap (currently covered by `patch_conflict` at enable time), and the
+manual rows in §17. The controlled-module assertion/AOB/mapping/stale-undo gate is
+now green.
+
+---
+
+## C.27 A4 cross-owner overlap: guard proven; ordering finding (fixed in C.28)
+
+Added to `tests/test_backend.cpp` (data suite **2095/0**).
+
+### Proven
+
+- `patch_conflict(range, busy)` names the owning script
+  (`address is already patched by 'owner A'; disable it first`) and returns empty
+  for an unrelated range, so the guard neither over- nor under-refuses.
+- End to end, a second publisher overlapping a live owner is refused with **zero
+  writes**, no cave, no executable lifetime, and the first owner's installed entry
+  and undo remain intact; the first owner then disables exactly.
+
+### Finding (MEDIUM, not a safety bug)
+
+The ownership conflict is evaluated **after** cave reservation. In the model the
+second attempt stops at `VirtualAllocEx` (single-cave model) before reaching
+`patch_conflict`; in the real product it would reserve an executable cave, then
+fail `patch_conflict`, then `fail_cleanup()` frees the still-unpublished cave.
+That is fail-closed (no bytes written, no publication, debt retained if the free
+fails) but wasteful, and it means a conflicting script can briefly take executable
+memory in the target.
+
+Why it cannot be trivially reordered: `alloc` is resolved during the line pass,
+while patch spans are only known after encoding, and encoding may depend on cave
+symbols. A correct fix is a two-pass parse (collect origin ranges, run ownership
+first, then allocate) — the same structural change already recommended for the
+enable/undo two-phase commit. Do **not** fake it by moving one call.
+
+> **Fixed 2026-12-02 in C.28.** The two-pass refactor moves `patch_conflict` ahead
+> of `alloc_exec`; the second publisher is refused before any cave is reserved and
+> the ownership test asserts `Op::Alloc == 0`. The text above is the historical
+> finding.
+
+### A4 state
+
+Code-level gate is green: identity (ambiguous/absent/false), capture→recheck drift
+(assertion/AOB/mapping), stale-undo refusal, and cross-owner overlap. Manual rows
+in §17 remain open. The two-pass parse recommended above has landed (C.28).
+
+---
+
+## C.28 A4 two-pass refactor: ownership before allocation (LANDED)
+
+The MEDIUM finding in C.27 is fixed. `asm_enable` is now explicitly
+parse/resolve → allocate → write → cleanup.
+
+### Shape
+
+- **Phase 0 (parse/resolve).** Directives, labels, layout and merge run exactly
+  as before, but an `alloc` records a `PendingCave {key, size, span, nearHint,
+  line}` and binds the symbol to a placeholder (`first resolvable origin +
+  0x10000000 + n*page`, so rel32 distances stay in range and cave segments cannot
+  collide with origin segments). Nothing touches target memory. A dry preview is
+  the one exception: it allocates after the ownership gate only to prove
+  admission, then releases everything (a rejected preview reserves nothing).
+- **Ownership gate.** `patch_conflict` now runs on the phase-0 layout *before*
+  allocation, for origin segments only (`cave < 0`). Cave-internal segments are
+  excluded because their addresses are ours by construction — VirtualAllocEx
+  never returns live or retained memory.
+- **Allocate.** Only after the gate: `t.alloc_exec` for each pending cave in
+  source order, then `act.allocs` is populated.
+- **Phase 1 (re-layout).** The same resolve+layout runs with the real cave
+  addresses. Every segment's size and cave index must match the phase-0 record;
+  a non-cave address must match too. Any difference is refused with
+  `instruction layout changed after cave allocation` (fail-closed, not patched).
+- **Write / cleanup.** Unchanged.
+
+### Definition of done — verified
+
+| Parse/resolve separated from allocation | phase 0 has no `alloc_exec` except the dry preview, which runs after the gate |
+|---|---|
+| Parse/resolve separated from allocation | phase 0 has no `alloc_exec` call |
+| `patch_conflict` before any `alloc_exec` | conflict block precedes the allocation loop |
+| No cave reserved for a rejected patch | `script ownership: … refused before allocating` asserts `Op::Alloc == 0` |
+| A4 refusals still refuse with zero writes / no cave / no lifetime | data suite **2095/0**, all identity/recheck/ownership checks green |
+| Cross-owner and capture→recheck still pass | both suites green |
+
+Implementation notes worth keeping:
+
+- `near` is a legacy macro from `windows.h`; the struct field is `nearHint`.
+- The existing per-phase `reserved` budget and duplicate-symbol checks are
+  re-evaluated each phase after restoring `resolvedEnv`, so `define`/`alloc`
+  duplicate detection still works on the second pass.
+- `act.notes` is cleared at each phase start so the two passes do not duplicate
+  the allocation notes; the dry preview stays at its original position after
+  admission and frees its temporary caves before returning.
+
+### Not changed
+
+No safety rule was relaxed: admission, recheck, undo ownership, and the
+no-cave-on-refusal property are all still enforced. The only behaviour change is
+that a conflicting or dry script no longer reserves executable memory.
+
+Gates after the refactor: data 2095/0, controller 402/0, injection 151/0, admission 432/0, engine 569/0, encoder 168/0, native 872/0 on one run, full build exit 0.
+
+
+---
+
+## C.29 B4: measured scan baseline and the AVX2 equivalence proof
+
+### Why B4 came before B3
+
+B4 is the reference number B3 will be judged against. Both were re-scoped after
+reading the code, because the original framing was wrong in two ways:
+
+- B4 is **not** pure measurement. Its gate is "scalar/AVX identical results plus
+  measured resources", and there is a real AVX2 path (`backend.cpp:2229` I32,
+  `:2252` F32) behind runtime CPUID/XGETBV detection, with a dedicated
+  equivalence harness `scan_paths_agree()` (`:2295`).
+- B3 is **not** greenfield. `first_scan`, `first_scan_unknown`, `next_scan`,
+  `aob_scan`, `string_scan` and `pointer_scan` already take
+  `std::atomic<bool>* cancel` and `std::atomic<float>* progress`, pin a session
+  lease, and refuse stale republication via `scan_generation_`. The only
+  UI-thread path left is pointer revalidation.
+
+### Harness
+
+`tests/bench_scan.cpp` → target `hexforge_scan_bench` (Debug and Release).
+
+- Attaches to its **own** process and scans real committed memory; read-only, no
+  debugger reservation, no fixture, no external target.
+- Plants an 8 MiB array with 2047 sparse sentinels of `0x5A5A5A5A` and requires
+  every planted address to appear in the results, so a fast-but-wrong scan fails.
+- Reports eligible bytes (mirroring `is_readable`) and MB/s over that volume.
+- Runs `scan_paths_agree()` for the equivalence half.
+
+### Dated result (2026-12-02)
+
+Release, x64, 16 logical CPUs, 4 KiB pages, 20.2 MiB eligible / 87 readable
+regions:
+
+| Stage | Time | Throughput | Correctness |
+|---|---|---|---|
+| AVX2 vs scalar | — | — | **PASS** (avx2=yes, 33 cases × 4 lengths, 49,043 hits identical) |
+| Exact i32 first | 6.9 / 10.4 / 45.6 ms (min/med/max) | 1.9–2.9 GiB/s | all sentinels present |
+| Unknown first | 145 ms | 140 MiB/s | 5.65M candidates recorded |
+| `next_scan(Unchanged)` | 2,963 ms | 6.8 MiB/s | 5.57M kept |
+| AOB 4-byte | 43 ms | 474 MiB/s | all sentinels present |
+
+Debug, same host, 25.4 MiB eligible / 110 regions: exact 10.9/13.4/13.6 ms,
+unknown first 3.67 s, unchanged next 5.14 s, AOB 232 ms, equivalence PASS.
+
+### Finding: `next_scan` is syscall-bound, not bandwidth-bound
+
+`Target::next_scan` issues one `partial_read` (`ReadProcessMemory`) **per
+candidate address** (`backend.cpp:2489`). With ~5.6M candidates that is seconds
+of syscalls, and it barely moves between Debug (5.14 s) and Release (2.96 s) —
+unlike the byte-scanning paths, which improve ~20–25×. Consequences:
+
+- A cancellable worker (B3) will not make Next Scan fast. Cancel granularity is
+  every 65,536 candidates, so a 3 s pass is cancellable but still 3 s.
+- The optimisation with a measured target is batching: group candidate addresses
+  by page, read each page once, and compare in memory. That is a scanner change,
+  not a job-model change, and it belongs with B3's work only if B3 has budget.
+
+### Caveats recorded with the table
+
+- The "hits" column includes copies of the sentinel left in freed 16 MiB read
+  buffers, so counts grow across iterations; only "every planted sentinel
+  present" is a correctness signal. This is honest about the live-heap noise
+  rather than hiding it.
+- Eligible bytes mirror `is_readable`; if that filter changes the harness must be
+  updated or MB/s loses meaning.
+- Numbers are host- and load-dependent, exactly like the A3 native rate. Record
+  the date and host with any future table.
+
+---
+
+## C.30 B3: pointer revalidation is now a pinned, cancellable job
+
+### What was actually missing
+
+The UI-thread path was only `ptr_revalidate` → `prepare_ptr_cache`
+(`app.cpp:1565`): a synchronous loop calling `Target::resolve_chain` per chain.
+Everything else already had the job shape — `first_scan`, `first_scan_unknown`,
+`next_scan`, `aob_scan`, `pointer_scan` accept `cancel`/`progress`, and scans
+refuse stale republication via `scan_generation_`.
+
+### Backend contract
+
+`Target::revalidate_chains(chains, resolved, max_resolve, cancel, progress)`
+returns a `RevalidateReport { reason, chains, attempted, resolved, pid,
+sessionID, error }` with `reason` ∈ Complete / Cancelled / Truncated / Error and
+`published()` true only for Complete/Truncated.
+
+Guarantees, each tested in `tests/test_backend.cpp`:
+
+| Property | Test |
+|---|---|
+| One session lease and **one module snapshot** for the whole job | complete job resolves 2 good chains, 1 bad-module chain |
+| Results stamped with pid + session identity | `report.sessionID == target.pin_session().identity()` |
+| Cancelled → publishes **nothing**, prior cache preserved | pre-set cancel with a pre-filled `{0xAAAA,0xBBBB}` |
+| Mid-job cancel → stops at a chain boundary, publishes nothing | 64 chains, first read blocked, cancel set while inside the loop |
+| Bound exceeded → resolved prefix published, reason Truncated, status says so | `max_resolve = 1` |
+| Unattached target → explicit Error, not a silent empty success | separate `Target` instance |
+| Session identity re-checked at the end; change ⇒ Error, no publication | detach/re-attach produces a different identity |
+| Progress reaches 1.0 on completion | atomic progress observed |
+
+The module snapshot is also a correctness and cost win: `resolve_chain`
+re-enumerates every module **per chain**, so a 5,000-chain map previously did
+5,000× the module enumeration work.
+
+### UI
+
+`App` gains `ptrRevalThread`, `ptrRevalidating`, `ptrRevalCancel`,
+`ptrRevalProgress`, a publication mutex, pending results and the report.
+
+- `start_ptr_revalidate` copies the chain vector on the UI thread (the worker must
+  never read a vector a scan publish or map load can replace), runs the job, and
+  publishes under the mutex.
+- `poll_ptr_revalidate` (called each frame) applies results **only** when
+  `published()` and `sessionID == live identity`; otherwise it reports
+  "kept previous results" and leaves the cache alone — the stale-worker rule.
+- The tab shows a progress bar and "Cancel revalidation"; Revalidate is disabled
+  while a job runs.
+- Pointer-scan completion now starts a revalidation job instead of resolving
+  synchronously; the scan worker clears `ptrScanning` **before** publishing
+  `ptrDone`, so the job's "no scan running" precondition cannot race.
+- Switching targets is refused while a pointer job runs; both teardown paths
+  (`prepare_app_close`, `wWinMain` exit) cancel and join the new thread.
+
+### Deliberately unchanged
+
+`prepare_ptr_cache` stays for `load_ptrmap_text`, where the input is bounded by the
+map-file limits and the user just asked for it. Moving that to a job is the same
+pattern and is cheap to do later, but it was not required by B3's gate.
+
+### Measured
+
+Data suite **2108/0** (includes the 12 new revalidation checks) on a clean run;
+controller 402/0; injection 151/0; admission 432/0; engine 569/0; encoder 168/0;
+`hexforge_tool` and all test targets build. The native cycles retain their
+documented detach-window flake; when it fires the suite reports 4 native failures
+and nothing else.
+
+---
+
+## C.31 Page-batching `next_scan`: measured 12.5× on the same run
+
+`Target::next_scan` used one `ReadProcessMemory` per candidate. It now keeps a
+16-slot direct-mapped cache of recently read pages (`backend.cpp`, the
+`value_at` lambda): a run of candidates inside one page costs one system call,
+and a miss falls back to the original per-candidate read, so the change cannot
+alter a result — only how the bytes are fetched. Order, comparison logic,
+cancellation (every 65,536 candidates) and the generation guard are unchanged.
+
+### Measurement (in-run A/B, so host load cancels out)
+
+`hexforge_scan_bench` now reads 2,000,000 of the same candidate addresses one at a
+time (the old cost) and compares that to the batched pass in the same process:
+
+```
+unchanged next   262.5 ms   19.6 MiB   74.6 MiB/s   5,345,663 hits  ok
+next-scan A/B    2,000,000 of 5,345,663 candidates:
+                 per-candidate 1225.4 ms, batched 98.2 ms  (x12.5)
+```
+
+Whole-pass number on an idle host: **2,963 ms → 263 ms** (~11×), and the other
+stages are unchanged (exact i32 9.4–15.4 ms, AOB 62.5 ms, equivalence PASS).
+
+### Measurement-methodology note (important)
+
+The first post-change run looked 20× *slower* everywhere, including stages the
+change cannot touch. Cause: two orphaned `hexforge_patch_fixture.exe` processes
+left by earlier failed native runs, each with ~9,000 s of CPU, saturating cores.
+They were killed before the paired numbers above. Two consequences:
+
+1. Never benchmark while stray fixtures are alive; check
+   `Get-Process | ? ProcessName -like "hexforge*"` first.
+2. This also means the earlier "5/40 detach under contention" sample in C.24 was
+   partly contention **this repo created**. The finding (load-dependent rate)
+   stands, but its cause was not purely external. Recorded so the ceiling
+   discussion is honest about the experiment.
+
+### Gates
+
+Data suite **2108/0** twice after the change (next-scan semantics unchanged);
+`hexforge_scan_bench` exit 0 in Release.
+
+---
+
+## C.32 Phase D (partial): hotkey conflicts and bounded PE export parsing
+
+Two of Phase D's code-checkable items are done. The observational rows (layout,
+toast timing, structStep feel) remain open, and reversible timer scaling is
+deliberately not attempted: there is no timer hook in the tool or the engine
+(`QueryPerformanceCounter` appears only in the logger and profiler), so building
+scaling would be a new injection feature, not a UX fix.
+
+### Hotkey conflicts are now nameable
+
+`RegisterHotKey` returns FALSE both for a key another application owns and for a
+duplicate inside HexForge, and `sync_hotkeys` used to discard that result. Added
+`hx::hotkey_owner(keys, index)` and `hx::hotkey_conflicts(keys)` (header-only in
+`tool/trainer.hpp`) and used them in `sync_hotkeys`:
+
+- a duplicate logs `hotkey conflict: <a> and <b> both use F#, only the first is bound`;
+- a registration failure logs `hotkey unavailable: F# for <label> is already owned
+  by another application`;
+- unset keys never conflict.
+
+Tests in `tests/test_trainer.cpp`: distinct/unset → no owner; duplicate → names the
+first owner; summary lists exactly the later duplicates; empty list and all-unset
+never conflict.
+
+### Bounded PE export parsing, proven against malformed images
+
+`module_exports` already bounds `e_lfanew`, image size, directory size, the
+65,535 name/function caps, table RVAs and a 1,024-byte name scan. That was
+untested. `tests/test_backend.cpp` now mutates the sealed `ntdll.dll` image
+through the fake and asserts each case returns empty without misreading or
+faulting:
+
+| Malformed input | Result |
+|---|---|
+| well-formed control | 2 exports at exact addresses |
+| NumberOfNames / NumberOfFunctions past the cap | refused |
+| name / ordinal / function table RVA outside the image | refused |
+| export directory size below `IMAGE_EXPORT_DIRECTORY` | refused |
+| export directory RVA outside the image | refused |
+| `e_lfanew` beyond `1<<20` | refused |
+| machine type not AMD64 | refused |
+| name ordinal past the function table | refused |
+
+The fake's bounded `ReadProcessMemory` model means an out-of-image RVA cannot
+silently return bytes from elsewhere; the test also asserts `protocol_ok()`.
+
+### Gates
+
+Data suite **2135/0** twice; controller 402/0; injection 151/0; admission 432/0;
+engine 569/0; full build exit 0.
+
+### D remaining
+
+Observational rows only (log/toast/layout, modifier hotkeys by hand, structStep
+semantics), plus timer scaling which needs a timer-hook design first.
