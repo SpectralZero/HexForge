@@ -2396,7 +2396,10 @@ static bool run_parallel(const TargetState& state, const std::vector<RegionEntry
     for (auto& l : locals) {
         for (size_t i = 0; i < l.a.size() && outA.size() < cap; ++i) {
             outA.push_back(l.a[i]);
-            outV.push_back(l.v[i]);
+            // A caller that only needs addresses (pattern_match_count) leaves
+            // `v` empty. Never index past it: a size mismatch is a caller bug,
+            // not a reason to abort the process.
+            outV.push_back(i < l.v.size() ? l.v[i] : ScanValue{});
         }
         if (outA.size() >= cap) break;
     }
@@ -2961,8 +2964,13 @@ size_t Target::pattern_match_count(const std::vector<uint8_t>& pattern,
                 return true;
             };
             if (firstFixed == plen) {
-                // All wildcards: count positions but cap immediately.
-                total.fetch_add(len - plen + 1);
+                // All wildcards: every position matches. Count up to the cap
+                // without materialising addresses (a caller only wants a count).
+                const size_t cur = total.load();
+                if (cur >= cap) return;
+                const size_t positions = len - plen + 1;
+                const size_t add = positions < (cap - cur) ? positions : (cap - cur);
+                total.fetch_add(add);
                 return;
             }
             const uint8_t needle = pattern[firstFixed];
@@ -2974,13 +2982,18 @@ size_t Target::pattern_match_count(const std::vector<uint8_t>& pattern,
                 size_t start = j - firstFixed;
                 if (j >= firstFixed && start + plen <= len && at(start)) {
                     out.a.push_back(base + start);
+                    out.v.push_back(ScanValue{});   // keep a/v parallel
                     total.fetch_add(1);
                 }
                 from = j + 1;
             }
         }, hits, dummy);
 
-    return total.load() < hits.size() ? total.load() : hits.size();
+    // Report the capped count. `hits` is only an address side-channel; the
+    // all-wildcard path intentionally does not fill it, so it must not be used
+    // to decide the result.
+    const size_t found = total.load();
+    return found < cap ? found : cap;
 }
 
 std::vector<Target::ExportEntry> Target::module_exports(uintptr_t base) const {

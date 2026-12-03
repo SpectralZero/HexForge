@@ -2574,3 +2574,68 @@ restored         : yes
 
 Data 2211/0, native 872/0, code-write probe PASS (20 write cycles + detour),
 32-bit probe PASS, full Debug build clean.
+
+---
+
+## C.44 CRITICAL: "Make Sig" aborted the tool (vector subscript out of range)
+
+### Report
+
+Find Writes on re3.exe, hit `mov [rcx+0x20], eax`, click **Make Sig** →
+`Debug Assertion Failed! ... vector` line 1931, `vector subscript out of range`.
+
+### Root cause (my bug, not a memory-read bounds problem)
+
+`Target::pattern_match_count` fills only the address vector `LocalOut::a`; it does
+not need the value vector `v`. The shared scan merge, however, did:
+
+```cpp
+outA.push_back(l.a[i]);
+outV.push_back(l.v[i]);   // l.v is empty here
+```
+
+`vector::operator[]` on the empty `l.v` is exactly the reported assertion. Make Sig
+is the only caller of `pattern_match_count`, which is why the crash appeared only
+there and only when a pattern actually matched (no match meant no index).
+
+The earlier `pattern_match_count` tests were pure (`count_signature_matches` on a
+byte buffer), so they never ran the merge and never caught it. That was a real
+coverage gap, now closed.
+
+### Fixes
+
+1. **Merge is defensive**: it never indexes past either vector
+   (`i < l.v.size() ? l.v[i] : ScanValue{}`). A caller that supplies only
+   addresses is legal now, which is what `pattern_match_count` intentionally does.
+2. **pattern_match_count keeps `a`/`v` parallel** where it does push, and its
+   all-wildcard branch now clamps to the cap instead of `fetch_add` of the whole
+   region, and the result is `min(total, cap)` rather than being derived from the
+   address vector it deliberately leaves empty. (That second half was a real
+   "all-wildcard returns 0" logic bug the new test caught.)
+3. **`count_signature_matches`** clamps its memchr length (`probe >= len` break)
+   so a future index mistake cannot become an out-of-bounds read.
+
+### Make Sig itself
+
+Boundary behaviour is correct: it reads a fixed 96-byte window starting at
+`rip-40`; a cross-page read fails and returns an empty signature with a toast,
+rather than reading past readable memory. The crash was not there.
+
+### Regression tests (data suite 2213 -> 2216)
+
+```
+match count: sealed fixture attaches
+match count: a unique code pattern counts once through both scanners (aob=1, count=1)
+match count: a wildcarded pattern returns without crashing
+match count: an all-wildcard pattern stops at the cap
+match count: an absent pattern returns 0
+```
+
+The first is the exact shape of the crash: a real `Target`, a real code pattern
+that matches, capped count. Three consecutive clean data runs.
+
+### Gates
+
+Data 2216/0, engine 631/0, controller 402/0, native 872/0, code-write probe PASS,
+32-bit probe PASS, full Debug build clean. One earlier data run hit the documented
+native detach flake (`exit=0x80000004`), which is the A3 residual, not this bug.

@@ -2974,6 +2974,37 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
             check(false, "unknown scan: could not attach to self: " + error);
         }
     }
+    // Regression for the "Make Sig" crash: pattern_match_count fills only the
+    // address vector, and the shared merge used to index the value vector at the
+    // same position, which aborted with "vector subscript out of range" the first
+    // time a real pattern matched.
+    {
+        Fixture f(true);
+        check(f.attach(error), "match count: sealed fixture attaches");
+        const std::vector<uint8_t> leaf{0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+        const std::vector<bool> fixed(leaf.size(), true);
+
+        const size_t aob = f.target.aob_scan(leaf, fixed, false);
+        const size_t one = f.target.pattern_match_count(leaf, fixed, 3, true);
+        check(aob == 1 && one == 1,
+              "match count: a unique code pattern counts once through both scanners (aob=" +
+              std::to_string(aob) + ", count=" + std::to_string(one) + ")");
+
+        std::vector<bool> wild(leaf.size(), true);
+        wild[1] = false;
+        check(f.target.pattern_match_count(leaf, wild, 3, true) >= 1,
+              "match count: a wildcarded pattern returns without crashing");
+
+        std::vector<uint8_t> any(4, 0);
+        std::vector<bool> anymask(4, false);
+        check(f.target.pattern_match_count(any, anymask, 3, false) == 3,
+              "match count: an all-wildcard pattern stops at the cap");
+
+        const std::vector<uint8_t> missing{0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD};
+        const std::vector<bool> missingMask(missing.size(), true);
+        check(f.target.pattern_match_count(missing, missingMask, 3, true) == 0,
+              "match count: an absent pattern returns 0");
+    }
     {
         Fixture f(true);
         check(f.attach(error), "script isa: fixture attaches");

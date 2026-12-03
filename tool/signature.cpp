@@ -153,8 +153,13 @@ size_t count_signature_matches(const uint8_t* buffer, size_t len,
     const uint8_t needle = signature.bytes[firstFixed];
     size_t searchFrom = 0;
     while (searchFrom + n <= len) {
+        // `firstFixed < n` and `searchFrom + n <= len` make this offset < len,
+        // but clamp explicitly: a wrong subtraction here becomes a huge memchr
+        // length and reads off the end of the buffer.
+        const size_t probe = searchFrom + firstFixed;
+        if (probe >= len) break;
         const uint8_t* found = static_cast<const uint8_t*>(
-            std::memchr(buffer + searchFrom + firstFixed, needle, len - (searchFrom + firstFixed)));
+            std::memchr(buffer + probe, needle, len - probe));
         if (!found) break;
         const size_t at = static_cast<size_t>(found - buffer) - firstFixed;
         if (at + n > len) break;
