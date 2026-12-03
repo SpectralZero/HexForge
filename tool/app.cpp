@@ -482,6 +482,21 @@ struct App {
     int aaErrLine = 0;
     bool aaErr = false;
 
+    // Auto Asm runs its AOB/template work on this worker so a large module scan
+    // cannot freeze the UI. The UI polls aaDone and publishes the result.
+    std::thread aaThread;
+    std::atomic<bool> aaRunning{false};
+    std::atomic<bool> aaCancel{false};
+    std::atomic<float> aaProgress{0.0f};
+    std::mutex aaMtx;
+    bool aaDone = false;
+    bool aaJobDry = false;
+    bool aaJobOk = false;
+    int aaJobLine = 0;
+    std::string aaJobError;
+    std::vector<std::string> aaJobNotes;
+    hx::ActiveScript aaJobScript;
+
     // struct dissector
     char structAddr[32] = "";
     int structRows = 16;             // rows produced by Analyze
@@ -789,6 +804,8 @@ static bool prepare_app_close() noexcept {
     if (app.ptrThread.joinable()) app.ptrThread.join();
     app.ptrRevalCancel = true;
     if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
+    app.aaCancel = true;
+    if (app.aaThread.joinable()) app.aaThread.join();
     std::string error;
     bool stopped = app.watch.stop(&error);
     if (stopped) stopped = app.target.retry_debugger_cleanup(&error);
@@ -1201,8 +1218,8 @@ static void drawTargets(App& app) {
                     app.watch.pending() || app.target.debugger_status().pending())) {
             app.addlog(app.target.pid() == app.selectedPid ? "already attached to this process" :
                        "disable active code patches and stop Find Writes before switching processes");
-        } else if (app.ptrRevalidating.load() || app.ptrScanning.load()) {
-            app.addlog("switch refused: a pointer job is still running - cancel it first");
+        } else if (app.ptrRevalidating.load() || app.ptrScanning.load() || app.aaRunning.load()) {
+            app.addlog("switch refused: a worker is still running a scan or script - cancel it first");
         } else if (app.target.attach(app.selectedPid, err)) {
             app.addlog("attached to pid " + std::to_string(app.selectedPid) + " (" + app.selectedName + ")");
             app.attachedName = app.selectedName;
@@ -2870,21 +2887,68 @@ static void drawAutoAsm(App& app) {
     ImGui::InputTextMultiline("##aacode", app.aaCode, sizeof(app.aaCode), ImVec2(-1, 270),
                               ImGuiInputTextFlags_AllowTabInput);
 
+    // Launch the script on a worker. A large module AOB scan runs here, not on the
+    // UI thread, and can be cancelled. The UI polls and publishes when it finishes.
     auto run_script = [&](bool dry) {
+        if (app.aaRunning.load()) return;
+        if (app.aaThread.joinable()) app.aaThread.join();
+        // Everything the worker needs is copied on the UI thread.
         std::vector<hx::ActiveScript> busy = code_patch_owners(app);
+        std::string source(app.aaCode);
+        std::string name(app.aaName);
+        app.aaActive.reserve(app.aaActive.size() + 1);
+        app.aaErr = false;
+        app.aaErrLine = 0;
+        app.aaNotes.clear();
+        app.aaStatus = dry ? "checking..." : "applying...";
+        app.aaCancel = false;
+        app.aaProgress = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(app.aaMtx);
+            app.aaDone = false;
+            app.aaJobDry = dry;
+        }
+        app.aaRunning = true;
+        app.aaThread = std::thread([&app, dry, busy = std::move(busy), source = std::move(source),
+                                    name = std::move(name)]() mutable {
+            hx::ActiveScript act;
+            hx::AsmResult res;
+            bool ok = false;
+            try {
+                ok = hx::asm_enable(app.target, source, name, act, res, dry, &busy,
+                                    &app.aaCancel, &app.aaProgress);
+            } catch (const std::bad_alloc&) {
+                res.error = "not enough memory to prepare this script";
+            } catch (...) {
+                res.error = "the assembler stopped unexpectedly";
+            }
+            std::lock_guard<std::mutex> lk(app.aaMtx);
+            app.aaJobOk = ok;
+            app.aaJobLine = res.line;
+            app.aaJobError = res.error;
+            app.aaJobNotes = std::move(res.notes);
+            app.aaJobScript = std::move(act);
+            app.aaDone = true;
+            app.aaRunning = false;
+        });
+    };
 
-        app.aaActive.reserve(app.aaActive.size() + 1); // prepare durable UI ownership before publication
-        hx::ActiveScript act;
-        hx::AsmResult res;
-        bool ok = hx::asm_enable(app.target, app.aaCode, app.aaName, act, res, dry, &busy);
-        const bool owns = !act.restore.empty() || !act.allocs.empty();
-        if (owns) app.aaActive.push_back(std::move(act)); // reserved and moved before any diagnostic allocation
-        app.aaNotes = std::move(res.notes);
+    // Publish a finished worker on the UI thread.
+    auto poll_script = [&]() {
+        if (!app.aaDone) return;
+        std::lock_guard<std::mutex> lk(app.aaMtx);
+        if (!app.aaDone) return;
+        app.aaDone = false;
+        const bool dry = app.aaJobDry;
+        const bool ok = app.aaJobOk;
+        const bool owns = !app.aaJobScript.restore.empty() || !app.aaJobScript.allocs.empty();
+        if (owns) app.aaActive.push_back(std::move(app.aaJobScript));
+        app.aaNotes = std::move(app.aaJobNotes);
         app.aaErr = !ok;
-        app.aaErrLine = res.line;
+        app.aaErrLine = app.aaJobLine;
         if (!ok) {
-            app.aaStatus = "error: " + res.error;
-            app.addlog("auto-asm failed: " + res.error);
+            app.aaStatus = "error: " + app.aaJobError;
+            app.addlog("auto-asm failed: " + app.aaJobError);
             return;
         }
         if (dry) {
@@ -2896,12 +2960,19 @@ static void drawAutoAsm(App& app) {
             app.toast("script enabled");
         }
     };
+    poll_script();
 
-    if (!canRun) ImGui::BeginDisabled();
+    if (!canRun || app.aaRunning.load()) ImGui::BeginDisabled();
     if (ImGui::Button("Enable (apply)")) run_script(false);
     ImGui::SameLine();
     if (ImGui::Button("Check (no writes)")) run_script(true);
-    if (!canRun) ImGui::EndDisabled();
+    if (!canRun || app.aaRunning.load()) ImGui::EndDisabled();
+    if (app.aaRunning.load()) {
+        ImGui::SameLine();
+        ImGui::ProgressBar(app.aaProgress.load(), ImVec2(160, 0));
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) app.aaCancel = true;
+    }
     ImGui::SameLine();
     // The pipeline's last step: a cave script becomes a real trainer cheat, so
     // it can be hotkeyed, saved to .hexforge, and shipped in an exported .exe.
@@ -7047,6 +7118,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (app.ptrThread.joinable()) app.ptrThread.join();
     app.ptrRevalCancel = true;
     if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
+    app.aaCancel = true;
+    if (app.aaThread.joinable()) app.aaThread.join();
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
 
     ImGui_ImplDX11_Shutdown();

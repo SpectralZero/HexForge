@@ -29,6 +29,7 @@
 
 #include "backend.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -84,7 +85,8 @@ std::string patch_conflict(uintptr_t at, size_t size, const std::vector<ActiveSc
 // disabling them out of order could leave a jump into freed memory.
 bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 ActiveScript& out, AsmResult& res, bool dry = false,
-                const std::vector<ActiveScript>* active = nullptr);
+                const std::vector<ActiveScript>* active = nullptr,
+                std::atomic<bool>* cancel = nullptr, std::atomic<float>* progress = nullptr);
 
 // Restore original bytes (reverse order), then release unpublished caves or
 // retire published caves into Target's exact-process lifetime journal. A failed

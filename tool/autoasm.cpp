@@ -589,7 +589,8 @@ bool assertion_snapshot(const TargetSessionPin& session, ScriptAssertion& assert
     return true;
 }
 
-bool scan_script_module(const TargetSessionPin& session, ScriptAobBinding& binding, std::string& error) {
+bool scan_script_module(const TargetSessionPin& session, ScriptAobBinding& binding, std::string& error,
+                        std::atomic<bool>* cancel = nullptr, std::atomic<float>* progress = nullptr) {
     constexpr size_t chunk = 64u << 10;
     if (!binding.module.base || !binding.module.size || binding.module.size > (512u << 20) ||
         binding.module.size > UINTPTR_MAX - binding.module.base) {
@@ -613,6 +614,11 @@ bool scan_script_module(const TargetSessionPin& session, ScriptAobBinding& bindi
         if (mapping.State != MEM_COMMIT) { carry.clear(); cursor = mappingEnd; continue; }
         if (!readable_mapping(mapping)) { error = "AOB module includes an unreadable committed range"; return false; }
         while (cursor < mappingEnd) {
+            if (cancel && cancel->load()) { error = "scan cancelled"; return false; }
+            if (progress) {
+                const uintptr_t span = end - binding.module.base;
+                progress->store(span ? (float)((double)(cursor - binding.module.base) / (double)span) : 0.0f);
+            }
             const size_t count = (size_t)std::min<uintptr_t>(chunk, mappingEnd - cursor);
             block.assign(carry.begin(), carry.end());
             const size_t prefix = block.size();
@@ -641,7 +647,8 @@ bool scan_script_module(const TargetSessionPin& session, ScriptAobBinding& bindi
 }
 
 bool script_prerequisites(const TargetSessionPin& session, const std::vector<SrcLine>& lines,
-                          Env& env, ScriptPrerequisites& prerequisites, AsmResult& result) {
+                          Env& env, ScriptPrerequisites& prerequisites, AsmResult& result,
+                          std::atomic<bool>* cancel = nullptr, std::atomic<float>* progress = nullptr) {
     if (!session.modules(prerequisites.modules)) {
         result.error = "could not capture a complete held-session module snapshot"; return false;
     }
@@ -739,7 +746,10 @@ bool script_prerequisites(const TargetSessionPin& session, const std::vector<Src
             if (!capture_module_stamp(session, binding.module, stamp, result.error)) { result.line = line.no; return false; }
             prerequisites.stamps.push_back(std::move(stamp));
         }
-        if (!scan_script_module(session, binding, result.error)) { result.line = line.no; return false; }
+        if (!scan_script_module(session, binding, result.error, cancel, progress)) {
+            if (cancel && cancel->load() && result.error.empty()) result.error = "scan cancelled";
+            result.line = line.no; return false;
+        }
         env.sym[binding.symbol] = {binding.address};
         env.fixedOrigins.insert(binding.symbol);
         prerequisites.aobs.push_back(std::move(binding));
@@ -767,7 +777,7 @@ bool script_prerequisites(const TargetSessionPin& session, const std::vector<Src
 }
 
 bool recheck_script_prerequisites(const TargetSessionPin& session, const ScriptPrerequisites& prerequisites,
-                                 std::string& error) {
+                                 std::string& error, std::atomic<bool>* cancel = nullptr) {
     std::vector<ModuleEntry> modules;
     if (!session.modules(modules)) { error = "module snapshot is no longer complete"; return false; }
     for (const auto& stamp : prerequisites.stamps) {
@@ -797,7 +807,8 @@ bool recheck_script_prerequisites(const TargetSessionPin& session, const ScriptP
     }
     for (const auto& expected : prerequisites.aobs) {
         auto current = expected;
-        if (!scan_script_module(session, current, error) || current.address != expected.address || current.observed != expected.observed) {
+        if (!scan_script_module(session, current, error, cancel) ||
+            current.address != expected.address || current.observed != expected.observed) {
             if (error.empty()) error = "module AOB identity changed before publication";
             return false;
         }
@@ -1068,7 +1079,8 @@ bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, 
 
 bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 ActiveScript& out, AsmResult& res, bool dry,
-                const std::vector<ActiveScript>* active) {
+                const std::vector<ActiveScript>* active,
+                std::atomic<bool>* cancel, std::atomic<float>* progress) {
     struct AsmDiag {
         const AsmResult& result;
         ~AsmDiag() {
@@ -1156,7 +1168,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
 
     Env env{&t, {}};
     ScriptPrerequisites prerequisites;
-    if (!script_prerequisites(session, lines, env, prerequisites, res)) return false;
+    if (!script_prerequisites(session, lines, env, prerequisites, res, cancel, progress)) return false;
     act.name = name;
     act.source = src;
     act.allocs.reserve(lines.size()); // ownership insertion cannot throw after allocation
@@ -1601,9 +1613,9 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
     auto controller = t.reserve_debugger(res.error);
     if (!controller) { fail_cleanup(); return false; }
     state->controller = controller;
-    const bool applied = controller->run_stopped([state](const auto& threads, std::string& error) {
+    const bool applied = controller->run_stopped([state, cancel](const auto& threads, std::string& error) {
         const auto stopped = script_stopped_view(*state, threads);
-        if (!stopped.complete || !recheck_script_prerequisites(state->session, state->prerequisites, error)) return DebugWorkResult::Refused;
+        if (!stopped.complete || !recheck_script_prerequisites(state->session, state->prerequisites, error, cancel)) return DebugWorkResult::Refused;
         for (const auto& patch : state->patches) {
             const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Original);
             if (!checked) { error = checked.reason; return DebugWorkResult::Refused; }

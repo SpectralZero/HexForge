@@ -3004,6 +3004,54 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
             check(false, "auto-track: could not attach to self: " + error);
         }
     }
+    // Cancellable Auto Asm scan: the UI freeze report was a synchronous module AOB
+    // scan on the UI thread. Cancellation must abort the scan and write nothing.
+    {
+        Fixture f(true);
+        check(f.attach(error), "script scan cancel: fixture attaches");
+        const std::string script =
+            "[ENABLE]\naobscanmodule(ammo, sealed.exe, B8 01 00 00 00 C3)\n"
+            "alloc(newmem,16,ammo)\nnewmem:\ndb B8 02 00 00 00\njmp returnhere\n"
+            "ammo:\njmp newmem\nreturnhere:\n[DISABLE]\n";
+        std::atomic<bool> cancel{true};   // pre-cancelled
+        std::atomic<float> progress{0.0f};
+        hx::ActiveScript act;
+        hx::AsmResult res;
+        const auto start = std::chrono::steady_clock::now();
+        const bool ok = hx::asm_enable(f.target, script, "cancel", act, res, true, nullptr,
+                                       &cancel, &progress);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        check(!ok && res.error.find("cancelled") != std::string::npos && secs < 5.0,
+              "script scan cancel: a cancelled module scan aborts promptly (" +
+              std::to_string((int)(secs * 1000)) + "ms): " + res.error);
+        check(act.allocs.empty() && act.restore.empty() && f.target.exec_allocations().empty(),
+              "script scan cancel: cancellation writes nothing and owns no cave");
+    }
+    // End-to-end: a script that finds its site with aobscanmodule resolves, applies
+    // through the stopped barrier, and undoes — the trainer kind=2 lifecycle.
+    {
+        Fixture f(true);
+        check(f.attach(error), "script aob apply: fixture attaches");
+        const std::string script =
+            "[ENABLE]\naobscanmodule(ammo, sealed.exe, B8 01 00 00 00 C3)\n"
+            "alloc(newmem,16,ammo)\nnewmem:\ndb B8 02 00 00 00\njmp returnhere\n"
+            "ammo:\njmp newmem\nreturnhere:\n[DISABLE]\n";
+        hx::ActiveScript act;
+        hx::AsmResult res;
+        const bool ok = hx::asm_enable(f.target, script, "aob apply", act, res, false);
+        check(ok, "script aob apply: aobscanmodule resolves the site and applies: " + res.error);
+        if (ok) {
+            std::array<uint8_t, 6> entry{};
+            check(f.target.read(kBase + kSealedFunction, entry.data(), entry.size()) && entry[0] == 0xE9,
+                  "script aob apply: the AOB-resolved site now holds the detour jump");
+            check(hx::asm_disable(f.target, act, &error) && act.restore.empty(),
+                  "script aob apply: undo restores the original: " + error);
+            std::array<uint8_t, 6> back{};
+            check(f.target.read(kBase + kSealedFunction, back.data(), back.size()) &&
+                      back == std::array<uint8_t, 6>{0xB8, 1, 0, 0, 0, 0xC3},
+                  "script aob apply: original bytes restored exactly");
+        }
+    }
     // Code effect analysis and the replace-instruction safety policy.
     {
         using hx::analyze_code;

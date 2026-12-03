@@ -2795,3 +2795,64 @@ assume they exist.
 
 Data 2247/0 (2 runs), engine 631/0, controller 402/0, code-write probe PASS,
 32-bit probe PASS, full Debug build clean.
+
+---
+
+## C.47 UI freeze on Auto Asm Check (aobscanmodule) — fixed; trainer kind=2 verified
+
+### The bug
+
+`asm_enable` was called directly on the UI thread by the Auto Asm Check/Enable
+buttons. Its prerequisite pass (`script_prerequisites`) runs `aobscanmodule`,
+which walks the whole bound module in 64 KiB chunks. On a large module (re3.exe)
+that is a long synchronous scan with no cancellation and no progress, so the UI
+was stuck and had to be force-closed.
+
+### The fix
+
+- `scan_script_module` now takes `cancel` and `progress`: it checks the cancel
+  flag per chunk and reports `cursor/moduleSize`, so a scan can be aborted and
+  the caller can show a bar.
+- `script_prerequisites`, `recheck_script_prerequisites` and `asm_enable` thread
+  `cancel`/`progress` through (defaulted, so every existing caller still
+  compiles). The recheck inside the stopped worker also honours cancel.
+- The Auto Asm tab no longer calls `asm_enable` on the UI thread. `run_script`
+  copies the source and the busy-set on the UI thread, launches a worker, and the
+  frame polls the result. While running it shows a **progress bar** and a
+  **Cancel** button, and Enable/Check are disabled. The worker catches
+  `bad_alloc`/anything so a failure becomes an error string, not a crash.
+- Target switching is refused while the Auto Asm worker runs, and both teardown
+  paths cancel and join `aaThread`.
+
+### Proof (data suite)
+
+```
+script scan cancel: a cancelled module scan aborts promptly (0ms): scan cancelled
+script scan cancel: cancellation writes nothing and owns no cave
+script aob apply: aobscanmodule resolves the site and applies
+script aob apply: the AOB-resolved site now holds the detour jump
+script aob apply: undo restores the original
+script aob apply: original bytes restored exactly
+```
+
+The pre-cancelled scan returns in 0 ms with "scan cancelled" and no ownership;
+the apply test resolves its site purely from `aobscanmodule`, applies through the
+stopped barrier, and undoes exactly.
+
+### Trainer kind=2 integration (25a/25b) verified at the asm level
+
+`apply_patch_cheat` (trainer.hpp) for `kind == 2` calls `asm_enable(t, c.script,
+...)`, and `asm_enable` runs the prerequisite AOB scan every time it is invoked.
+So an exported runner, on a fresh game process, calls `aobscanmodule` against
+that process and resolves the site itself; it does not reuse the old address. The
+`script aob apply` test above is exactly that path (AOB → resolve → apply → undo).
+The runner's apply still happens on its UI thread, so a very large module can
+briefly hitch the trainer window; making the runner apply asynchronous is the same
+pattern as this fix and is recorded as remaining polish.
+
+### Honest note on the reported script
+
+The user's script patched an 8-byte original with `jmp` + three `nop`. Admission
+requires the origin patch to be exactly 5 bytes and the whole function to be the
+six-byte `B8 imm32 C3` leaf, so that specific script would be **refused** after
+the scan (not a freeze). The freeze was the scan; the refusal is correct.
