@@ -2679,7 +2679,40 @@ size_t Target::first_scan_unknown(ScanType t, bool writable_only,
     }
     std::vector<uintptr_t> rr;
     std::vector<ScanValue> ll;
-    const size_t cap = capOverride ? capOverride : kUnknownCap;
+    // An unknown scan matches every slot, so the cap is a memory budget, not a
+    // result limit. Size it to the machine: ~16 bytes per candidate, use at most
+    // a quarter of free physical memory, clamped to a sane range. A fixed 4M cap
+    // silently dropped most of a modern game's heap, which is where the value the
+    // user is tracking actually lives.
+    size_t cap = capOverride;
+    if (!cap) {
+        MEMORYSTATUSEX mem{};
+        mem.dwLength = sizeof(mem);
+        size_t budget = 0;
+        if (GlobalMemoryStatusEx(&mem)) budget = (size_t)(mem.ullAvailPhys / 4);
+        if (budget < (size_t)128 << 20) budget = (size_t)128 << 20;
+        if (budget > (size_t)1536 << 20) budget = (size_t)1536 << 20;
+        cap = budget / 16;
+        if (cap < 4'000'000u) cap = 4'000'000u;
+        if (cap > 96'000'000u) cap = 96'000'000u;
+    }
+    if (rangeHi <= rangeLo) {
+        // Whole-process unknown scans: look at private (heap/stack) memory first,
+        // then writable image data, then mapped files. Values live in private
+        // memory, so if the cap is hit the dropped tail is the least likely to
+        // hold the target and the user still sees a useful candidate set.
+        auto priority = [](const RegionEntry& r) {
+            if (r.type == MEM_PRIVATE) return 0;
+            if (r.type == MEM_IMAGE) return 1;
+            if (r.type == MEM_MAPPED) return 2;
+            return 3;
+        };
+        std::stable_sort(regs.begin(), regs.end(), [&](const RegionEntry& a, const RegionEntry& b) {
+            const int pa = priority(a), pb = priority(b);
+            if (pa != pb) return pa < pb;
+            return a.base < b.base;
+        });
+    }
     bool truncated = run_parallel(*s, regs, writable_only, 0, cap, cancel, progress,
         [ts, t](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             // Stop at this worker's share. An unknown scan matches EVERY slot, so

@@ -2,6 +2,7 @@
 #include "test_completing_debugger.hpp"
 #include "../tool/backend.hpp"
 #include "../tool/autoasm.hpp"
+#include "../tool/code_effects.hpp"
 #include "../tool/trainer.hpp"
 #include "../tool/trainer.hpp"
 
@@ -2973,6 +2974,103 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
         } else {
             check(false, "unknown scan: could not attach to self: " + error);
         }
+    }
+    // Auto-Track regression: game values live on the heap, outside every module.
+    {
+        hx::Target self;
+        std::string error;
+        if (self.attach(static_cast<unsigned int>(GetCurrentProcessId()), error)) {
+            std::vector<int32_t> heap(200000, 424242);
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(heap.data());
+            const uintptr_t hi = lo + heap.size() * sizeof(int32_t);
+            const size_t first = self.first_scan_unknown(hx::ScanType::I32, true, nullptr, nullptr,
+                                                         4000000, lo, hi);
+            check(first >= heap.size() / 2,
+                  "auto-track: a range-scoped unknown scan captures the heap range (" +
+                  std::to_string(first) + ")");
+            heap[heap.size() / 2] = 111;
+            const size_t after = self.next_scan(hx::ScanCompare::Decreased, hx::ScanValue{int64_t{0}});
+            const auto hits = self.results_snapshot(static_cast<size_t>(-1));
+            const uintptr_t changed = reinterpret_cast<uintptr_t>(&heap[heap.size() / 2]);
+            check(after >= 1 && std::find(hits.begin(), hits.end(), changed) != hits.end(),
+                  "auto-track: a decreased step keeps the one heap address that changed (" +
+                  std::to_string(after) + " kept)");
+            const size_t whole = self.first_scan_unknown(hx::ScanType::I32, true, nullptr, nullptr, 8000000, 0, 0);
+            const auto all = self.results_snapshot(static_cast<size_t>(-1));
+            check(whole > 0 && std::find(all.begin(), all.end(), changed) != all.end(),
+                  "auto-track: a whole-process unknown scan includes heap addresses, not just modules");
+            self.detach(&error);
+        } else {
+            check(false, "auto-track: could not attach to self: " + error);
+        }
+    }
+    // Code effect analysis and the replace-instruction safety policy.
+    {
+        using hx::analyze_code;
+        const uint8_t mov_eax[] = {0xB8, 0x01, 0x00, 0x00, 0x00};
+        const uint8_t add_eax[] = {0x83, 0xC0, 0x01};
+        const uint8_t push_rax[] = {0x50};
+        const uint8_t push_pop[] = {0x50, 0x58};
+        const uint8_t mov_rsp[] = {0x48, 0x89, 0xCC};
+        const uint8_t call_rel[] = {0xE8, 0x00, 0x00, 0x00, 0x00};
+        auto m = analyze_code(mov_eax, sizeof(mov_eax));
+        auto a = analyze_code(add_eax, sizeof(add_eax));
+        auto p = analyze_code(push_rax, sizeof(push_rax));
+        auto pp = analyze_code(push_pop, sizeof(push_pop));
+        auto r = analyze_code(mov_rsp, sizeof(mov_rsp));
+        auto cc = analyze_code(call_rel, sizeof(call_rel));
+        check(m.decoded && !m.writesFlags && m.stackBalanced && !m.writesRsp,
+              "effects: mov does not write flags and is stack-neutral");
+        check(a.decoded && a.writesFlags, "effects: add writes flags");
+        check(p.touchesStack && !p.stackBalanced, "effects: an unmatched push unbalances the stack");
+        check(pp.touchesStack && pp.stackBalanced, "effects: a matched push/pop is balanced");
+        check(r.writesRsp && !r.stackBalanced, "effects: a write to RSP is flagged");
+        check(cc.hasControlTransfer && !cc.stackBalanced, "effects: a call is a control transfer");
+    }
+    {
+        Fixture f(true);
+        check(f.attach(error), "replace: sealed fixture attaches");
+        const uintptr_t site = kBase + kSealedFunction;
+        hx::ReplaceResult rep = hx::replace_instructions(f.target, site, "mov eax, 7", false);
+        check(rep.ok, "replace: a flag-neutral replacement is accepted in safe mode: " + rep.error);
+        if (rep.ok) {
+            std::array<uint8_t, 6> entry{};
+            check(f.target.read(site, entry.data(), entry.size()) && entry[0] == 0xE9 && !rep.wrappedFlags,
+                  "replace: entry is a jmp and no flag wrapper was needed");
+            std::string rerr;
+            check(hx::revert_replacement(f.target, rep, &rerr), "replace: revert succeeds: " + rerr);
+            std::array<uint8_t, 6> back{};
+            check(f.target.read(site, back.data(), back.size()) &&
+                      back == std::array<uint8_t, 6>{0xB8, 1, 0, 0, 0, 0xC3},
+                  "replace: revert restores the exact original bytes");
+        }
+    }
+    {
+        Fixture f(true);
+        check(f.attach(error), "replace wrapper: fixture attaches");
+        hx::ReplaceResult wrap = hx::replace_instructions(f.target, kBase + kSealedFunction,
+                                                          "xor eax, eax\nadd eax, 1", false);
+        check(wrap.ok && wrap.wrappedFlags,
+              "replace: flag-writing user code is accepted with a wrapper: " + wrap.error);
+    }
+    {
+        Fixture f(true);
+        check(f.attach(error), "replace refusal: fixture attaches");
+        const uint8_t flag_original[] = {0x83, 0xC0, 0x01, 0x90, 0x90, 0xC3};
+        check(f.fake->put(kBase + 0x1300, flag_original, sizeof(flag_original), 0),
+              "replace: planted a flag-writing site");
+        hx::ReplaceResult refused = hx::replace_instructions(f.target, kBase + 0x1300, "mov eax, 5", false);
+        check(!refused.ok && refused.error.find("changes CPU flags") != std::string::npos,
+              "replace: safe mode refuses replacing a flag-writing instruction: " + refused.error);
+    }
+    {
+        Fixture f(true);
+        check(f.attach(error), "replace advanced: fixture attaches");
+        const uint8_t flag_original[] = {0x83, 0xC0, 0x01, 0x90, 0x90, 0xC3};
+        check(f.fake->put(kBase + 0x1300, flag_original, sizeof(flag_original), 0),
+              "replace advanced: planted a flag-writing site");
+        hx::ReplaceResult adv = hx::replace_instructions(f.target, kBase + 0x1300, "mov eax, 5", true);
+        check(adv.ok, "replace: advanced mode applies it: " + adv.error);
     }
     // Regression for the "Make Sig" crash: pattern_match_count fills only the
     // address vector, and the shared merge used to index the value vector at the

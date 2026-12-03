@@ -132,4 +132,35 @@ DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes = 24);
 // leaves everything owned if the entry could not be restored.
 bool revert_detour(Target& t, const DetourResult& detour, std::string* error = nullptr);
 
+// ── replace instruction(s) with user code ────────────────────────────────────
+// The real "trainer patch": the code at `site` (whole instructions, at least 5
+// bytes) is replaced by `code` assembled at the cave, which then jumps back to
+// the instruction after the replaced region. The replaced instructions are
+// skipped, so the user's code takes their place (e.g. replace
+// `mov [rcx+0x20], eax` with `mov dword ptr [rcx+0x20], 999`).
+//
+// Flag safety: if the replaced instructions do not modify the CPU flags, the
+// user's code is automatically wrapped in pushfq/popfq, so the flags the game
+// sees afterwards are exactly what they would have been. If the replaced
+// instructions DO modify flags there is no way to reproduce that from user code,
+// so safe mode refuses; `advanced` applies it anyway (the user takes the risk).
+// Stack safety: safe mode refuses user code that unbalances the stack or writes
+// RSP; `advanced` bypasses that too. Every apply still uses Target::write_code
+// (threads stopped) and exact undo.
+struct ReplaceResult {
+    bool ok = false;
+    uintptr_t cave = 0;
+    uintptr_t site = 0;
+    size_t total = 0;
+    bool wrappedFlags = false;
+    std::vector<uint8_t> original;
+    std::vector<uint32_t> boundaries;
+    std::string error;
+};
+
+ReplaceResult replace_instructions(Target& t, uintptr_t site, const std::string& asmText,
+                                   bool advanced, size_t maxBytes = 24);
+
+bool revert_replacement(Target& t, const ReplaceResult& result, std::string* error = nullptr);
+
 } // namespace hx

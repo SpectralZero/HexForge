@@ -67,6 +67,7 @@ in the middle of a test.
 | 35 | Make Sig builds a unique wildcard signature | 10 | none |
 | 36 | Stick? tells you whether a freeze will work | 8 | 29b |
 | 37 | Diagnose recipe reports a broken saved cheat | 10 | 29a or 35 |
+| 38 | Replace a game instruction with your own code | 12 | 23 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -1526,15 +1527,16 @@ Notes: ___
 **Steps:**
 
 1. Click the **Scanner** tab.
-   Expected: a **main module only** tick box (already ticked) and a button
-   **Start Auto-Track (unknown value)** are shown.
+   Expected: a **search inside the game module only** tick box (leave it
+   **unticked**) and a button **Start Auto-Track (unknown value)** are shown.
 
 2. Click **Start Auto-Track (unknown value)**.
-   Expected: the progress bar finishes in well under a minute, a match count
-   appears, the log says auto-track was armed, and no "CAPPED" warning is shown.
+   Expected: the progress bar finishes, a match count appears, the log says
+   auto-track was armed, and no "CAPPED" warning is shown. If it says CAPPED,
+   write that here and mark this test BLOCKED with "scan cap reached": ________.
 
 3. Write down the match count shown above the results: __________.
-   Expected: a number in the thousands or more.
+   Expected: a large number (millions is normal for unknown scans).
 
 4. Look at the game and write down the number you can see: __________.
    Expected: a whole number visible in the game.
@@ -1744,6 +1746,74 @@ change, instead of leaving every cheat silently unresolved.
 **PASS if:** step 6 names the broken cheat and step 7 restores the healthy count.
 
 **FAIL if:** step 6 reports no problem, or step 7 does not recover.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 38: Replace a game instruction with your own code
+
+**Purpose:** Proves you can replace the instruction that runs when you fire with
+your own code, the real trainer-style cheat, and undo it.
+
+**Prerequisites:**
+- The game is running, in game, you can fire, and HexForge is attached.
+- You have done test 23 steps 1-10, so you have the address of the instruction
+  that changes your ammo, and you wrote down its text (for example
+  `mov [rcx+0x20], eax`).
+- Write the instruction text here: __________.
+
+**Expected duration:** 12 minutes
+
+**Steps:**
+
+1. Click the **Disasm** tab and, in the **Replace instruction with code** box,
+   click **use current address**.
+   Expected: the address box under it fills with an address.
+
+2. In the large code box, type a line that writes a large value the way the game
+   does, for example if the instruction was `mov [rcx+0x20], eax` type:
+
+   ```
+   mov dword ptr [rcx+0x20], 999
+   ```
+
+   Expected: the text is in the box.
+
+3. Leave **Advanced (unsafe)** **unticked**.
+   Expected: the box is clear.
+
+4. Click **Apply replacement**.
+   Expected: a message says the replacement was applied, and the **Patches** list
+   gains one entry.
+
+5. Go to the game and fire several shots.
+   Expected: the number no longer drops below 999 while the replacement is on
+   (or stays at 999).
+
+6. Return to HexForge and click **revert** on that Patches entry.
+   Expected: the entry disappears.
+
+7. Go to the game and fire one shot.
+   Expected: the number goes down normally again.
+
+**PASS if:** firing stopped lowering the value while applied, and lowering worked
+again after revert.
+
+**FAIL if:** the replacement is refused with an error you did not expect, the game
+closes, or the value does not return to normal after revert.
 
 **Record your result here:**
 ```

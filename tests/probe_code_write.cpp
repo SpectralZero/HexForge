@@ -130,6 +130,55 @@ int main() {
         std::printf("  restored       : %s\n", restored ? "yes" : "NO");
         detourPass = e[0] == 0xE9 && ran > 0 && dmod == 0 && undone && restored;
     }
+    // Real instruction replacement through the shared engine: change the leaf's
+    // constant from 1 to 2. The child counts a return of 2 as legitimate
+    // "modified", so this proves live execution without tripping its failure
+    // counter. `mov eax,1` and `mov eax,2` are both flag-neutral: no wrapper.
+    bool replacePass = false;
+    {
+        auto rep = hx::replace_instructions(target, site, "mov eax, 2", /*advanced=*/false);
+        std::printf("replace install  : %s%s\n", rep.ok ? "OK" : "REFUSED",
+                    rep.ok ? "" : (": " + rep.error).c_str());
+        if (rep.ok) {
+            const int64_t mod0 = child.shared->modifiedCalls;
+            Sleep(50);
+            const int64_t liveModified = child.shared->modifiedCalls - mod0;
+            uint8_t e[6]{}; uint8_t cave0 = 0; target.read(site, e, 6); target.read(rep.cave, &cave0, 1);
+            std::printf("  entry          : %02X %02X %02X %02X %02X %02X (E9)\n",
+                        e[0],e[1],e[2],e[3],e[4],e[5]);
+            std::printf("  user code / wrap: cave0=%02X wrapper=%s\n", cave0,
+                        rep.wrappedFlags ? "yes" : "no");
+            std::printf("  live returns=2 : %lld in 50ms (must be > 0)\n", (long long)liveModified);
+            std::string rerr;
+            const bool undone = hx::revert_replacement(target, rep, &rerr);
+            uint8_t r[6]{}; target.read(site, r, 6);
+            const bool restored = r[0]==0xB8 && r[1]==0x01 && r[5]==0xC3;
+            std::printf("  revert         : %s %s\n", undone ? "OK" : "FAILED", rerr.c_str());
+            std::printf("  restored       : %s\n", restored ? "yes" : "NO");
+            replacePass = e[0] == 0xE9 && !rep.wrappedFlags && cave0 == 0xB8 &&
+                          liveModified > 0 && undone && restored;
+        }
+
+        // Flag-wrapper decision, proven live: replace the leaf with code that
+        // writes CPU flags but still returns 1, so the child keeps counting it as
+        // original and does not trip its failure counter. `xor eax,eax; add eax,1`
+        // changes flags, so safe mode must wrap it with pushfq/popfq.
+        auto wrapped = hx::replace_instructions(target, site, "xor eax, eax\nadd eax, 1", /*advanced=*/false);
+        bool wrapOk = false;
+        if (wrapped.ok) {
+            uint8_t c0 = 0, e0 = 0; target.read(wrapped.cave, &c0, 1); target.read(site, &e0, 1);
+            const int64_t bad0w = child.shared->badResults;
+            Sleep(30);
+            const int64_t badw = child.shared->badResults - bad0w;
+            std::printf("flag-wrapper test: accepted=1 wrapper=%d cave0=%02X (pushfq=9C) entry=%02X bad=%lld\n",
+                        wrapped.wrappedFlags ? 1 : 0, c0, e0, (long long)badw);
+            wrapOk = wrapped.wrappedFlags && c0 == 0x9C && e0 == 0xE9 && badw == 0;
+            std::string rerr; hx::revert_replacement(target, wrapped, &rerr);
+        } else {
+            std::printf("flag-wrapper test: refused: %s\n", wrapped.error.c_str());
+        }
+    }
+
     const int64_t badEnd = child.shared->badResults - bad0;
 
     target.detach(&error);

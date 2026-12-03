@@ -218,6 +218,7 @@ add_executable(hexforge_tool WIN32
     tests/test_signature.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
+    tool/code_effects.cpp
     tool/patch_admission.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
@@ -247,6 +248,7 @@ add_executable(hexforge_trainer WIN32
     tool/signature.cpp
     tool/recipe.cpp
     tool/autoasm.cpp
+    tool/code_effects.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -282,6 +284,7 @@ add_executable(hexforge_data_test
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
+    tool/code_effects.cpp
     src/mem/umf_asm.c
 )
 target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN HX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -308,6 +311,7 @@ add_executable(hexforge_32bit_probe
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
+    tool/code_effects.cpp
     tool/patch_admission.cpp
     tool/leaf_cave.cpp
     src/mem/umf_asm.c
@@ -322,6 +326,7 @@ add_executable(hexforge_code_write_probe
     tool/debug_controller.cpp
     src/mem/umf_asm.c
     tool/autoasm.cpp
+    tool/code_effects.cpp
     tool/patch_admission.cpp
     tool/leaf_cave.cpp
 )
@@ -341,6 +346,7 @@ add_executable(hexforge_debugger_native_test
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
+    tool/code_effects.cpp
     tool/patch_admission.cpp
     src/mem/umf_asm.c
 )
@@ -356,6 +362,7 @@ add_executable(hexforge_injection_test
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
+    tool/code_effects.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp

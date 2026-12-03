@@ -497,6 +497,12 @@ struct App {
     uint32_t structEditPid = 0;
     char structEditBuf[128] = "";
 
+    // Replace-instruction editor (Disasm tab). Safe mode analyses flags/stack;
+    // advanced bypasses the analysis but still uses thread-stopped writes.
+    char replaceAddr[32] = "";
+    char replaceCode[512] = "";
+    bool replaceAdvanced = false;
+
     // Module+RVA annotations (labels/comments). Persisted per target executable
     // name so a layout of one game does not leak into another.
     hx::XrefStore xrefs;
@@ -524,7 +530,11 @@ struct App {
     bool watchRiskAck = false;
     // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
     bool autoTrackArmed = false;
-    bool autoTrackMainModule = true;   // scan the main module (complete) not the whole process (capped)
+    // Game values (health, ammo) live in heap memory, not inside the main module.
+    // Scoping Auto-Track to the module made the first scan miss the value entirely,
+    // so a 'decreased' step dropped the candidate set to zero. Scan the whole
+    // process's writable memory by default, which is where the values are.
+    bool autoTrackMainModule = false;
 
     // quick watch list (live, not exported)
     std::vector<Cheat> watches;
@@ -882,13 +892,11 @@ static void on_hotkey(WPARAM id) {
         set_cheat_value(*g_app, c);
     } else {             // Toggle: flip the freeze lock
         c.freeze = !c.freeze;
-        g_app->addlog(std::string("hotkey toggled: ") + c.label + (c.freeze ? " ON" : " OFF"));
     }
 }
 
 static bool start_first_scan(App& app, bool unknown, int typeIndex = -1, const char* input = nullptr,
-                               uintptr_t rangeLo = 0, uintptr_t rangeHi = 0) {
-    if (app.scanning.load()) return false;
+                               uintptr_t rangeLo = 0, uintptr_t rangeHi = 0, bool forceWritable = false) {
     if (typeIndex == -1) typeIndex = app.scanType;
     if (!input) input = app.scanValue;
     hx::ScanValue value;
@@ -910,7 +918,7 @@ static bool start_first_scan(App& app, bool unknown, int typeIndex = -1, const c
     app.scanPage = 0;
     app.scanning = true;
     hx::ScanType type = scanTypeOf(typeIndex);
-    bool wo = app.writableOnly;
+    bool wo = forceWritable ? true : app.writableOnly;
     app.scanThread = std::thread([&app, unknown, type, value, wo, rangeLo, rangeHi] {
         size_t n = unknown
             ? app.target.first_scan_unknown(type, wo, &app.scanCancel, &app.scanProgress, 0, rangeLo, rangeHi)
@@ -975,10 +983,10 @@ static void autotrack_step(App& app, int step) {
 
 static void autotrack_start(App& app) {
     if (!app.target.attached()) { app.toast("attach a game first"); return; }
-    // Scope: a whole-process unknown scan on a big game exceeds the result cap,
-    // which makes the list INCOMPLETE and narrowing unreliable. The main module
-    // is small enough to scan completely, so that is the default. The operator
-    // can opt into the whole process, with the cap warning made visible.
+    // Values live in heap memory, outside the game module. Scan the whole
+    // process's writable memory by default. The scan cap is sized to physical
+    // memory and heap regions are scanned first, so a large game still yields a
+    // usable candidate set; the module-only option remains for static globals.
     uintptr_t lo = 0, hi = 0;
     if (app.autoTrackMainModule) {
         for (const auto& m : app.modules) {
@@ -988,11 +996,14 @@ static void autotrack_start(App& app) {
             if (!m.name.empty() && m.base) { lo = m.base; hi = m.base + m.size; break; }
         if (!hi) {
             app.addlog("auto-track refused: could not identify the main module; "
-                       "untick 'main module only' to scan the whole process");
+                       "untick 'search inside the game module only' to scan the whole process");
             return;
         }
     }
-    if (!start_first_scan(app, /*unknown=*/true, app.scanType, app.scanValue, lo, hi)) return;
+    // forceWritable: game state is writable; scanning read-only pages only adds
+    // noise and cost to an unknown scan.
+    if (!start_first_scan(app, /*unknown=*/true, app.scanType, app.scanValue, lo, hi,
+                          /*forceWritable=*/true)) return;
     if (g_hwnd) {
         const UINT keys[kAutoTrackSteps] = { VK_F5, VK_F6, VK_F7 };
         int bound = 0;
@@ -1289,11 +1300,11 @@ static void drawScanner(App& app) {
         ImGui::Spacing();
         if (!attached) ImGui::BeginDisabled();
         if (!app.autoTrackArmed) {
-            ImGui::Checkbox("main module only", &app.autoTrackMainModule);
+            ImGui::Checkbox("search inside the game module only", &app.autoTrackMainModule);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Recommended. Scans only the game's main module, which is small\n"
-                                  "enough to scan completely. Unticking scans the whole process,\n"
-                                  "which may hit the cap and give an INCOMPLETE list.");
+                ImGui::SetTooltip("Leave unticked for almost all games: ammo and health are kept\n"
+                                  "in heap memory, which is outside the module. Ticking it limits\n"
+                                  "the search to the game's .exe module, for values stored there.");
             ImGui::SameLine();
             if (ImGui::Button("Start Auto-Track (unknown value)")) autotrack_start(app);
         } else {
@@ -2598,6 +2609,51 @@ static void drawDisasm(App& app) {
         }
     }
 
+    // ── replace instruction(s) with user code (real trainer patch) ────────────
+    if (attached) {
+        if (ImGui::CollapsingHeader("Replace instruction with code", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::TextDisabled("Replace the instruction(s) at the address with your own code. The tool "
+                                "jumps to a cave, runs your code, and jumps back.");
+            ImGui::SetNextItemWidth(160);
+            ImGui::InputTextWithHint("##repaddr", "address (hex)", app.replaceAddr, sizeof(app.replaceAddr));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("use current address"))
+                copy_ui_text(app.replaceAddr, std::string_view(app.disasmAddr));
+            ImGui::InputTextMultiline("##repcode", app.replaceCode, sizeof(app.replaceCode),
+                                      ImVec2(-1, 60), ImGuiInputTextFlags_AllowTabInput);
+            ImGui::Checkbox("Advanced (unsafe): skip flag/stack checks", &app.replaceAdvanced);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Safe mode refuses code that would leave the stack unbalanced, and\n"
+                                  "refuses to replace an instruction that changes CPU flags (it wraps\n"
+                                  "your code in pushfq/popfq otherwise). Advanced skips those checks.");
+            if (ImGui::Button("Apply replacement")) {
+                uint64_t at = 0;
+                std::string err;
+                if (!hx::parse_uint64(app.replaceAddr, 16, at) || !at || at > UINTPTR_MAX) {
+                    app.addlog("replace refused: enter a valid hexadecimal address");
+                } else if (app.replaceCode[0] == '\0') {
+                    app.addlog("replace refused: the code box is empty");
+                } else {
+                    auto rep = hx::replace_instructions(app.target, (uintptr_t)at, app.replaceCode,
+                                                        app.replaceAdvanced);
+                    if (!rep.ok) {
+                        app.addlog("replace refused: " + rep.error);
+                        app.toast("replace refused - see Log");
+                    } else {
+                        char desc[96];
+                        snprintf(desc, sizeof(desc), "replace %016llX%s",
+                                 (unsigned long long)at, rep.wrappedFlags ? " (flags wrapped)" : "");
+                        app.patches.push_back({(uintptr_t)at, rep.original, desc, rep.boundaries, rep.cave});
+                        app.toast("replacement applied");
+                        app.addlog(std::string("applied ") + desc);
+                    }
+                }
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("e.g.  mov dword ptr [rcx+0x20], 999");
+        }
+    }
+
     // Auto-disassemble when the address was set elsewhere (navigation), but not
     // while the user is typing in the box.
     if (attached && !addrActive) {
@@ -2661,6 +2717,11 @@ static void drawDisasm(App& app) {
             }
             if (ImGui::MenuItem("Install detour (patch this code)")) {
                 install_auto_detour(app, ia);
+            }
+            if (ImGui::MenuItem("Replace with code...")) {
+                // Prefill the replace editor below with this instruction's address.
+                snprintf(app.replaceAddr, sizeof(app.replaceAddr), "%llX", (unsigned long long)ia);
+                app.addlog("edit the 'Replace instruction with code' box under the address bar");
             }
             if (ImGui::MenuItem("Copy cave script (advanced)")) {
                 // The script publisher only admits one exact leaf body, so this is

@@ -2639,3 +2639,101 @@ that matches, capped count. Three consecutive clean data runs.
 Data 2216/0, engine 631/0, controller 402/0, native 872/0, code-write probe PASS,
 32-bit probe PASS, full Debug build clean. One earlier data run hit the documented
 native detach flake (`exit=0x80000004`), which is the A3 residual, not this bug.
+
+---
+
+## C.45 Real-game code patching (flag/stack model) and the Auto-Track heap fix
+
+### Item 2 first: Auto-Track dropped to zero (real bug)
+
+Cause: Auto-Track defaulted to **main-module only**, but game values (ammo,
+health) live on the **heap**, outside the .exe module. The unknown scan therefore
+never contained the ammo address, so the first "decreased" step kept nothing.
+This was a regression introduced by the earlier cap fix, which scoped the scan to
+the module to stay under the cap.
+
+Fix:
+- Default is now whole-process **writable** memory (`forceWritable`), where values
+  live. The "search inside the game module only" option remains for static
+  globals.
+- The unknown-scan cap is now a **memory budget** sized to physical RAM
+  (~16 bytes/candidate, a quarter of free physical memory, clamped), instead of a
+  fixed 4M that silently dropped most of the heap.
+- Whole-process unknown scans order regions **private (heap) first**, then
+  writable image data, then mapped files, so if the cap is hit the dropped tail is
+  the least likely to hold the value.
+
+Proven (data suite):
+```
+auto-track: a range-scoped unknown scan captures the heap range (212992)
+auto-track: a decreased step keeps the one heap address that changed (1 kept)
+auto-track: a whole-process unknown scan includes heap addresses, not just modules
+```
+
+### Item 1: real code patching with a flag/stack model
+
+New `tool/code_effects.{hpp,cpp}` classifies machine code with Zydis:
+whether it writes CPU flags, whether it touches/unbalances the stack, whether it
+writes RSP, and whether it contains a control transfer. Unknown mnemonics are
+treated as flag-writing (conservative).
+
+New `hx::replace_instructions` (autoasm) is the real trainer patch:
+the whole instructions at the site (>= 5 bytes) are replaced by a jump to a cave
+that runs the user's code and jumps back to the next instruction.
+
+Safety policy, `advanced=false` (safe):
+- If the replaced instructions are **flag-neutral**, and the user's code writes
+  flags, the user's code is wrapped in `pushfq`/`popfq`, so the game sees exactly
+  the flags it would have.
+- If the replaced instructions **write flags**, safe mode **refuses**: user code
+  cannot reproduce the original's flag effects. Advanced mode applies it anyway.
+- User code that unbalances the stack or writes RSP is refused in safe mode;
+  advanced applies it.
+- Every apply uses `Target::write_code` (threads stopped) and exact undo.
+
+`advanced=true` skips the flag/stack refusals but keeps the thread-stopped write
+and exact undo. This is the "Advanced / Unsafe" escape hatch the request asked
+for, and it is not a fake toggle: it is the difference between the analysis being
+enforced and bypassed, not between real and simulated writes.
+
+Proven live on a real child process (4 threads + churn), `hexforge_code_write_probe`:
+```
+replace install  : OK
+  entry          : E9 ... (jmp cave)
+  user code / wrap: cave0=B8 wrapper=no
+  live returns=2 : 1,157,314 in 50ms      <- the replacement really ran
+  revert         : OK, restored: yes
+flag-wrapper test: accepted=1 wrapper=1 cave0=9C (pushfq) entry=E9 bad=0
+code-write verdict: PASS
+```
+The wrapper test replaces the leaf with `xor eax,eax; add eax,1` (returns 1, so
+the child stays valid) and confirms the tool inserted `pushfq` because the user
+code writes flags.
+
+Unit tests (data suite) cover: mov neutral / add writes flags / unmatched push
+unbalanced / matched push-pop balanced / RSP write / call is control transfer;
+safe accept and revert on the sealed fixture; flag-writing user code gets a
+wrapper; safe mode refuses replacing a flag-writing instruction; advanced applies
+it.
+
+### What this enables and what it does not
+
+- You can now, on a real game, select the instruction that runs when you fire and
+  **replace it with your own code** (e.g. `mov dword ptr [rcx+0x20], 999`), with a
+  thread-stopped write, automatic flag preservation where it is provably correct,
+  and exact undo. This is the trainer-style cheat the request asked for.
+- It is not "anything goes silently": replacing an instruction that itself
+  changes flags, or code that unbalances the stack, is refused in safe mode and
+  allowed in Advanced with the risk stated.
+
+### Gates
+
+Data 2238/0 (3 runs), engine 631/0, controller 402/0, code-write probe PASS,
+32-bit probe PASS, full Debug build clean.
+
+### Phase F
+
+Not included in this change. See the separate status: CT import, Lua REPL and the
+trainer UI editor are the three Phase F items; each is a distinct feature, and
+this session stopped after items 1 and 2 were verified rather than shipping
+unverified shadows of them.
