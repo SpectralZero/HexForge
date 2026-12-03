@@ -1,6 +1,8 @@
 #include "patch_fixture.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <conio.h>
 #include <cwchar>
 
 extern "C" int hx_fixture_site() noexcept;
@@ -117,13 +119,111 @@ extern "C" __declspec(dllexport) __declspec(noinline) void hx_fixture_callee() n
     InterlockedDecrement64(&shared.inCallee);
 }
 
+// Practice target for the manual test script.
+//
+// The product only admits a patch whose whole RUNTIME_FUNCTION is the six-byte
+// leaf `mov eax,imm32; ret` (see patch_admission.cpp). That shape does not exist
+// in real games, so a person cannot exercise the code-patch features against
+// their own game without a false FAIL. This mode gives them a disposable,
+// self-owned process whose site is exactly that leaf, prints the address, and
+// keeps looping so the effect of a patch is visible on screen.
+//
+// It creates its own mapping (no parent needed) and prints:
+//   PID, code site address, and a live line showing what the site returns.
+// Press any key to stop. Killing this process is harmless by design.
+namespace {
+
+int run_practice() {
+    using hx::fixture::SharedState;
+    using hx::fixture::Status;
+
+    const DWORD pid = GetCurrentProcessId();
+    wchar_t name[96]{};
+    swprintf_s(name, L"hexforge-practice-%lu", static_cast<unsigned long>(pid));
+
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(sizeof(SharedState)), name);
+    if (!mapping) {
+        std::fprintf(stderr, "practice: CreateFileMapping failed (%lu)\n", GetLastError());
+        return 1;
+    }
+    auto* shared = static_cast<SharedState*>(
+        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(SharedState)));
+    if (!shared) {
+        std::fprintf(stderr, "practice: MapViewOfFile failed (%lu)\n", GetLastError());
+        CloseHandle(mapping);
+        return 1;
+    }
+
+    *shared = SharedState{};
+    shared->magic = hx::fixture::kMagic;
+    shared->version = hx::fixture::kVersion;
+    shared->size = sizeof(SharedState);
+    shared->processId = pid;
+    shared->codeSite = reinterpret_cast<uintptr_t>(&hx_fixture_site);
+    shared->calleeSite = reinterpret_cast<uintptr_t>(&hx_fixture_callee);
+    shared->stateAddress = reinterpret_cast<uintptr_t>(shared);
+    shared->leafCalleeSite = reinterpret_cast<uintptr_t>(&hx_fixture_leaf_poll);
+    shared->dataDecoySite = reinterpret_cast<uintptr_t>(hx_fixture_data_decoy);
+
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+
+    std::printf("\n");
+    std::printf("  HexForge practice target\n");
+    std::printf("  ------------------------\n");
+    std::printf("  PID             : %lu\n", static_cast<unsigned long>(pid));
+    std::printf("  code site (hex) : %llX\n",
+                static_cast<unsigned long long>(shared->codeSite));
+    std::printf("  module file     : %ls\n", exe);
+    std::printf("\n");
+    std::printf("  In HexForge: find this PID, click Attach, then use the code\n");
+    std::printf("  address above in the Disasm / Auto Asm tabs.\n");
+    std::printf("  This process is disposable: if a test kills it, just start it again.\n");
+    std::printf("  Press any key in THIS window to stop.\n\n");
+    std::fflush(stdout);
+
+    InterlockedExchange(&shared->ready, 1);
+    InterlockedExchange(&shared->status, static_cast<LONG>(Status::Running));
+
+    gShared = shared;
+    int last = -1;
+    for (;;) {
+        const int value = hx_fixture_site();
+        if (value != last) {
+            std::printf("  site() returns %d%s\n", value,
+                        value == 1 ? "  (original)" : "  <- changed by HexForge");
+            std::fflush(stdout);
+            last = value;
+        }
+        if (_kbhit()) { (void)_getch(); break; }
+        Sleep(120);
+    }
+
+    InterlockedExchange(&shared->stop, 1);
+    InterlockedExchange(&shared->status, static_cast<LONG>(Status::Stopped));
+    gShared = nullptr;
+
+    UnmapViewOfFile(shared);
+    CloseHandle(mapping);
+    std::printf("  practice target stopped.\n");
+    return 0;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     if (GetEnvironmentVariableW(L"HX_FIXTURE_STEP_TRACE", nullptr, 0) > 0)
         AddVectoredExceptionHandler(1, step_trace);
+    // No arguments (or --practice) means the disposable practice target, so the
+    // manual tester can start it by double-clicking the exe.
+    if (argc == 1 || (argc == 2 && argv && argv[1] && std::strcmp(argv[1], "--practice") == 0))
+        return run_practice();
     if (argc != 2 || !argv || !argv[1]) {
         std::fputs("Usage: patch_fixture <mapping-name>\n", stderr);
         return 1;
     }
+
     size_t nameLength = 0;
     while (nameLength < MAX_PATH && argv[1][nameLength] != '\0') ++nameLength;
     if (nameLength == 0 || nameLength == MAX_PATH) {

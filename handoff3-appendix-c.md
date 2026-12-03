@@ -2333,3 +2333,94 @@ It now requires **main module only** to be ticked, expects the scan to finish in
 well under a minute with no CAPPED warning, and numbers its steps 1-10 with an
 Expected on each. The previous version would have let this exact crash pass as an
 unexplained "freeze".
+
+---
+
+## C.41 Manual script audit: three code tests were unrunnable; practice target added
+
+The first real test run (34) exposed one product crash (C.40). Reading the whole
+script against the code then exposed three more problems, all in the *script*,
+and one product-truth issue that made an entire section unrunnable.
+
+### Product truth: only one function shape can be patched
+
+`patch_admission.cpp` requires:
+
+- the whole `RUNTIME_FUNCTION` to be the **six-byte** body `B8 imm32 C3`
+  (`mov eax, <const>; ret`),
+- the origin patch to be exactly 5 bytes (`E9 rel32`),
+- a version-1 flag-free zero-prologue leaf unwind,
+- and (for a cave) exactly the 10-byte `B8 imm32 E9 return` body.
+
+That means the tool can only publish a code patch over a function that is
+literally `mov eax, <constant>; ret`. Real game writers (`sub [rcx+14], eax`,
+`mov [rcx+14], eax`, ...) are not that shape, so **every code-patch manual test
+would fail on a real game for a reason that is not the tester's fault**.
+
+This is a deliberate fail-closed design, not a bug: widening it needs a
+flag/stack-effect model (C.37). But the manual script pretended otherwise, which
+is the worst option — it would have burned hours and produced false FAILs or,
+worse, made the tester think their game was broken.
+
+### Script defects found
+
+| Test | Defect |
+|---|---|
+| 19.12 | Used `Add to Trainer` on a scanner result, which creates a **value** cheat (kind 0). A value cheat is not a code patch, so the expected "already patched" conflict could never happen. It also told the tester to click **Make AOB** in Disasm, which does not exist (the item is **Copy as AOB**). |
+| 23 | Disassembled the ammo **data** address, then "Create code cave here" on data. And its generated template puts the *original instructions* into the cave, which is not the admitted `B8/E9` body, so "check passed" was wrong. |
+| 24a, 25a, 25b, 30-safety | All depend on a valid code site from 23, so they inherited the same problem. |
+| 35 | Said "do test 23" to learn Find Writes; 23 no longer uses Find Writes. |
+
+### Fix: a disposable practice target
+
+`tests/patch_fixture.cpp` now defaults to a **practice** mode when started with no
+arguments (double-clicking it). It creates its own mapping, prints the PID and the
+code site, and loops calling the site so the effect of a patch is visible:
+
+```
+HexForge practice target
+PID             : 41060
+code site (hex) : 7FF755A127E0
+site() returns 1  (original)
+```
+
+Verified end-to-end (attach, apply, read back, observe, disable):
+
+```
+before: B8 01 00 00 00 C3          (mov eax,1; ret)
+enable: OK
+after : E9 1B D8 00 00 C3          (jmp cave)
+cave  : B8 07 00 00 00 E9 ...      (mov eax,7; jmp back)
+site() returns 7  <- changed by HexForge
+disable: OK
+restored: B8 01 00 00 00 C3
+```
+
+The mapping-name mode the automated native test uses is unchanged (argc == 2), so
+`hexforge_debugger_native_test` still passes 872/0.
+
+### Script rewritten
+
+- New **Practice target** section before test 19.12, telling the tester to
+  double-click `hexforge_patch_fixture.exe` and note the PID and code site.
+- 19.12 is now "two code patches on the same site": apply `firstpatch`, then a
+  second script is refused naming `firstpatch`, then Disable restores 1.
+- 23 is a detour install/observe/disable against the practice target (1 -> 7 -> 1).
+- 24a is the dry-run property: Check changes nothing, Enable changes 7, Disable
+  restores 1.
+- 24b is the flag-changing body refusal.
+- 25a/25b become script cheats that toggle the practice value.
+- 30-safety is "refuse to switch targets while a patch is on", using the practice
+  target plus Notepad.
+- 35 is standalone now, with the Find Writes opt-in warning stated in its
+  prerequisites.
+- Summary-table dependencies and the Blockers section updated; the old
+  "needs a game that allows code patching" blocker is replaced with "code tests
+  use the practice target".
+
+### Still true and still stated
+
+- 21.2 / 21.7 stay BLOCKED (need runtime injection and an engineer's Lua).
+- Find Writes remains opt-in with the documented detach risk.
+- The 6-byte leaf restriction is a real product limit; anyone wanting to patch
+  ordinary game code needs the flag/stack model from C.37, which is not built.

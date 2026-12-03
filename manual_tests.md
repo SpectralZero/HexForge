@@ -42,16 +42,16 @@ in the middle of a test.
 
 | Test | What it proves | Minutes | Runs after |
 |---|---|---|---|
-| 19.12 | The tool refuses to patch a code site that a Trainer cheat is already using | 15 | 25a |
+| 19.12 | Two code patches on the same site: the second is refused | 10 | practice |
 | 19.18 | A 32-bit game is spotted and the assembler is switched off for it | 5 | none |
 | 21.2 | A Lua code cave keeps the game running while you shoot | 20 | BLOCKED (see blockers) |
 | 21.7 | The Lua undo line puts the game back to normal | 10 | BLOCKED (see blockers) |
 | 22.4 | Switching from Modules to Disasm and Hex works in both directions | 6 | none |
-| 23 | A code detour keeps working while the game runs | 15 | 24a |
-| 24a | A cave script with a move and a jump runs and can be switched off | 12 | 23 |
-| 24b | A cave body that would change flags is refused, and the game is untouched | 12 | 23 |
-| 25a | A cave script works as a Trainer cheat with a tick box | 12 | 24a |
-| 25b | A cave script Trainer cheat works as a standalone .exe | 15 | 25a |
+| 23 | A code detour runs and can be switched off | 12 | practice |
+| 24a | Check writes nothing; only Enable changes the target | 10 | practice |
+| 24b | A cave body that would change flags is refused | 8 | practice |
+| 25a | A cave script works as a Trainer cheat with a tick box | 10 | practice |
+| 25b | A cave script Trainer cheat works as a standalone .exe | 12 | 25a |
 | 26 | A pointer path survives a game restart | 25 | none |
 | 27 | A big scan pages through results and narrows down | 15 | none |
 | 28 | The struct viewer lists fields, follows a pointer, and writes a C++ file | 15 | none |
@@ -59,12 +59,12 @@ in the middle of a test.
 | 29b | A saved pointer cheat works again after a game restart | 15 | 29a |
 | 29c | A pointer cheat can be switched on and off with a function key | 8 | 29b |
 | 30.7 | Moving between Scanner, Disasm and Hex keeps the address you picked | 8 | none |
-| 30-safety | The tool refuses to change processes while a patch is on | 8 | 23 |
+| 30-safety | The tool refuses to change targets while a patch is on | 8 | practice |
 | 31 | A bad patch script is refused and the game is not touched | 8 | none |
 | 32 | Typing an exact number writes exactly that number | 10 | 29b |
 | 33 | Opening and writing inside a protected page does not crash the game | 10 | none |
 | 34 | Auto-Track finds a value with hotkeys while you play | 10 | none |
-| 35 | Make Sig builds a unique wildcard signature | 10 | 23 |
+| 35 | Make Sig builds a unique wildcard signature | 10 | none |
 | 36 | Stick? tells you whether a freeze will work | 8 | 29b |
 | 37 | Diagnose recipe reports a broken saved cheat | 10 | 29a or 35 |
 
@@ -140,11 +140,12 @@ a test that does **not** use Find Writes.
 - **21.2 and 21.7 cannot be run by you.** They need the in-process runtime
   injected into the game and a Lua script written by an engineer. Mark both
   BLOCKED with "needs engineer setup: runtime injection and Lua script".
-- **23, 24a, 24b, 25a, 25b need a game that lets you patch code while it runs.**
-  If your game closes or refuses to run after a code patch, mark those tests
-  BLOCKED with "this game does not allow code patching", not FAIL.
+- **Code tests use the practice target, not your game.** 19.12, 23, 24a, 24b,
+  25a, 25b and 30-safety run against `hexforge_patch_fixture.exe`, which you
+  start by double-clicking it. If that program will not start, mark those tests
+  BLOCKED with "practice target did not start". Do not run them against your game.
 - **Any test needs an offline game you are allowed to modify.** If you do not have
-  one, mark every test that needs the game BLOCKED and only run 19.18.
+  one, mark every game test BLOCKED and run only 19.18 plus the practice-target tests.
 
 ---
 
@@ -157,95 +158,100 @@ a test that does **not** use Find Writes.
 If Current and Value are the same, the cheat is doing nothing yet. That is normal
 before you tick Freeze.
 
+## Practice target for the code tests
+
+Tests 19.12, 23, 24a, 24b, 25a, 25b and 30-safety change **code**. HexForge only
+allows a code patch on one exact shape of function: a tiny function that is just
+`mov eax, <number>` then `ret`. Real games almost never contain that shape, so
+these tests use a **practice target** instead of your game. It is a small program
+that ships next to HexForge and is safe to break.
+
+1. Open the folder where HexForge is installed (the folder with
+   `hexforge_tool.exe`).
+2. Double-click **hexforge_patch_fixture.exe**.
+   Expected: a black window opens and prints:
+
+   ```
+   HexForge practice target
+   PID             : <a number>
+   code site (hex) : <a hexadecimal address>
+   ...
+   site() returns 1  (original)
+   ```
+
+3. Write both numbers down here, because the code tests use them:
+   PID: __________  code site: __________
+4. Leave that black window open. It shows what the practice function returns.
+
+If you close it, or a test kills it, just double-click it again and note the new
+numbers. It is disposable.
+
 ---
 
-# TEST 19.12: Trainer cheat and cave patch on the same code site
+# TEST 19.12: Two code patches on the same site are refused
 
-**Purpose:** Proves the tool refuses to patch a code address that a Trainer cheat
-is already using.
+**Purpose:** Proves the tool refuses to put a second code patch on a site that
+already has one.
 
 **Prerequisites:**
-- The game is running, you are in game, and you can fire a weapon.
-- HexForge is attached to the game.
-- Test 25a is done, so you know how the Trainer tab behaves.
-- You have a piece of code that changes when you fire (test 23 finds one). If you
-  do not, mark this BLOCKED with "no code site found".
+- The practice target is running and you noted its PID and code site.
+- HexForge is attached to the practice target (see the checklist).
 
-**Expected duration:** 15 minutes
+**Expected duration:** 10 minutes
 
 **Steps:**
 
-1. Click the **Scanner** tab.
-   Expected: you see the search row with a **type** box and a **value** box.
+1. Click the **Auto Asm** tab. Click the **script name** box and type
+   `firstpatch`.
+   Expected: the name box reads `firstpatch`.
 
-2. Click the **type** box and choose **int32**.
-   Expected: the box reads **int32**.
+2. Click the big script box and type this, replacing `SITE` with your code site:
 
-3. Click the **value** box, type your current ammo number, then click **First
-   Scan**.
-   Expected: a results table appears with a count of matches above it.
+   ```
+   [ENABLE]
+   alloc(newmem,16,SITE)
+   newmem:
+   mov eax, 7
+   jmp returnhere
+   SITE:
+   jmp newmem
+   returnhere:
+   [DISABLE]
+   ```
 
-4. Fire one shot in game, then come back to HexForge.
-   Expected: the game's ammo number is now one lower.
+   Expected: the text is exactly in the box.
 
-5. In the **value** box, type the new ammo number, open the small box next to
-   **Next Scan** and choose **exact**, then click **Next Scan**.
-   Expected: the count of matches goes down and the table gets shorter.
+3. Click **Check (no writes)**.
+   Expected: the status says **check passed**.
 
-6. Repeat steps 4 and 5 until you have five or fewer results.
-   Expected: a short list of results, and the first one shows your ammo number in
-   the **Current**-style column when you hover it.
+4. Click **Enable (apply)**.
+   Expected: the status says **enabled: firstpatch**.
 
-7. Right-click the first result and click **Browse in Hex**.
-   Expected: the **Hex** tab opens and the address box at the top is filled with a
-   number.
+5. Look at the black practice window.
+   Expected: it prints `site() returns 7  <- changed by HexForge`.
 
-8. Write down the address shown in the Hex tab address box here: __________.
-   Expected: the box contains only letters and numbers 0-9 and A-F.
+6. Click **Clear**, set the name box to `secondpatch`, and type the same script
+   but with `mov eax, 9` instead of `mov eax, 7`.
+   Expected: the name reads `secondpatch` and the body says `mov eax, 9`.
 
-9. Click the **Disasm** tab.
-   Expected: the address box at the top contains the same address you wrote down.
+7. Click **Enable (apply)**.
+   Expected: a red error appears that includes **already patched** and the name
+   **firstpatch**.
 
-10. In the Disasm tab, right-click the first instruction row and click **Make
-    AOB** if it is shown. If it is not shown, click the **Scanner** tab, choose
-    **AOB pattern** in the **search** box, and click **Scan AOB** instead.
-    Expected: either a pattern of hex bytes appears in the Scanner pattern box, or
-    a short list of byte-pattern results appears.
+8. Look at the black practice window.
+   Expected: it still prints `site() returns 7`; the first patch is untouched.
 
-11. Right-click the first Scanner result and click **Add to Trainer**.
-    Expected: the **Trainer** tab now has one row with a name.
+9. In the enabled list at the bottom of Auto Asm, click **Disable** on
+   `firstpatch`.
+   Expected: the enabled list is empty.
 
-12. Click the **Trainer** tab, click the **Name** box of that row, and type
-    `armedtest`.
-    Expected: the row's Name reads `armedtest`.
+10. Look at the black practice window.
+    Expected: it prints `site() returns 1  (original)`.
 
-13. Tick the **Freeze** box on that row.
-    Expected: the box is ticked and the **Current** column changes to **ON**.
+**PASS if:** step 7 was refused and named `firstpatch`, and step 10 shows 1 again.
 
-14. Click the **Auto Asm** tab, click the big script box, and type this exactly,
-    replacing `ADDRESS` with the address you wrote down in step 8:
-
-    ```
-    [ENABLE]
-    alloc(newmem,16,ADDRESS)
-    newmem:
-    nop
-    ADDRESS:
-    nop
-    [DISABLE]
-    ```
-
-    Expected: the text is in the box exactly as typed.
-
-15. Click **Enable (apply)**.
-    Expected: a red error message appears, and the words include
-    **already patched** and the name **armedtest**.
-
-**PASS if:** the error in step 15 names **armedtest** and the game is still
-running.
-
-**FAIL if:** the script is applied without an error, or the error does not name
-**armedtest**, or the game closes.
+**FAIL if:** the second patch is accepted, the error does not name `firstpatch`,
+or the value does not return to 1.
 
 **Record your result here:**
 ```
@@ -259,11 +265,6 @@ Step 7 observed: ___
 Step 8 observed: ___
 Step 9 observed: ___
 Step 10 observed: ___
-Step 11 observed: ___
-Step 12 observed: ___
-Step 13 observed: ___
-Step 14 observed: ___
-Step 15 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
@@ -459,130 +460,32 @@ Notes: ___
 
 ---
 
-# TEST 23: A code detour keeps working while the game runs
+# TEST 23: A code detour runs and can be switched off
 
-**Purpose:** Proves a code cave and jump are installed and the game keeps running
-normally afterwards.
-
-**Prerequisites:**
-- The game is running, you are in game, and you know a number you control (ammo,
-  health or money).
-- HexForge is attached to the game.
-- **Find Writes is not running.** If a watch is active, click **Stop** first.
-- A spare save, or a fresh restart available, in case the game misbehaves.
-
-**Expected duration:** 15 minutes
-
-**Steps:**
-
-1. Click the **Scanner** tab, choose **int32** in the **type** box, type your
-   current ammo number in **value**, and click **First Scan**.
-   Expected: a results table appears with a match count.
-
-2. Fire one shot, then type the new ammo number in **value**, choose **exact** next
-   to **Next Scan**, and click **Next Scan**.
-   Expected: the match count goes down.
-
-3. Repeat step 2 until five or fewer results remain.
-   Expected: a short list of results.
-
-4. Right-click the first result and click **Browse in Hex**.
-   Expected: the **Hex** tab opens with that address in its address box.
-
-5. Write the address here: __________.
-   Expected: the address box shows letters and numbers 0-9 and A-F only.
-
-6. Click the **Disasm** tab, click the Disasm address box, clear it, type the
-   address from step 5, then click **Disassemble**.
-   Expected: instructions appear for that address.
-
-7. Right-click the first instruction and click **Create code cave here (Auto
-   Asm)**.
-   Expected: the **Auto Asm** tab opens and a ready-made script is in the big
-   script box, including the words `alloc` and `jmp`.
-
-8. Click **Check (no writes)**.
-   Expected: the status line reads **check passed** and says nothing was written.
-
-9. Click **Enable (apply)**.
-   Expected: the status line reads **enabled:** followed by a name, and a small
-   message says the script is enabled.
-
-10. Go back to the game and fire ten shots.
-    Expected: the game keeps running and does not close.
-
-11. Return to HexForge and click the **Disasm** tab.
-    Expected: the **Patches** list shows one entry with an address and a
-    description.
-
-12. Find the Auto Asm tab again, look at the bottom of the tab, and click
-    **Disable** on the enabled script row.
-    Expected: the script row disappears from the enabled list and the status says
-    it was disabled.
-
-13. Click the **Disasm** tab.
-    Expected: the **Patches** list is now empty.
-
-14. Go to the game and fire ten more shots.
-    Expected: the game still runs normally.
-
-**PASS if:** the game ran during steps 10 and 14, and the Patches list was empty
-at step 13.
-
-**FAIL if:** the game closes, the script will not disable, or the Patches list
-still shows an entry after step 12.
-
-**Record your result here:**
-```
-Step 1 observed: ___
-Step 2 observed: ___
-Step 3 observed: ___
-Step 4 observed: ___
-Step 5 observed: ___
-Step 6 observed: ___
-Step 7 observed: ___
-Step 8 observed: ___
-Step 9 observed: ___
-Step 10 observed: ___
-Step 11 observed: ___
-Step 12 observed: ___
-Step 13 observed: ___
-Step 14 observed: ___
-Overall: PASS / FAIL / BLOCKED
-Screenshot or log path (if any): ___
-Notes: ___
-```
-
----
-
-# TEST 24a: A cave script with a move and a jump
-
-**Purpose:** Proves the assembler builds a cave with a move and a jump, runs it,
-and switches it off cleanly.
+**Purpose:** Proves a code cave and jump are installed on a real function, the
+target keeps running, and Disable restores it.
 
 **Prerequisites:**
-- Test 23 is done, so you have an address that takes a code patch.
-- HexForge is attached and the game is running.
+- The practice target is running and you noted its code site.
+- HexForge is attached to the practice target (see the checklist).
 
 **Expected duration:** 12 minutes
 
 **Steps:**
 
-1. Click the **Auto Asm** tab and click **Clear**.
-   Expected: the big script box is empty.
+1. Click the **Auto Asm** tab, click the **script name** box, and type
+   `detourtest`.
+   Expected: the name box reads `detourtest`.
 
-2. Write the address from test 23, step 5, here: __________.
-   Expected: a hexadecimal address.
-
-3. Type this script in the big box, replacing `ADDRESS` with that address:
+2. Click the big script box and type this, replacing `SITE` with your code site:
 
    ```
    [ENABLE]
-   alloc(newmem,16,ADDRESS)
+   alloc(newmem,16,SITE)
    newmem:
-   mov eax,1
+   mov eax, 7
    jmp returnhere
-   ADDRESS:
+   SITE:
    jmp newmem
    returnhere:
    [DISABLE]
@@ -590,29 +493,30 @@ and switches it off cleanly.
 
    Expected: the text is exactly in the box.
 
-4. Click **Check (no writes)**.
-   Expected: the status line says **check passed**.
+3. Click **Check (no writes)**.
+   Expected: the status says **check passed**.
 
-5. Click **Enable (apply)**.
-   Expected: the status says **enabled:** and the script appears in the enabled
-   list.
+4. Click **Enable (apply)**.
+   Expected: the status says **enabled: detourtest**.
 
-6. Click the **Disasm** tab.
-   Expected: **Patches** lists one entry.
+5. Look at the black practice window.
+   Expected: it prints `site() returns 7  <- changed by HexForge`.
 
-7. Go to the game and press the key or action that uses that code ten times.
-   Expected: the game keeps running.
+6. Wait about two seconds and look again.
+   Expected: it keeps printing `site() returns 7`; the practice target is still
+   running and does not close.
 
-8. Click the **Auto Asm** tab and click **Disable** on that script.
-   Expected: the status says disabled and the enabled list is empty.
+7. In the enabled list at the bottom, click **Disable** on `detourtest`.
+   Expected: the enabled list is empty and the status says it was disabled.
 
-9. Click the **Disasm** tab.
-   Expected: **Patches** is empty.
+8. Look at the black practice window.
+   Expected: it prints `site() returns 1  (original)`.
 
-**PASS if:** Check passed, Enable worked, the game ran, and Disable left no patch.
+**PASS if:** the value showed 7 while enabled, the target kept running, and it
+returned to 1 after Disable.
 
-**FAIL if:** Check reports an error on this exact script, the game closes, or
-Disable leaves an entry.
+**FAIL if:** the value never changes, the practice target closes, or it does not
+return to 1.
 
 **Record your result here:**
 ```
@@ -624,7 +528,66 @@ Step 5 observed: ___
 Step 6 observed: ___
 Step 7 observed: ___
 Step 8 observed: ___
-Step 9 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 24a: Check writes nothing; only Enable changes the target
+
+**Purpose:** Proves the dry run (Check) validates the script without changing the
+practice target, and that Enable is what actually applies it.
+
+**Prerequisites:**
+- The practice target is running and you noted its code site.
+- HexForge is attached to the practice target.
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Click the **Auto Asm** tab and type the same `detourtest` script from test 23
+   into the big box (or leave it there if you just finished test 23).
+   Expected: the box holds a script with `alloc` and `jmp`.
+
+2. Look at the black practice window before checking.
+   Expected: it prints `site() returns 1  (original)`.
+
+3. Click **Check (no writes)**.
+   Expected: the status says **check passed**.
+
+4. Look at the black practice window again.
+   Expected: it still prints `site() returns 1`; Check changed nothing.
+
+5. Click **Enable (apply)**.
+   Expected: the status says **enabled:**.
+
+6. Look at the black practice window.
+   Expected: it now prints `site() returns 7`.
+
+7. Click **Disable** on the script row.
+   Expected: the enabled list is empty.
+
+8. Look at the black practice window.
+   Expected: it prints `site() returns 1` again.
+
+**PASS if:** the value stayed 1 after Check, became 7 after Enable, and returned
+to 1 after Disable.
+
+**FAIL if:** Check changes the value, or Enable/Disable do not change it.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
+Step 8 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
@@ -634,32 +597,29 @@ Notes: ___
 
 # TEST 24b: A cave body that would change flags is refused
 
-**Purpose:** Proves the tool refuses a code cave that could change the game's
-flags, because that could break code running at the same time.
+**Purpose:** Proves the tool refuses a code cave that could change the flags of
+code running at the same time.
 
 **Prerequisites:**
-- Test 23 is done.
-- HexForge is attached and the game is running.
+- The practice target is running and you noted its code site.
+- HexForge is attached to the practice target.
 
-**Expected duration:** 12 minutes
+**Expected duration:** 8 minutes
 
 **Steps:**
 
 1. Click the **Auto Asm** tab and click **Clear**.
    Expected: the script box is empty.
 
-2. Write the address from test 23, step 5, here: __________.
-   Expected: a hexadecimal address.
-
-3. Type this script, replacing `ADDRESS` with that address:
+2. Type this, replacing `SITE` with your code site:
 
    ```
    [ENABLE]
-   alloc(newmem,16,ADDRESS)
+   alloc(newmem,16,SITE)
    newmem:
-   add eax,1
+   add eax, 1
    jmp returnhere
-   ADDRESS:
+   SITE:
    jmp newmem
    returnhere:
    [DISABLE]
@@ -667,23 +627,20 @@ flags, because that could break code running at the same time.
 
    Expected: the text is exactly in the box.
 
-4. Click **Check (no writes)**.
-   Expected: a red error appears, and the words include **leaf body**.
+3. Click **Check (no writes)**.
+   Expected: a red error appears and includes the words **leaf body**.
 
-5. Click **Enable (apply)**.
-   Expected: the same red error appears, and the status does **not** say enabled.
+4. Click **Enable (apply)**.
+   Expected: the same red error appears and the status does not say enabled.
 
-6. Click the **Disasm** tab.
-   Expected: the **Patches** list is empty.
+5. Look at the black practice window.
+   Expected: it still prints `site() returns 1`; nothing was patched.
 
-7. Go to the game and trigger that code ten times.
-   Expected: the game runs normally, exactly as before.
+**PASS if:** steps 3 and 4 were refused with the leaf-body message and the value
+stayed 1.
 
-**PASS if:** steps 4 and 5 were both refused with the leaf-body message, and the
-game ran normally.
-
-**FAIL if:** the script is applied, the Patches list gains an entry, or the game
-misbehaves.
+**FAIL if:** the script is applied, the value changes, or the practice target
+closes.
 
 **Record your result here:**
 ```
@@ -692,8 +649,6 @@ Step 2 observed: ___
 Step 3 observed: ___
 Step 4 observed: ___
 Step 5 observed: ___
-Step 6 observed: ___
-Step 7 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
@@ -707,44 +662,42 @@ Notes: ___
 and off with its tick box.
 
 **Prerequisites:**
-- Test 24a is done.
-- HexForge is attached and the game is running.
-- The 24a script is still in the Auto Asm box.
+- The practice target is running and you noted its code site.
+- HexForge is attached to the practice target.
 
-**Expected duration:** 12 minutes
+**Expected duration:** 10 minutes
 
 **Steps:**
 
-1. Click the **Auto Asm** tab and click the **script name** box at the top.
-   Expected: you can type in it.
+1. Click the **Auto Asm** tab, set the name box to `cavetest`, and type the
+   `detourtest` script from test 23 (`mov eax, 7`) into the big box.
+   Expected: the name reads `cavetest` and the script is in the box.
 
-2. Type `cavetest`.
-   Expected: the name box reads `cavetest`.
+2. Click **Add to Trainer**.
+   Expected: a message says the script was added, and `cavetest` appears as a new
+   Trainer row.
 
-3. Click **Add to Trainer**.
-   Expected: a message says the script was added to the Trainer, and `cavetest`
-   appears as a new Trainer row.
+3. Click the **Trainer** tab.
+   Expected: the `cavetest` row has **script** in the **Type** column and **off**
+   in the **Current** column.
 
-4. Click the **Trainer** tab.
-   Expected: the row named `cavetest` has **script** in the **Type** column and
-   **off** in the **Current** column.
-
-5. Tick the **Freeze** box on the `cavetest` row.
+4. Tick the **Freeze** box on the `cavetest` row.
    Expected: the box is ticked and **Current** changes to **ON**.
 
-6. Go to the game and trigger that code ten times.
-   Expected: the game keeps running.
+5. Look at the black practice window.
+   Expected: it prints `site() returns 7`.
 
-7. Return and untick the **Freeze** box on the `cavetest` row.
+6. Untick the **Freeze** box on the `cavetest` row.
    Expected: the box is clear and **Current** changes back to **off**.
 
-8. Go to the game and trigger the code ten more times.
-   Expected: the game still runs normally.
+7. Look at the black practice window.
+   Expected: it prints `site() returns 1` again.
 
-**PASS if:** the row shows ON when ticked and off when unticked, with the game
-alive throughout.
+**PASS if:** the row shows ON when ticked and off when unticked, and the practice
+value follows.
 
-**FAIL if:** the tick box does nothing, the state sticks at ON, or the game closes.
+**FAIL if:** the tick box does nothing, the state sticks at ON, or the practice
+target closes.
 
 **Record your result here:**
 ```
@@ -755,7 +708,6 @@ Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
 Step 7 observed: ___
-Step 8 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
@@ -770,49 +722,52 @@ cave cheat.
 
 **Prerequisites:**
 - Test 25a is done, so the Trainer has the `cavetest` row.
-- HexForge is attached and the game is running.
-- You know where your Trainer file is saved (the **file** box on the Trainer tab
-  shows the name; default is `cheats.hexforge`).
+- The practice target is still running.
+- HexForge is attached to the practice target.
 
-**Expected duration:** 15 minutes
+**Expected duration:** 12 minutes
 
 **Steps:**
 
 1. Click the **Trainer** tab and click **Save**.
    Expected: a message says the Trainer was saved.
 
-2. Write the title box text here: __________.
-   Expected: the **title** box is not empty.
+2. Click **Export Trainer (.exe)**.
+   Expected: a save dialog appears.
 
-3. Click **Export Trainer (.exe)**.
-   Expected: a save dialog appears asking where to save.
+3. Choose your Desktop and click **Save**.
+   Expected: a message shows the saved .exe path.
 
-4. Choose your Desktop and click **Save**.
-   Expected: a message appears with the full path of the saved .exe and the words
-   "exported" or "saved".
+4. Write the full path here: __________.
+   Expected: a path ending in `.exe`.
 
-5. Write the full path here: __________.
-   Expected: the path ends in `.exe`.
-
-6. Untick every **Freeze** box in the Trainer and click **All OFF**.
+5. Click **All OFF** so nothing is enabled in HexForge.
    Expected: every row shows **off**.
 
-7. Close HexForge.
-   Expected: the HexForge window closes and the game keeps running.
+6. Close HexForge.
+   Expected: the HexForge window closes; the practice window stays open.
 
-8. Open the folder from step 4 and double-click the exported .exe.
-   Expected: a small HexForge Trainer window opens with a **cavetest** row.
+7. Open the folder from step 3 and double-click the exported .exe.
+   Expected: a small trainer window opens with a `cavetest` row.
 
-9. In that window, attach to the game if it asks, then tick the **cavetest** box.
+8. In that window, if it asks you to choose a game, choose
+   **hexforge_patch_fixture.exe**.
+   Expected: the trainer attaches and the `cavetest` row becomes available.
+
+9. Tick the `cavetest` box in the trainer window.
    Expected: the box ticks and the row shows ON.
 
-10. Go to the game and trigger that code ten times.
-    Expected: the game keeps running.
+10. Look at the black practice window.
+    Expected: it prints `site() returns 7`.
 
-**PASS if:** the exported .exe opens, shows `cavetest`, and the game survives it
-being ticked.
+11. Untick the `cavetest` box.
+    Expected: the row shows off and the practice window returns to
+    `site() returns 1`.
 
-**FAIL if:** the .exe does not open, has no `cavetest` row, or the game closes.
+**PASS if:** the exported program opened, attached, and toggled the cheat.
+
+**FAIL if:** the .exe does not open, has no `cavetest` row, or cannot attach to
+the practice target.
 
 **Record your result here:**
 ```
@@ -826,6 +781,7 @@ Step 7 observed: ___
 Step 8 observed: ___
 Step 9 observed: ___
 Step 10 observed: ___
+Step 11 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
@@ -1317,48 +1273,46 @@ Notes: ___
 
 ---
 
-# TEST 30-safety: The tool refuses to switch games while a patch is on
+# TEST 30-safety: The tool refuses to switch targets while a patch is on
 
-**Purpose:** Proves the tool will not let you walk away from a patched game and
-attach to a different program, which could leave the game patched with nobody
-watching.
+**Purpose:** Proves the tool will not let you leave a patched target and attach to
+a different process, which would leave the patch running with nobody watching.
 
 **Prerequisites:**
-- Test 23 is done, so you know how to enable a code cave.
-- The game is running and attached.
-- A second program is running (for example Notepad).
+- The practice target is running and you noted its code site.
+- HexForge is attached to the practice target.
+- A second program is running, for example Notepad.
 
 **Expected duration:** 8 minutes
 
 **Steps:**
 
-1. Click the **Auto Asm** tab and click **Enable (apply)** on the script from
-   test 23.
-   Expected: the status says enabled.
+1. Click the **Auto Asm** tab and **Enable (apply)** the `detourtest` script.
+   Expected: the status says **enabled:**.
 
-2. Click the second program in the process list on the left and click it once.
-   Expected: the second program is highlighted in the list.
+2. In the process list on the left, click **Notepad** once.
+   Expected: Notepad is highlighted in the list.
 
 3. Click **Attach**.
-   Expected: an error message appears, and the words include "disable" and
-   "before switching".
+   Expected: an error appears and the words include **disable** and **before
+   switching**.
 
 4. Click the **Disasm** tab.
-   Expected: the **Patches** list still shows the game's patch, so you are still
-   attached to the game.
+   Expected: the tool is still attached to the practice target (its name is at
+   the top), and the patch is still listed.
 
 5. Click the **Auto Asm** tab and click **Disable** on the script.
    Expected: the enabled list is empty.
 
-6. Click the second program in the list and click **Attach**.
-   Expected: the top of the window now shows the second program's name.
+6. Click Notepad in the process list and click **Attach**.
+   Expected: the top of the window now shows Notepad.
 
-7. Click the game in the list and click **Attach**.
-   Expected: the top shows the game's name again.
+7. Click the practice target in the process list and click **Attach**.
+   Expected: the top shows the practice target again.
 
-**PASS if:** step 3 is refused while patched, and step 6 succeeds after Disable.
+**PASS if:** step 3 is refused while patched and step 6 succeeds after Disable.
 
-**FAIL if:** the tool switches programs while patched, or refuses after Disable.
+**FAIL if:** the tool switches targets while patched, or refuses after Disable.
 
 **Record your result here:**
 ```
@@ -1669,16 +1623,19 @@ Notes: ___
 inside it, so it survives the game being rebuilt.
 
 **Prerequisites:**
-- Test 23 is done, so you know how to reach a code instruction from Find Writes.
-- HexForge is attached and the game is running.
-- You can fire the weapon once so Find Writes records a hit.
+- HexForge is attached to your game, and you can fire the weapon once.
+- You have a value address to watch: do test 27 steps 1-2 to find your ammo
+  number, then right-click the result and click **Copy address**.
+- **Find Writes is opt-in and can close your game.** The tab shows a warning and
+  asks you to tick a box before Start watching works. Read it. Only use this on a
+  game you can restart.
 
-**Expected duration:** 10 minutes
+**Expected duration:** 12 minutes
 
 **Steps:**
 
-1. Click the **Find Writes** tab and follow the steps from test 23 to start a
-   watch on your ammo address, then fire one shot.
+1. Click the **Find Writes** tab, paste your address into the address box, tick
+   the risk box, and click **Start watching**.
    Expected: the hits table has at least one row.
 
 2. Look at the buttons on the first hit row.
