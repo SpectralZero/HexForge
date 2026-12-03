@@ -315,6 +315,20 @@ add_executable(hexforge_32bit_probe
 target_include_directories(hexforge_32bit_probe PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(hexforge_32bit_probe PRIVATE Zydis::Zydis advapi32)
 
+# Proves Target::write_code against a live child under thread churn.
+add_executable(hexforge_code_write_probe
+    tests/probe_code_write.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    src/mem/umf_asm.c
+    tool/autoasm.cpp
+    tool/patch_admission.cpp
+    tool/leaf_cave.cpp
+)
+target_include_directories(hexforge_code_write_probe PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(hexforge_code_write_probe PRIVATE Zydis::Zydis advapi32)
+add_dependencies(hexforge_code_write_probe hexforge_patch_fixture)
+
 # Deterministic ownership failures run independently of real process fixtures.
 add_executable(hexforge_controller_test
     tests/test_debug_controller.cpp
@@ -332,6 +346,7 @@ add_executable(hexforge_debugger_native_test
 )
 target_compile_definitions(hexforge_debugger_native_test PRIVATE HX_NATIVE_DEBUGGER_TEST_MAIN)
 target_include_directories(hexforge_debugger_native_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(hexforge_debugger_native_test PRIVATE Zydis::Zydis)
 target_link_libraries(hexforge_debugger_native_test PRIVATE advapi32)
 add_dependencies(hexforge_debugger_native_test hexforge_patch_fixture)
 

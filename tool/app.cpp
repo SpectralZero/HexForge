@@ -443,8 +443,10 @@ struct App {
     uintptr_t disasmLast = 0;                            // last address disassembled
 
     // code patches (for revert)
-    struct Patch { uintptr_t addr; std::vector<uint8_t> orig; std::string desc; };
+    struct Patch { uintptr_t addr; std::vector<uint8_t> orig; std::string desc;
+                   std::vector<uint32_t> boundaries; uintptr_t cave = 0; };
     std::vector<Patch> patches;
+
 
     // auto assembler (code caves)
     // auto assembler (code caves). 64 KB: a real multi-hook script with pushad
@@ -2169,19 +2171,38 @@ static std::vector<hx::ActiveScript> code_patch_owners(const App& app) {
     return busy;
 }
 
-// Write a patch, saving original bytes for one-click revert.
-static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& bytes, const std::string& desc) {
+// Thread-stopped write where the target supports it.
+//
+// A raw WriteProcessMemory can be observed by a thread executing the bytes being
+// replaced and kill the game. write_code suspends the target's threads, proves
+// none is parked mid-instruction, writes, and resumes. Models without thread
+// control fall back to the ordinary write, which is how the tests drive this.
+static bool safe_code_write(App& app, uintptr_t addr, const std::vector<uint8_t>& bytes,
+                            const std::vector<uint32_t>& boundaries, std::string& error) {
+    if (app.target.can_write_code())
+        return app.target.write_code(addr, bytes.data(), bytes.size(), boundaries, &error);
+    error.clear();
+    return app.target.write(addr, bytes.data(), bytes.size());
+}
+
+// Write a patch, saving original bytes for one-click revert. `boundaries` lists
+// the offsets inside the range where a suspended thread may sit and still be
+// safe: the start of every whole instruction being replaced.
+static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& bytes,
+                        const std::string& desc,
+                        const std::vector<uint32_t>& boundaries = std::vector<uint32_t>{0}) {
     std::vector<hx::ActiveScript> busy = code_patch_owners(app);
     std::string conflict = hx::patch_conflict(addr, bytes.size(), busy);
     if (!conflict.empty()) { app.addlog("patch refused: " + conflict); return; }
     std::vector<uint8_t> orig(bytes.size());
     if (!app.target.read(addr, orig.data(), orig.size())) { app.addlog("patch: read failed"); return; }
-    app.patches.push_back({addr, orig, desc});
-    if (!app.target.write(addr, bytes.data(), bytes.size())) {
-        if (app.target.write(addr, orig.data(), orig.size())) app.patches.pop_back();
-        app.addlog("patch: write failed; any incomplete rollback remains in the patch list");
+    std::string error;
+    if (!safe_code_write(app, addr, bytes, boundaries, error)) {
+        app.addlog("patch refused: " + (error.empty() ? std::string("the write failed") : error));
+        app.toast("patch refused - see Log");
         return;
     }
+    app.patches.push_back({addr, orig, desc, boundaries});
     app.toast(desc);
     app.addlog("patched " + desc);
 }
@@ -2189,12 +2210,48 @@ static void apply_patch(App& app, uintptr_t addr, const std::vector<uint8_t>& by
 static void revert_patch(App& app, size_t idx) {
     if (idx >= app.patches.size()) return;
     auto& p = app.patches[idx];
-    if (!app.target.write(p.addr, p.orig.data(), p.orig.size())) {
-        app.addlog("revert failed; patch retained for retry: " + p.desc);
+    std::string error;
+    if (p.cave) {
+        // A detour: restore the entry through the same thread-stopped path the
+        // installer used, then retire the cave it owns.
+        hx::DetourResult detour;
+        detour.ok = true;
+        detour.site = p.addr;
+        detour.total = p.orig.size();
+        detour.original = p.orig;
+        detour.boundaries = p.boundaries;
+        detour.cave = p.cave;
+        if (!hx::revert_detour(app.target, detour, &error)) {
+            app.addlog("revert failed; patch retained for retry: " + p.desc +
+                       (error.empty() ? "" : " - " + error));
+            return;
+        }
+    } else if (!safe_code_write(app, p.addr, p.orig, p.boundaries, error)) {
+        app.addlog("revert failed; patch retained for retry: " + p.desc +
+                   (error.empty() ? "" : " - " + error));
         return;
     }
     app.addlog("reverted " + p.desc);
     app.patches.erase(app.patches.begin() + idx);
+}
+
+// UI wrapper: install the verified detour through the shared implementation in
+// autoasm (so the probe and the tests exercise the exact product path), record
+// it in the patch list, and report the outcome.
+static bool install_auto_detour(App& app, uintptr_t site) {
+    auto detour = hx::install_detour(app.target, site);
+    if (!detour.ok) {
+        app.addlog("detour refused: " + detour.error);
+        app.toast("detour refused - see Log");
+        return false;
+    }
+    char desc[96];
+    snprintf(desc, sizeof(desc), "detour %016llX (%zu bytes -> cave %llX)",
+             (unsigned long long)site, detour.total, (unsigned long long)detour.cave);
+    app.patches.push_back({site, detour.original, desc, detour.boundaries, detour.cave});
+    app.toast(desc);
+    app.addlog("installed " + std::string(desc));
+    return true;
 }
 
 // Decode ~48 instructions at `a`, capturing per-line address, length, and the
@@ -2602,46 +2659,30 @@ static void drawDisasm(App& app) {
                 snprintf(d, sizeof(d), "NOP %016llX (%d)", (unsigned long long)ia, ilen);
                 apply_patch(app, ia, nops, d);
             }
-            if (ImGui::MenuItem("Create code cave here (Auto Asm)")) {
-                // The detour needs 5 bytes: grow the patch region over the
-                // following instructions until it is at least that long.
+            if (ImGui::MenuItem("Install detour (patch this code)")) {
+                install_auto_detour(app, ia);
+            }
+            if (ImGui::MenuItem("Copy cave script (advanced)")) {
+                // The script publisher only admits one exact leaf body, so this is
+                // offered as an editable template, not a one-click apply.
                 int total = ilen;
                 for (size_t k = i + 1; total < 5 && k < app.disasmMeta.size(); ++k)
                     total += app.disasmMeta[k].second;
                 std::vector<uint8_t> ob((size_t)total);
                 if (total > 0 && app.target.read(ia, ob.data(), ob.size())) {
-                    // prefer a "module.exe"+offset site so the script survives ASLR
                     std::string mexpr = addr_to_module(app, ia);
                     std::string site;
                     size_t plus = mexpr.find('+');
                     if (!mexpr.empty() && plus != std::string::npos)
                         site = "\"" + mexpr.substr(0, plus) + "\"+" + mexpr.substr(plus + 1);
-
-                    // Relative branches must be rewritten before they can run
-                    // from the cave; RIP-relative operands get flagged.
                     int reloc = 0, unsafe = 0;
                     std::string body = relocate_block(ia, ob.data(), total, reloc, unsafe, &app.modules);
-
                     std::string tpl = hx::asm_cave_template(ia, total, body, site);
                     char name[64];
                     snprintf(name, sizeof(name), "cave %llX", (unsigned long long)ia);
                     if (import_aa_editor(app, tpl, name)) {
                         app.pendingTab = "Auto Asm";
-                        char msg[160];
-                        if (unsafe)
-                            snprintf(msg, sizeof(msg),
-                                     "cave script generated - %d instruction(s) need your attention", unsafe);
-                        else if (reloc)
-                            snprintf(msg, sizeof(msg),
-                                     "cave script generated (%d relative branch%s relocated)",
-                                     reloc, reloc == 1 ? "" : "es");
-                        else
-                            snprintf(msg, sizeof(msg), "code-cave script generated");
-                        app.toast(msg);
-                        app.addlog(std::string("auto-asm template built for ") +
-                                   (mexpr.empty() ? std::string("0x") + [&] { char b[20]; snprintf(b, 20, "%llX", (unsigned long long)ia); return std::string(b); }() : mexpr) +
-                                   " (" + std::to_string(total) + " bytes, " + std::to_string(reloc) +
-                                   " relocated, " + std::to_string(unsafe) + " flagged)");
+                        app.toast("cave script copied for editing");
                     }
                 } else {
                     app.addlog("code cave: could not read the instruction bytes");

@@ -2490,3 +2490,87 @@ minutes of test time, ~4 h 50 with setup). No fixture is mentioned anywhere in t
 script any more; the `hexforge_patch_fixture` practice mode stays in the tree
 because the automated native test still uses the mapping-name mode, but the manual
 script does not.
+
+---
+
+## C.43 Real code patching: thread-stopped writes and a verified detour
+
+Two real weaknesses remained for a live game: Disasm patches wrote bytes with no
+thread stop, and caves only worked on a 6-byte leaf. Both are addressed.
+
+### 1. `Target::write_code` — thread-stopped executable writes
+
+A raw `WriteProcessMemory` can be observed by a thread executing the bytes being
+replaced, which is how a patch occasionally kills a game. `write_code`:
+
+1. enumerates the target's threads (`TargetOps::enumerate_threads`),
+2. suspends each one (skipping threads already gone; refusing if a live thread
+   cannot be suspended),
+3. re-enumerates and retries a bounded number of times until the set is stable
+   (a new thread must not slip in while we write),
+4. reads each suspended thread's context and refuses if a RIP is strictly inside
+   the range and not on a supplied instruction boundary — a thread parked at the
+   start of a replaced instruction is safe, one parked mid-instruction is not,
+5. performs the ordinary journaled write (which restores protection and flushes
+   the instruction cache), and
+6. resumes exactly the threads it suspended, on every path including failure.
+
+No lock is held across the suspend. The Disasm **NOP this instruction** and
+**revert** paths now use it; models without thread control fall back to a plain
+write, which keeps the existing fake-table tests meaningful.
+
+Proven by `tests/probe_code_write.cpp` -> `hexforge_code_write_probe` against a
+real child process running four threads plus churn:
+
+```
+thread control   : available
+cycles applied   : 20 / 20
+site restored    : yes
+bad results      : 0 (must be 0)
+modified calls   : 30,351,515 (proves the patch ran)
+code-write verdict: PASS
+```
+
+### 2. `hx::install_detour` — a verified detour that works on real code
+
+The script publisher only admits one exact leaf body because a script can write
+instructions that clobber flags or the stack. The detour path is different: it
+copies the ORIGINAL instructions verbatim into a nearby cave and jumps back, so
+the CPU executes exactly the instructions it would have. It is safe by
+construction, and it is refused when moving the code would change meaning:
+
+- a relative branch or call (its target would change),
+- a RIP-relative memory operand (its data would change),
+- fewer than 5 bytes of whole instructions.
+
+The entry patch goes through `write_code`; the cave is an owned `ExecAllocation`;
+`revert_detour` restores the exact original bytes through `write_code` and then
+retires the cave.
+
+Proven in the same probe:
+
+```
+detour install   : OK
+entry            : E9 1B D8 00 00 C3   (jmp cave)
+executions       : 1,456,995 in 50 ms through the cave
+bad during       : 0
+revert           : OK
+restored         : yes
+```
+
+### What this does and does not give you
+
+- **NOP this instruction** is now a real, thread-safe cheat: it stops one
+  instruction (the classic ammo/health decrement) without the mid-instruction
+  crash window.
+- **Install detour** is a safe base: it relocates real instructions into a cave
+  without changing behaviour, with exact undo. Editing the cave to add logic is
+  still the restricted script path, because deciding whether arbitrary bytes are
+  flag/stack safe needs the model described in C.37.
+- The product no longer has an unsafe raw-executable-write path on a live target:
+  Disasm writes, detour entry writes and their reverts all stop threads first.
+
+### Gates
+
+Data 2211/0, native 872/0, code-write probe PASS (20 write cycles + detour),
+32-bit probe PASS, full Debug build clean.

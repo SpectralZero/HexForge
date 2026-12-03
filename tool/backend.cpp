@@ -746,6 +746,41 @@ TargetOps TargetOps::win32() {
         return VirtualFreeEx(h, a, n, kind);
     };
     ops.is_wow64 = [](void*, HANDLE h, BOOL* wow) noexcept { return IsWow64Process(h, wow); };
+    ops.enumerate_threads = [](void*, DWORD pid, std::vector<DWORD>& tids) {
+        tids.clear();
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return false;
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        bool ok = true;
+        SetLastError(ERROR_SUCCESS);
+        BOOL more = Thread32First(snapshot, &entry);
+        if (!more && GetLastError() != ERROR_NO_MORE_FILES) ok = false;
+        try {
+            while (more) {
+                if (entry.dwSize >= offsetof(THREADENTRY32, th32OwnerProcessID) + sizeof(entry.th32OwnerProcessID) &&
+                    entry.th32OwnerProcessID == pid)
+                    tids.push_back(entry.th32ThreadID);
+                entry.dwSize = sizeof(entry);
+                SetLastError(ERROR_SUCCESS);
+                more = Thread32Next(snapshot, &entry);
+                if (!more && GetLastError() != ERROR_NO_MORE_FILES) { ok = false; break; }
+            }
+        } catch (...) {
+            ok = false;
+        }
+        CloseHandle(snapshot);
+        return ok;
+    };
+    ops.open_thread = [](void*, DWORD tid) noexcept -> HANDLE {
+        return OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
+                              THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                          FALSE, tid);
+    };
+    ops.suspend_thread = [](void*, HANDLE h) noexcept { return SuspendThread(h); };
+    ops.resume_thread = [](void*, HANDLE h) noexcept { return ResumeThread(h); };
+    ops.get_thread_context = [](void*, HANDLE h, CONTEXT* c) noexcept { return GetThreadContext(h, c); };
+    ops.thread_exit_code = [](void*, HANDLE h, DWORD* code) noexcept { return GetExitCodeThread(h, code); };
     ops.debugger = std::make_shared<const DebugOps>(DebugOps::win32());
     ops.enumerate_modules_checked = native_modules_checked;
     ops.enumerate_modules = [](void* context, HANDLE process, DWORD pid) {
@@ -1747,6 +1782,153 @@ bool Target::write(uintptr_t addr, const void* in, size_t n) const {
 
 bool Target::write_data(uintptr_t addr, const void* in, size_t n) const {
     return TargetSessionPin(session_lease()).write(addr, in, n, false);
+}
+
+bool Target::can_write_code() const noexcept {
+    auto s = session_lease();
+    return s && s->ops->enumerate_threads && s->ops->open_thread && s->ops->suspend_thread &&
+           s->ops->resume_thread && s->ops->get_thread_context;
+}
+
+// Thread-stopped executable write.
+//
+// A raw WriteProcessMemory can be observed by a thread that is executing the
+// bytes being replaced: the CPU may fetch a partially updated instruction and
+// fault, killing the game. This suspends every other thread, proves none is
+// parked inside the range unless it is exactly on a boundary we are replacing
+// whole instructions at, performs the ordinary journaled write, and resumes.
+//
+// Ordering rules kept from the rest of the backend: no lock is held while the
+// target is suspended (a suspended thread cannot hold our locks, but holding
+// ours across a potentially long suspend is still wrong), and every thread we
+// suspend is resumed exactly once even on failure.
+bool Target::write_code(uintptr_t addr, const void* in, size_t n,
+                        const std::vector<uint32_t>& instructionOffsets,
+                        std::string* error) const {
+    auto lease = session_lease();
+    if (!lease) { if (error) *error = "attach to a target before patching code"; return false; }
+    auto& s = *lease;
+    if (!n) { if (error) *error = "empty code patch"; return false; }
+    if (!can_write_code()) {
+        if (error) *error = "this target model has no thread control, so a safe code patch is unavailable";
+        return false;
+    }
+
+    struct Held {
+        HANDLE handle = nullptr;
+        DWORD tid = 0;
+    };
+    std::vector<Held> held;
+    held.reserve(256);
+
+    auto release_all = [&]() noexcept {
+        for (auto& h : held) {
+            if (!h.handle) continue;
+            s.ops->resume_thread(s.ops->context.get(), h.handle);
+            s.ops->close_handle(s.ops->context.get(), h.handle);
+            h.handle = nullptr;
+        }
+        held.clear();
+    };
+
+    // A thread set can change while we suspend it. Retry a bounded number of
+    // times; a stable pass means every thread we suspended is still every live
+    // thread.
+    constexpr int kStableAttempts = 4;
+    for (int attempt = 0; attempt < kStableAttempts; ++attempt) {
+        std::vector<DWORD> tids;
+        if (!s.ops->enumerate_threads(s.ops->context.get(), s.pid, tids)) {
+            if (error) *error = "could not enumerate the target's threads";
+            release_all();
+            return false;
+        }
+
+        held.clear();
+        bool suspendedAll = true;
+        for (DWORD tid : tids) {
+            if (tid == GetCurrentThreadId()) continue;
+            HANDLE thread = s.ops->open_thread(s.ops->context.get(), tid);
+            if (!thread) {
+                // ERROR_INVALID_PARAMETER means the thread is gone between the
+                // snapshot and the open, which is benign.
+                if (s.ops->last_error(s.ops->context.get()) == ERROR_INVALID_PARAMETER) continue;
+                suspendedAll = false;
+                break;
+            }
+            if (s.ops->suspend_thread(s.ops->context.get(), thread) == (DWORD)-1) {
+                DWORD code = STILL_ACTIVE;
+                const bool dead = s.ops->thread_exit_code && s.ops->thread_exit_code(s.ops->context.get(), thread, &code) &&
+                                  code != STILL_ACTIVE;
+                s.ops->close_handle(s.ops->context.get(), thread);
+                if (dead) continue;      // exited under us; cannot execute anything
+                suspendedAll = false;
+                break;
+            }
+            held.push_back({thread, tid});
+        }
+        if (!suspendedAll) {
+            release_all();
+            if (error) *error = "a live thread could not be suspended; no bytes were written";
+            return false;
+        }
+
+        // Re-enumerate: if the set grew, a new thread could run through the patch.
+        std::vector<DWORD> after;
+        if (!s.ops->enumerate_threads(s.ops->context.get(), s.pid, after)) {
+            release_all();
+            if (error) *error = "could not re-enumerate threads; no bytes were written";
+            return false;
+        }
+        bool stable = true;
+        for (DWORD tid : after) {
+            if (tid == GetCurrentThreadId()) continue;
+            const bool have = std::any_of(held.begin(), held.end(),
+                                          [tid](const Held& h) { return h.tid == tid; });
+            if (!have) { stable = false; break; }
+        }
+        if (!stable) {
+            release_all();
+            continue;                    // churn; try again
+        }
+
+        // Prove no suspended thread is inside the range at an unsafe offset.
+        for (auto& h : held) {
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_CONTROL;
+            if (!s.ops->get_thread_context(s.ops->context.get(), h.handle, &context)) {
+                release_all();
+                if (error) *error = "could not read a suspended thread's context; no bytes were written";
+                return false;
+            }
+            const uintptr_t rip = static_cast<uintptr_t>(context.Rip);
+            if (rip < addr || rip >= addr + n) continue;
+            const uint32_t offset = static_cast<uint32_t>(rip - addr);
+            const bool boundary = std::find(instructionOffsets.begin(), instructionOffsets.end(), offset) !=
+                                  instructionOffsets.end();
+            if (!boundary) {
+                release_all();
+                if (error)
+                    *error = "a thread is executing inside the bytes being replaced (offset +" +
+                             std::to_string(offset) + "); no bytes were written";
+                return false;
+            }
+            // On a boundary it will execute the new bytes from their start, which
+            // is safe: whole instructions were replaced.
+        }
+
+        // Write while everything else is stopped. Target::write takes its own
+        // locks, so none are held here.
+        const bool ok = Target::write(addr, in, n);
+        release_all();
+        if (!ok && error) {
+            *error = "the write failed; the original bytes were restored";
+        }
+        return ok;
+    }
+
+    release_all();
+    if (error) *error = "the target's thread set did not stabilise; no bytes were written";
+    return false;
 }
 
 bool TargetSessionPin::write(uintptr_t addr, const void* in, size_t n, bool allowExecutable) const {

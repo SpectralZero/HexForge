@@ -105,4 +105,31 @@ bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, 
 std::string asm_cave_template(uintptr_t addr, int len, const std::string& origLines,
                               const std::string& site);
 
+// ── verified auto-detour ─────────────────────────────────────────────────────
+// Copies the ORIGINAL instructions at `site` verbatim into a nearby cave and
+// jumps back. The machine then executes exactly the instructions it would have,
+// so flags and stack are preserved by construction. Only position-independent
+// instructions are allowed: a RIP-relative operand or a relative branch/call
+// would address something different from a new location, so the site is refused
+// rather than mis-relocated.
+//
+// The entry patch is written with Target::write_code (threads stopped), the cave
+// is an owned ExecAllocation, and revert restores the exact original bytes then
+// retires the cave.
+struct DetourResult {
+    bool ok = false;
+    uintptr_t cave = 0;
+    uintptr_t site = 0;
+    size_t total = 0;                    // bytes stolen at the site
+    std::vector<uint8_t> original;       // exact bytes to restore
+    std::vector<uint32_t> boundaries;    // safe parked-IP offsets inside original
+    std::string error;
+};
+
+DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes = 24);
+
+// Restore the original bytes (thread-stopped) then retire the cave. Refuses and
+// leaves everything owned if the entry could not be restored.
+bool revert_detour(Target& t, const DetourResult& detour, std::string* error = nullptr);
+
 } // namespace hx

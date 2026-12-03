@@ -96,6 +96,14 @@ struct TargetOps {
     LPVOID (*alloc_memory)(void*, HANDLE, LPVOID, SIZE_T, DWORD, DWORD) noexcept = nullptr;
     BOOL (*free_memory)(void*, HANDLE, LPVOID, SIZE_T, DWORD) noexcept = nullptr;
     BOOL (*is_wow64)(void*, HANDLE, BOOL*) noexcept = nullptr;
+    // Thread control for a safe executable write. Optional: a model without these
+    // cannot perform a thread-stopped code patch and must say so, not write anyway.
+    bool (*enumerate_threads)(void*, DWORD, std::vector<DWORD>&) = nullptr;
+    HANDLE (*open_thread)(void*, DWORD) noexcept = nullptr;   // suspend + context rights
+    DWORD (*suspend_thread)(void*, HANDLE) noexcept = nullptr;
+    DWORD (*resume_thread)(void*, HANDLE) noexcept = nullptr;
+    BOOL (*get_thread_context)(void*, HANDLE, CONTEXT*) noexcept = nullptr;
+    BOOL (*thread_exit_code)(void*, HANDLE, DWORD*) noexcept = nullptr;
     std::vector<ModuleEntry> (*enumerate_modules)(void*, HANDLE, DWORD) = nullptr;
     // Verified admission cannot infer completeness from a legacy partial vector.
     bool (*enumerate_modules_checked)(void*, HANDLE, DWORD, std::vector<ModuleEntry>&, size_t) = nullptr;
@@ -234,6 +242,23 @@ public:
     // False can mean bytes changed and caves became published. Byte undo remains
     // the caller's responsibility; potentially published caves become immutable.
     bool write(uintptr_t addr, const void* in, size_t n) const;
+
+    // Thread-stopped executable write. Suspends every other thread in the
+    // target, proves no thread's RIP is strictly inside [addr, addr+n) unless it
+    // sits exactly on one of `instructionOffsets` (a boundary where the rewritten
+    // bytes are safe to execute from), performs the normal journaled write, and
+    // resumes exactly the threads it suspended.
+    //
+    // This is the safe path for patching code that the game is actively running:
+    // a raw write can be observed by a thread mid-instruction and crash it.
+    // Refuses (and writes nothing) when a thread is mid-instruction, when the
+    // thread set cannot be stabilised, or when the target cannot be suspended.
+    bool write_code(uintptr_t addr, const void* in, size_t n,
+                    const std::vector<uint32_t>& instructionOffsets,
+                    std::string* error = nullptr) const;
+
+    // True when thread control is available for write_code on this target.
+    bool can_write_code() const noexcept;
     bool write_data(uintptr_t addr, const void* in, size_t n) const;
     bool retry_write_cleanup(std::string* error = nullptr) const;
     WriteCleanupStatus write_cleanup_status() const;

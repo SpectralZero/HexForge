@@ -14,7 +14,9 @@
 #include "patch_admission.hpp"
 #include "umf/umf_asm.h"
 
+#include <Zydis/Zydis.h>
 #include <algorithm>
+#include <cstring>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -1752,6 +1754,116 @@ std::string asm_cave_template(uintptr_t addr, int len, const std::string& origLi
     s += "[DISABLE]\n";
     s += "// Disable restores the original bytes and frees the cave automatically.\n";
     return s;
+}
+// ── verified auto-detour ─────────────────────────────────────────────────────
+
+namespace {
+
+bool detour_encode_jmp(uintptr_t fromIpAfter, uintptr_t to, uint8_t out[5]) {
+    const int64_t rel = (int64_t)to - (int64_t)fromIpAfter;
+    if (rel < INT32_MIN || rel > INT32_MAX) return false;
+    out[0] = 0xE9;
+    const int32_t r = (int32_t)rel;
+    std::memcpy(out + 1, &r, 4);
+    return true;
+}
+
+} // namespace
+
+DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes) {
+    DetourResult result;
+    result.site = site;
+    if (!site) { result.error = "no site address"; return result; }
+    if (maxBytes < 5) maxBytes = 5;
+    if (maxBytes > 64) maxBytes = 64;
+
+    std::vector<uint8_t> code(maxBytes);
+    if (!t.read(site, code.data(), code.size())) {
+        result.error = "could not read the code at the site";
+        return result;
+    }
+
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    size_t off = 0;
+    std::vector<uint32_t> boundaries;
+    while (off < code.size()) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data() + off, code.size() - off, &ins, ops))) {
+            result.error = "an instruction at the site could not be decoded";
+            return result;
+        }
+        for (int k = 0; k < ins.operand_count_visible; ++k) {
+            if (ops[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[k].imm.is_relative) {
+                result.error = "the site contains a branch or call; moving it would change its target";
+                return result;
+            }
+            if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[k].mem.base == ZYDIS_REGISTER_RIP) {
+                result.error = "the site reads data by RIP-relative address; moving it would change its data";
+                return result;
+            }
+        }
+        boundaries.push_back((uint32_t)off);
+        off += ins.length;
+        if (off >= 5) break;
+    }
+    if (off < 5) { result.error = "fewer than 5 bytes of whole instructions at the site"; return result; }
+
+    result.total = off;
+    result.boundaries = boundaries;
+    result.original.assign(code.begin(), code.begin() + off);
+
+    const size_t caveSize = off + 5;
+    const uintptr_t cave = t.alloc_exec(site, caveSize);
+    if (!cave) { result.error = "could not allocate a cave near the site"; return result; }
+
+    std::vector<uint8_t> caveBytes(result.original);
+    caveBytes.resize(caveSize, 0x90);
+    uint8_t back[5];
+    if (!detour_encode_jmp(cave + off + 5, site + off, back)) {
+        result.error = "the cave is too far for a 5-byte jump back";
+        t.release_exec(cave);
+        return result;
+    }
+    std::memcpy(caveBytes.data() + off, back, 5);
+
+    uint8_t entry[5];
+    if (!detour_encode_jmp(site + 5, cave, entry)) {
+        result.error = "the cave is too far for a 5-byte jump";
+        t.release_exec(cave);
+        return result;
+    }
+    std::vector<uint8_t> entryBytes(entry, entry + 5);
+    entryBytes.resize(off, 0x90);   // pad the rest of the stolen region
+
+    if (!t.write(cave, caveBytes.data(), caveBytes.size())) {
+        result.error = "could not write the cave";
+        t.release_exec(cave);
+        return result;
+    }
+    std::string error;
+    if (!t.write_code(site, entryBytes.data(), entryBytes.size(), {0}, &error)) {
+        result.error = "entry patch refused: " + error;
+        t.release_exec(cave);
+        return result;
+    }
+    result.ok = true;
+    result.cave = cave;
+    return result;
+}
+
+bool revert_detour(Target& t, const DetourResult& detour, std::string* error) {
+    if (!detour.ok || !detour.total) { if (error) *error = "not an installed detour"; return false; }
+    std::string why;
+    if (!t.write_code(detour.site, detour.original.data(), detour.original.size(),
+                      detour.boundaries, &why)) {
+        if (error) *error = why.empty() ? "the entry could not be restored" : why;
+        return false;
+    }
+    if (detour.cave) t.release_exec(detour.cave);
+    if (error) error->clear();
+    return true;
 }
 
 } // namespace hx

@@ -48,8 +48,8 @@ in the middle of a test.
 | 21.7 | The Lua undo line puts the game back to normal | 10 | BLOCKED (see blockers) |
 | 22.4 | Switching from Modules to Disasm and Hex works in both directions | 6 | none |
 | 23 | Stop the code that changes your ammo, then undo it | 15 | none |
-| 24a | An Auto Asm cave on real game code is refused safely | 8 | 23 |
-| 24b | A cave body that changes flags is refused | 6 | none |
+| 24a | Install a detour and revert it | 10 | 23 |
+| 24b | A script cave body that changes flags is refused | 6 | none |
 | 25a | A refused script cheat never shows ON in the Trainer | 8 | 23 |
 | 25b | An exported value-cheat trainer works on your game | 12 | 29b |
 | 26 | A pointer path survives a game restart | 25 | none |
@@ -140,12 +140,12 @@ a test that does **not** use Find Writes.
 - **21.2 and 21.7 cannot be run by you.** They need the in-process runtime
   injected into the game and a Lua script written by an engineer. Mark both
   BLOCKED with "needs engineer setup: runtime injection and Lua script".
-- **The Auto Asm cave and AOB NOP trainer cheat are refused on ordinary game
-  code by design.** Tests 24a, 24b and 25a expect that refusal; a refusal is
-  PASS, not FAIL. Caves that run on arbitrary game code are not supported yet.
+- **The Auto Asm script cave and AOB NOP trainer cheat are refused on ordinary
+  game code by design.** Tests 24b and 25a expect that refusal; a refusal is
+  PASS, not FAIL. Use **NOP this instruction** or **Install detour** for real
+  code changes.
 - **Every test needs an offline game you are allowed to modify.** If you do not
   have one, mark every game test BLOCKED and run only 19.18.
-
 ---
 
 ## How to read the two counters you will use most
@@ -162,31 +162,31 @@ before you tick Freeze.
 Everything in this file runs against **your own offline game**. Nothing here uses
 a fake target.
 
-There are two different ways HexForge can change code, and they have different
-rules. Read this once, because tests 19.12, 23, 24a, 24b, 25a, 25b and 30-safety
-use them:
+There are three different ways HexForge can change code. Read this once, because
+tests 19.12, 23, 24a, 24b, 25a, 25b and 30-safety use them:
 
-**A. Disasm patch (works on any code).**
+**A. Disasm patch (works on any code, threads stopped).**
 In the **Disasm** tab, right-click an instruction and choose **NOP this
-instruction**. The tool writes the bytes and lists the change under **Patches**,
-and **revert** puts the original bytes back. This is the classic way to stop one
-instruction (for example the one that subtracts ammo). It writes while the game
-is running, so on a function the game calls millions of times per second there is
-a small chance the game crashes at the moment of the write. If that happens, the
-game closes; that is the documented risk of a raw patch, not corruption.
+instruction**. The tool stops the game's threads, checks none is parked in the
+middle of the bytes being replaced, writes, and restarts them, so it cannot be
+caught mid-instruction. It lists the change under **Patches**, and **revert**
+restores the original bytes through the same safe path. This is the real cheat
+for stopping one instruction (for example the one that subtracts ammo).
 
-**B. Auto Asm cave (refused on ordinary game code, on purpose).**
-The **Auto Asm** tab builds a code cave and a jump. The tool only allows this on
-one exact shape of function: a tiny function that is exactly `mov eax, <number>`
-then `ret`. Real game code is almost never that shape, so on a real game
-**Enable will refuse with a clear message and nothing is written**. That refusal
-is correct and is itself what tests 24a and 24b check. Do not treat it as a
-failure.
+**B. Detour (copies real instructions into a cave).**
+Right-click an instruction and choose **Install detour (patch this code)**.
+The tool copies those exact instructions into a cave nearby and jumps there,
+then back. Because it copies the original instructions, behaviour does not
+change yet; it is a safe base you can build on. It refuses, with a reason, when
+the instruction is a branch/call or reads data by RIP-relative address, because
+moving those would change what they point at.
 
-If you ever want caves on arbitrary game code, that needs a larger safety model
-(flag and stack effects) that is not built yet. For now, change code with route
-**A**.
-
+**C. Auto Asm script cave (refused on ordinary game code, on purpose).**
+The **Auto Asm** tab applies a script you write. That publisher only admits one
+exact function shape (a tiny `mov eax, <number>; ret`), because a script can
+write instructions that clobber flags or the stack. On real game code **Enable
+refuses with a clear message and writes nothing**. That refusal is correct; tests
+24b and 25a check it.
 ---
 # TEST 19.12: Two Disasm patches on the same instruction are refused
 
@@ -515,49 +515,48 @@ Notes: ___
 ```
 
 ---
-# TEST 24a: Auto Asm cave on real game code is refused safely
+# TEST 24a: Install a detour and revert it
 
-**Purpose:** Proves that when a code cave is not allowed, the tool refuses with a
-clear message and changes nothing in your game.
+**Purpose:** Proves the tool can move the real instructions at a code site into a
+cave and jump to them, with the game running, and put everything back.
 
 **Prerequisites:**
-- You have a real game instruction address (test 23 step 9). Any real game code
-  works; this test expects a refusal.
-- HexForge is attached to the game.
+- The game is running, in game.
+- HexForge is attached.
+- You have the address of a real game instruction (test 23 step 9).
 
-**Expected duration:** 8 minutes
+**Expected duration:** 10 minutes
 
 **Steps:**
 
-1. Click the **Disasm** tab, type the instruction address from test 23 into the
-   address box, and click **Disassemble**.
+1. Click the **Disasm** tab, type the instruction address into the address box,
+   and click **Disassemble**.
    Expected: instructions appear.
 
-2. Right-click the first instruction and click **Create code cave here (Auto
-   Asm)**.
-   Expected: the **Auto Asm** tab opens with a ready-made script in the big box.
+2. Right-click the first instruction and click **Install detour (patch this
+   code)**.
+   Expected: either it installs, or a message explains why this particular
+   instruction cannot be moved. If it refuses, write the reason here and mark
+   this test BLOCKED with that reason: __________.
 
-3. Write down what your ammo number is right now: __________.
+3. If it installed, click the **Disasm** tab and look at the **Patches** list.
+   Expected: one entry that says **detour** with the address and a cave address.
 
-4. Click **Check (no writes)**.
-   Expected: a message is shown. It may say the script needs review or is
-   refused; either way nothing in the game has changed.
+4. Go to the game and play for about thirty seconds.
+   Expected: the game runs normally; a detour copies the original instructions,
+   so behaviour does not change yet, and the game must not crash.
 
-5. Click **Enable (apply)**.
-   Expected: an error is shown and the status does **not** say enabled. On real
-   game code this is expected: the tool only publishes one exact function shape.
+5. Return to HexForge and click **revert** on the detour entry.
+   Expected: the entry disappears.
 
-6. Go to the game and fire one shot.
-   Expected: the game runs normally and the ammo still goes down by one.
+6. Go to the game and play again briefly.
+   Expected: the game still runs normally.
 
-7. Return to HexForge and click the **Disasm** tab.
-   Expected: the **Patches** list is empty.
+**PASS if:** the detour installed (or refused with a stated reason), the game ran
+throughout, and revert cleared the entry.
 
-**PASS if:** Enable was refused, the game ran normally, and the Patches list
-stayed empty.
-
-**FAIL if:** the script is applied, a patch appears in the list, or the game
-closes.
+**FAIL if:** the game crashes, the entry cannot be reverted, or a refusal gives no
+reason.
 
 **Record your result here:**
 ```
@@ -567,14 +566,14 @@ Step 3 observed: ___
 Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
-Step 7 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
 ```
 
 ---
-# TEST 24b: A cave body that changes flags is refused
+
+# TEST 24b: A script cave body that changes flags is refused
 
 **Purpose:** Proves the tool refuses a cave body that could change CPU flags, and
 changes nothing in your game.
