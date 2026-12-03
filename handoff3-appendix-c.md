@@ -2424,3 +2424,69 @@ The mapping-name mode the automated native test uses is unchanged (argc == 2), s
 - Find Writes remains opt-in with the documented detach risk.
 - The 6-byte leaf restriction is a real product limit; anyone wanting to patch
   ordinary game code needs the flag/stack model from C.37, which is not built.
+
+---
+
+## C.42 Manual script now targets the real game only; practice target dropped
+
+The product owner will not accept a fixture, and that is the correct call: a
+fixture cannot prove the tool works on a real game. So the script was rewritten
+to use the game throughout. Doing that required being explicit about what the
+product actually does on real code, because two code paths behave very
+differently.
+
+### What works on real game code
+
+| Path | Mechanism | Status |
+|---|---|---|
+| Value cheat (scan -> Trainer freeze) | direct `write` | works |
+| Pointer cheat (`resolve_chain` -> `write`) | direct `write` | works |
+| AOB / string scan, Find Writes | read-only | works |
+| Make Sig (wildcard signature) | read-only | works |
+| Struct analyse + Export C++ | read-only | works |
+| **Disasm -> "NOP this instruction" -> `revert`** | raw `apply_patch` (`target.write`) | **works** |
+| Stick? | one `write` + read-back | works |
+| Diagnose recipe | AOB / pointer checks | works |
+
+### What is refused on real game code, by design
+
+- **Auto Asm cave (cheat kind 2)** -> `asm_enable` -> `admit_patch`, which
+  requires the whole `RUNTIME_FUNCTION` to be the six-byte `B8 imm32 C3` leaf and
+  a 10-byte `B8 imm32 E9 return` cave body.
+- **AOB NOP trainer cheat (kind 1)** -> `apply_patch_cheat` returns
+  "NOP patches change instruction boundaries and are not admitted by the
+  restricted verified publisher" for every enable.
+
+Both refusals are deliberate and safe. On ordinary game code they will *always*
+fire, so the manual tests for them now assert the refusal and that the game is
+untouched, rather than expecting an apply that cannot happen.
+
+### Disasm NOP has a real, stated risk
+
+`apply_patch` writes bytes with `WriteProcessMemory` and does **not** stop the
+threads. That is why it works on any instruction, and also why it can very
+occasionally crash a game that is executing that instruction at the instant of
+the write. The script states this in the code-change section and in test 23's
+prerequisites, and tells the tester to use a game they can restart. The cave
+publisher is the thread-safe path, but it is the narrow one; that is the trade
+this product made.
+
+### Rewritten tests (all real game)
+
+- **19.12** two Disasm NOPs on one instruction: the second is refused by
+  `patch_conflict`.
+- **23** the real cheat: scan -> Find Writes -> Disasm -> NOP the ammo writer ->
+  ammo stops dropping -> `revert` -> drops again.
+- **24a** Auto Asm cave on real code is refused, game untouched, Patches empty.
+- **24b** a flag-changing cave body is refused.
+- **25a** a refused script cheat never shows ON in the Trainer.
+- **25b** an exported trainer containing a **value** cheat works on the real game
+  (replaces the old script-cheat export, which cannot apply).
+- **30-safety** switching targets while a Disasm patch is active is refused; after
+  `revert` the switch succeeds.
+
+Summary table, dependencies, blockers and the time budget were updated (240
+minutes of test time, ~4 h 50 with setup). No fixture is mentioned anywhere in the
+script any more; the `hexforge_patch_fixture` practice mode stays in the tree
+because the automated native test still uses the mapping-name mode, but the manual
+script does not.
