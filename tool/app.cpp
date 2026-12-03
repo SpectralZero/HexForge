@@ -367,6 +367,12 @@ struct App {
     bool strUtf16 = false;
     bool writableOnly = true;
     std::string scanStatus = "no scan yet";
+    // Worker threads must not touch scanStatus (a std::string the UI reads every
+    // frame): that is a heap race that can abort the process. Workers publish the
+    // count here; the UI thread formats the status from it.
+    std::atomic<size_t> scanResultCount{0};
+    std::atomic<bool> scanResultCancelled{false};
+    std::atomic<bool> scanJustFinished{false};   // UI thread formats the status
     bool hasScanned = false;
 
     // live single-address write (poke) opened from a scanner result
@@ -516,6 +522,7 @@ struct App {
     bool watchRiskAck = false;
     // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
     bool autoTrackArmed = false;
+    bool autoTrackMainModule = true;   // scan the main module (complete) not the whole process (capped)
 
     // quick watch list (live, not exported)
     std::vector<Cheat> watches;
@@ -877,7 +884,8 @@ static void on_hotkey(WPARAM id) {
     }
 }
 
-static bool start_first_scan(App& app, bool unknown, int typeIndex = -1, const char* input = nullptr) {
+static bool start_first_scan(App& app, bool unknown, int typeIndex = -1, const char* input = nullptr,
+                               uintptr_t rangeLo = 0, uintptr_t rangeHi = 0) {
     if (app.scanning.load()) return false;
     if (typeIndex == -1) typeIndex = app.scanType;
     if (!input) input = app.scanValue;
@@ -901,11 +909,13 @@ static bool start_first_scan(App& app, bool unknown, int typeIndex = -1, const c
     app.scanning = true;
     hx::ScanType type = scanTypeOf(typeIndex);
     bool wo = app.writableOnly;
-    app.scanThread = std::thread([&app, unknown, type, value, wo] {
+    app.scanThread = std::thread([&app, unknown, type, value, wo, rangeLo, rangeHi] {
         size_t n = unknown
-            ? app.target.first_scan_unknown(type, wo, &app.scanCancel, &app.scanProgress)
+            ? app.target.first_scan_unknown(type, wo, &app.scanCancel, &app.scanProgress, 0, rangeLo, rangeHi)
             : app.target.first_scan(type, value, wo, &app.scanCancel, &app.scanProgress);
-        app.scanStatus = std::to_string(n) + (app.scanCancel.load() ? " matches (cancelled)" : " matches");
+        app.scanResultCount = n;
+        app.scanResultCancelled = app.scanCancel.load();
+        app.scanJustFinished = true;
         app.hasScanned = true;
         app.scanning = false;
     });
@@ -936,7 +946,9 @@ static bool start_next_scan(App& app, int compare = -1, const char* input = null
     app.scanning = true;
     app.scanThread = std::thread([&app, compare, value] {
         size_t n = app.target.next_scan((hx::ScanCompare)compare, value, &app.scanCancel, &app.scanProgress);
-        app.scanStatus = std::to_string(n) + (app.scanCancel.load() ? " matches (cancelled)" : " matches");
+        app.scanResultCount = n;
+        app.scanResultCancelled = app.scanCancel.load();
+        app.scanJustFinished = true;
         app.scanning = false;
     });
     return true;
@@ -961,15 +973,33 @@ static void autotrack_step(App& app, int step) {
 
 static void autotrack_start(App& app) {
     if (!app.target.attached()) { app.toast("attach a game first"); return; }
-    // Start from a fresh unknown scan so the loop has candidates.
-    if (!start_first_scan(app, /*unknown=*/true, app.scanType, app.scanValue)) return;
+    // Scope: a whole-process unknown scan on a big game exceeds the result cap,
+    // which makes the list INCOMPLETE and narrowing unreliable. The main module
+    // is small enough to scan completely, so that is the default. The operator
+    // can opt into the whole process, with the cap warning made visible.
+    uintptr_t lo = 0, hi = 0;
+    if (app.autoTrackMainModule) {
+        for (const auto& m : app.modules) {
+            if (w2u(m.name) == app.attachedName) { lo = m.base; hi = m.base + m.size; break; }
+        }
+        if (!hi) for (const auto& m : app.modules)
+            if (!m.name.empty() && m.base) { lo = m.base; hi = m.base + m.size; break; }
+        if (!hi) {
+            app.addlog("auto-track refused: could not identify the main module; "
+                       "untick 'main module only' to scan the whole process");
+            return;
+        }
+    }
+    if (!start_first_scan(app, /*unknown=*/true, app.scanType, app.scanValue, lo, hi)) return;
     if (g_hwnd) {
         const UINT keys[kAutoTrackSteps] = { VK_F5, VK_F6, VK_F7 };
         int bound = 0;
         for (int i = 0; i < kAutoTrackSteps; ++i)
             if (RegisterHotKey(g_hwnd, HK_AUTOTRACK_BASE + i, MOD_CONTROL, keys[i])) ++bound;
         app.autoTrackArmed = bound > 0;
-        app.addlog(std::string("auto-track armed: Ctrl+F5 decreased, Ctrl+F6 increased, Ctrl+F7 unchanged") +
+        app.addlog(std::string("auto-track armed (") +
+                   (app.autoTrackMainModule ? "main module only" : "whole process") +
+                   "): Ctrl+F5 decreased, Ctrl+F6 increased, Ctrl+F7 unchanged" +
                    (bound == kAutoTrackSteps ? "" : " (some hotkeys were unavailable)"));
     }
 }
@@ -997,7 +1027,9 @@ static void start_aob_scan(App& app) {
     bool wo = app.writableOnly;
     app.scanThread = std::thread([&app, pat, mask, wo] {
         size_t n = app.target.aob_scan(pat, mask, wo, &app.scanCancel, &app.scanProgress);
-        app.scanStatus = std::to_string(n) + (app.scanCancel.load() ? " matches (cancelled)" : " matches");
+        app.scanResultCount = n;
+        app.scanResultCancelled = app.scanCancel.load();
+        app.scanJustFinished = true;
         app.hasScanned = true;
         app.scanning = false;
     });
@@ -1016,7 +1048,9 @@ static void start_string_scan(App& app) {
     bool wo = app.writableOnly;
     app.scanThread = std::thread([&app, needle, utf16, wo] {
         size_t n = app.target.string_scan(needle, utf16, wo, &app.scanCancel, &app.scanProgress);
-        app.scanStatus = std::to_string(n) + (app.scanCancel.load() ? " matches (cancelled)" : " matches");
+        app.scanResultCount = n;
+        app.scanResultCancelled = app.scanCancel.load();
+        app.scanJustFinished = true;
         app.hasScanned = true;
         app.scanning = false;
     });
@@ -1190,6 +1224,22 @@ static void drawScanner(App& app) {
     bool attached = app.target.attached();
     bool scanning = app.scanning.load();
 
+    // Format the status here, on the UI thread. Worker threads only publish the
+    // count, because writing the shared std::string from a worker is a heap race.
+    if (app.scanJustFinished.exchange(false)) {
+        app.scanStatus = std::to_string(app.scanResultCount.load()) +
+                         (app.scanResultCancelled.load() ? " matches (cancelled)" : " matches");
+        if (app.target.scan_truncated())
+            app.scanStatus += " (CAPPED: this game is too large for a complete unknown scan - "
+                              "use a typed value scan instead)";
+    }
+
+    if (app.target.scan_truncated())
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+            "This list is INCOMPLETE: the process was larger than the scan cap, so some addresses "
+            "were never recorded. Narrowing it can miss the real value. Reset and use a typed "
+            "(exact) First Scan, or attach to a smaller target.");
+
     ImGui::TextDisabled("1) type + number -> First Scan.  2) change it in-game -> pick increased/decreased -> Next Scan.  3) repeat. Right-click a result for options.");
     ImGui::Separator();
 
@@ -1237,6 +1287,12 @@ static void drawScanner(App& app) {
         ImGui::Spacing();
         if (!attached) ImGui::BeginDisabled();
         if (!app.autoTrackArmed) {
+            ImGui::Checkbox("main module only", &app.autoTrackMainModule);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Recommended. Scans only the game's main module, which is small\n"
+                                  "enough to scan completely. Unticking scans the whole process,\n"
+                                  "which may hit the cap and give an INCOMPLETE list.");
+            ImGui::SameLine();
             if (ImGui::Button("Start Auto-Track (unknown value)")) autotrack_start(app);
         } else {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <future>
 #include <limits>
+#include <windows.h>
 
 namespace {
 constexpr uintptr_t kBase = 0x10000;
@@ -2935,6 +2936,44 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
     // refuses a body that changes flags. Both halves matter: the encoder accepts
     // more text, but publication is gated on a provably stack- and flag-neutral
     // leaf body, so a wider encoder does not widen what may be written.
+    // Bounded unknown scan against a REAL process (this test binary).
+    //
+    // This is the regression for the crash a user hit on a real game: the old
+    // code applied the result cap only after the scan had already materialised
+    // every candidate, so an unknown scan (which matches every slot) exhausted
+    // memory inside a worker thread and aborted the process with 0x80000003.
+    // The scan must now stop at its cap, finish in bounded time, and say so.
+    {
+        hx::Target self;
+        std::string error;
+        if (self.attach(static_cast<unsigned int>(GetCurrentProcessId()), error)) {
+            const auto start = std::chrono::steady_clock::now();
+            const size_t n = self.first_scan_unknown(hx::ScanType::I32, /*writable_only=*/true);
+            const double secs = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+            const size_t results = self.results_snapshot(static_cast<size_t>(-1)).size();
+            check(n > 0 && results == n && n <= 4'000'000,
+                  "unknown scan: a real process returns a bounded candidate set (" +
+                  std::to_string(n) + " <= 4,000,000)");
+            check(secs < 120.0,
+                  "unknown scan: a real process completes in bounded time (" +
+                  std::to_string((int)secs) + "s), never crashing on allocation");
+            check(self.scan_truncated() == (n >= 4'000'000),
+                  "unknown scan: the capped flag matches whether the cap was reached");
+
+            // Force the cap deterministically on this small process, so the
+            // truncation path itself is proven, not just "it did not crash".
+            const size_t forcedCap = 1000;
+            const size_t capped = self.first_scan_unknown(hx::ScanType::I32, /*writable_only=*/true,
+                                                          nullptr, nullptr, forcedCap);
+            check(capped > 0 && capped <= forcedCap && self.scan_truncated(),
+                  "unknown scan: an explicit cap stops the scan and reports truncation (" +
+                  std::to_string(capped) + " <= " + std::to_string(forcedCap) + ")");
+            self.detach(&error);
+        } else {
+            check(false, "unknown scan: could not attach to self: " + error);
+        }
+    }
     {
         Fixture f(true);
         check(f.attach(error), "script isa: fixture attaches");

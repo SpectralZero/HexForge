@@ -286,9 +286,15 @@ public:
     }
     // Unknown initial value: record every slot so Next Scan (increased/decreased/
     // changed) works without knowing the number.
+    // `capOverride` exists so a regression test can force the cap on a small process and prove the truncation path; 0 = product default.
+    // `rangeLo`/`rangeHi` restrict the scan to one address range (0,0 = whole
+    // process). Main-module-only is the honest way to get a COMPLETE unknown scan
+    // on a large game, where scanning every writable page would exceed the cap.
     size_t first_scan_unknown(ScanType t, bool writable_only,
                               std::atomic<bool>* cancel = nullptr,
-                              std::atomic<float>* progress = nullptr);
+                              std::atomic<float>* progress = nullptr,
+                              size_t capOverride = 0,
+                              uintptr_t rangeLo = 0, uintptr_t rangeHi = 0);
     size_t next_scan(ScanCompare c, ScanValue value,
                      std::atomic<bool>* cancel = nullptr,
                      std::atomic<float>* progress = nullptr);
@@ -308,6 +314,10 @@ public:
 
     // AOB / pattern scan: find a byte pattern with wildcards. `pattern` holds the
     // bytes; `mask[i] == false` marks a wildcard (pattern[i] ignored).
+    // True when the last scan stopped at its result cap rather than scanning the
+    // whole readable set. A capped list must be narrowed, not trusted as complete.
+    bool scan_truncated() const noexcept { return scanTruncated_.load(); }
+
     size_t aob_scan(const std::vector<uint8_t>& pattern, const std::vector<bool>& mask,
                     bool writable_only, std::atomic<bool>* cancel = nullptr,
                     std::atomic<float>* progress = nullptr);
@@ -401,6 +411,9 @@ private:
     ScanType stype_ = ScanType::I32;
     mutable std::mutex mtx_;
     uint64_t scan_generation_ = 0;
+    // Set when a scan hit its result cap (or a worker survived an allocation
+    // failure). The UI must say "capped" instead of implying it has every match.
+    std::atomic<bool> scanTruncated_{false};
     std::vector<uintptr_t> results_;
     std::vector<ScanValue> last_;
 };

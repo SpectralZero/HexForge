@@ -1607,40 +1607,39 @@ Notes: ___
 **Steps:**
 
 1. Click the **Scanner** tab.
-   Expected: the scan controls are visible, with a button **Start Auto-Track
-   (unknown value)**.
+   Expected: a **main module only** tick box (already ticked) and a button
+   **Start Auto-Track (unknown value)** are shown.
 
 2. Click **Start Auto-Track (unknown value)**.
-   Expected: a progress bar runs, then a large match count appears, and the log
-   says the auto-track hotkeys were armed.
+   Expected: the progress bar finishes in well under a minute, a match count
+   appears, the log says auto-track was armed, and no "CAPPED" warning is shown.
 
-3. Write the match count here: __________.
+3. Write down the match count shown above the results: __________.
    Expected: a number in the thousands or more.
 
-4. Note the game number now: __________.
+4. Look at the game and write down the number you can see: __________.
+   Expected: a whole number visible in the game.
 
-5. Make the number go **down** once in the game (fire one shot, or take damage),
-   then press **Ctrl+F5** even if the game is in front.
+5. Make that number go **down** once (fire one shot, or take damage), then press
+   **Ctrl+F5** even with the game in front.
    Expected: the match count goes down.
 
-6. Note the game number again: __________.
-
-7. Make the number go **down** again, then press **Ctrl+F5** again.
+6. Make the number go **down** again, then press **Ctrl+F5** again.
    Expected: the match count goes down again.
 
-8. Repeat step 7 until fewer than 30 matches remain.
-   Expected: a short list.
+7. Repeat step 6 until fewer than 30 matches remain.
+   Expected: a short list of results.
 
-9. Click the **Stop Auto-Track** button.
+8. Click **Stop Auto-Track**.
    Expected: the log says auto-track was disarmed.
 
-10. Right-click the first result and click **Add to Trainer**.
-    Expected: a message says it was added, and the Trainer tab has a row.
+9. Right-click the first result and click **Add to Trainer**.
+   Expected: a message says it was added, and the Trainer tab has a new row.
 
-11. Click the **Trainer** tab and look at the new row's **Current** column.
-    Expected: it shows a number equal to the game's number you noted last.
+10. Click the **Trainer** tab and look at that row's **Current** column.
+    Expected: it shows the same number you last saw in the game.
 
-**PASS if:** the count fell after each Ctrl+F5 and the Trainer row shows the real number.
+**PASS if:** the count fell after every Ctrl+F5 and the Trainer row shows the game's number.
 
 **FAIL if:** a hotkey does nothing, the count rises, or the Trainer row shows a
 number different from the game.
@@ -1657,7 +1656,6 @@ Step 7 observed: ___
 Step 8 observed: ___
 Step 9 observed: ___
 Step 10 observed: ___
-Step 11 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

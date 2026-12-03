@@ -2100,7 +2100,11 @@ static bool approx(const ScanValue& a, const ScanValue& b, ScanType t) {
 }
 
 static const size_t kScanCap = 2'000'000;
-static const size_t kUnknownCap = 12'000'000;
+// Each unknown-scan entry costs ~24 bytes (address + ScanValue) and the Debug
+// heap adds overhead, so 12M was ~300 MB per worker before any growth. 4M keeps
+// a full unknown scan inside a few hundred MB and is still far more candidates
+// than a narrowing loop needs; exceeding it is reported as 'capped'.
+static const size_t kUnknownCap = 4'000'000;
 
 // ── Parallel region scanning ─────────────────────────────────────────────────
 // The target's usable regions are split into fixed-size jobs and consumed by a
@@ -2110,12 +2114,21 @@ static const size_t kUnknownCap = 12'000'000;
 // end. This turns multi-minute scans on big 64-bit games into a few seconds.
 namespace {
 struct ScanJob { uintptr_t base; size_t size; };
-struct LocalOut { std::vector<uintptr_t> a; std::vector<ScanValue> v; };
+struct LocalOut {
+    std::vector<uintptr_t> a;
+    std::vector<ScanValue> v;
+    // Hard per-worker ceiling. The old design applied `cap` only when merging
+    // results, so an unknown scan (which matches every slot) allocated until the
+    // process died: a worker thread threw bad_alloc, nothing caught it, and
+    // std::terminate aborted the tool. Each chunk callback must stop at this.
+    size_t cap = (std::numeric_limits<size_t>::max)();
+    bool full() const noexcept { return a.size() >= cap; }
+};
 // per-chunk callback: inspect [buf,buf+len) that lives at `base`, append hits.
 using ChunkFn = std::function<void(const uint8_t*, size_t, uintptr_t, LocalOut&)>;
 }
 
-static void run_parallel(const TargetState& state, const std::vector<RegionEntry>& regs, bool writable_only,
+static bool run_parallel(const TargetState& state, const std::vector<RegionEntry>& regs, bool writable_only,
                          size_t overlap, size_t cap,
                          std::atomic<bool>* cancel, std::atomic<float>* progress,
                          const ChunkFn& fn,
@@ -2143,20 +2156,40 @@ static void run_parallel(const TargetState& state, const std::vector<RegionEntry
 
     std::atomic<size_t> nextJob{0};
     std::atomic<uint64_t> done{0};
+    std::atomic<bool> overflow{false};
     std::vector<LocalOut> locals(nthreads);
+    // Bound each worker's growth so the total stays near `cap`. Without this the
+    // cap was only enforced after the whole scan had already been materialised.
+    const size_t perWorker = (nthreads && cap / nthreads > 1024) ? (cap / nthreads) : cap;
+    for (auto& l : locals) {
+        l.cap = perWorker;
+        l.a.reserve(perWorker < 65536 ? perWorker : 65536);
+        l.v.reserve(l.a.capacity());
+    }
 
     auto worker = [&](unsigned tid) {
         std::vector<uint8_t> buf;
         LocalOut& out = locals[tid];
         for (;;) {
             if (cancel && cancel->load()) break;
+            if (overflow.load(std::memory_order_relaxed)) break;
             size_t i = nextJob.fetch_add(1);
             if (i >= jobs.size()) break;
             const ScanJob& job = jobs[i];
-            buf.resize(job.size);
-            SIZE_T got = 0;
-            if (partial_read(state, job.base, buf.data(), job.size, got) && got > 0)
-                fn(buf.data(), (size_t)got, job.base, out);
+            if (out.full()) break;                 // this worker has its share
+            try {
+                buf.resize(job.size);
+                SIZE_T got = 0;
+                if (partial_read(state, job.base, buf.data(), job.size, got) && got > 0)
+                    fn(buf.data(), (size_t)got, job.base, out);
+            } catch (const std::bad_alloc&) {
+                // An out-of-memory worker must not take the process down.
+                overflow.store(true, std::memory_order_relaxed);
+                break;
+            } catch (...) {
+                overflow.store(true, std::memory_order_relaxed);
+                break;
+            }
             uint64_t d = done.fetch_add(job.size) + job.size;
             if (progress) progress->store((float)((double)d / (double)total));
         }
@@ -2185,6 +2218,11 @@ static void run_parallel(const TargetState& state, const std::vector<RegionEntry
         }
         if (outA.size() >= cap) break;
     }
+    // Report truncation when either the global cap was reached or a worker had
+    // to stop early (including an allocation failure it survived).
+    bool truncated = overflow.load(std::memory_order_relaxed) || tot > cap;
+    for (const auto& l : locals) if (l.full()) truncated = true;
+    return truncated;
 }
 
 // ── Exact-value chunk scanning (scalar + AVX2) ───────────────────────────────
@@ -2410,20 +2448,22 @@ size_t Target::first_scan(ScanType t, ScanValue value, bool writable_only,
     auto regs = regions_unlocked(*s);
     std::vector<uintptr_t> rr;
     std::vector<ScanValue> ll;
-    run_parallel(*s, regs, writable_only, 0, kScanCap, cancel, progress,
+    bool truncated = run_parallel(*s, regs, writable_only, 0, kScanCap, cancel, progress,
         [t, value](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             scan_chunk_exact(buf, len, base, t, value, out);
         }, rr, ll);
     std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     if (state_ != s || scan_generation_ != generation) return 0;
+    scanTruncated_.store(truncated);
     results_.swap(rr);
     last_.swap(ll);
     return results_.size();
 }
 
 size_t Target::first_scan_unknown(ScanType t, bool writable_only,
-                                  std::atomic<bool>* cancel, std::atomic<float>* progress) {
+                                  std::atomic<bool>* cancel, std::atomic<float>* progress,
+                                  size_t capOverride, uintptr_t rangeLo, uintptr_t rangeHi) {
     if (t < ScanType::I8 || t > ScanType::F64) return 0;
     auto s = session_lease();
     uint64_t generation;
@@ -2439,11 +2479,28 @@ size_t Target::first_scan_unknown(ScanType t, bool writable_only,
     if (!s) return 0;
     size_t ts = type_size(t);
     auto regs = regions_unlocked(*s);
+    if (rangeHi > rangeLo) {
+        // Keep only regions overlapping the requested range. A caller scoping to
+        // the main module gets a COMPLETE scan of a small area instead of an
+        // incomplete scan of the whole process.
+        std::vector<RegionEntry> filtered;
+        filtered.reserve(regs.size());
+        for (const auto& r : regs) {
+            if (r.base >= rangeHi) continue;
+            if (r.size && rangeLo >= r.base + r.size) continue;
+            filtered.push_back(r);
+        }
+        regs.swap(filtered);
+    }
     std::vector<uintptr_t> rr;
     std::vector<ScanValue> ll;
-    run_parallel(*s, regs, writable_only, 0, kUnknownCap, cancel, progress,
+    const size_t cap = capOverride ? capOverride : kUnknownCap;
+    bool truncated = run_parallel(*s, regs, writable_only, 0, cap, cancel, progress,
         [ts, t](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
+            // Stop at this worker's share. An unknown scan matches EVERY slot, so
+            // without this check it allocates the whole address space and dies.
             for (size_t o = 0; o + ts <= len; o += ts) {
+                if (out.full()) return;
                 out.a.push_back(base + o);
                 out.v.push_back(read_scan_value(buf + o, t));
             }
@@ -2451,6 +2508,7 @@ size_t Target::first_scan_unknown(ScanType t, bool writable_only,
     std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     if (state_ != s || scan_generation_ != generation) return 0;
+    scanTruncated_.store(truncated);
     results_.swap(rr);
     last_.swap(ll);
     return results_.size();
@@ -2563,6 +2621,7 @@ size_t Target::next_scan(ScanCompare c, ScanValue value,
     std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     if (state_ != s || scan_generation_ != generation) return 0;
+    scanTruncated_.store(false);   // a next scan can only shrink the set
     results_.swap(keep);
     last_.swap(keepLast);
     return results_.size();
@@ -2625,7 +2684,7 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
     auto regs = regions_unlocked(*s);
     std::vector<uintptr_t> rr;
     std::vector<ScanValue> ll;
-    run_parallel(*s, regs, writable_only, plen - 1, kScanCap, cancel, progress,
+    bool truncated = run_parallel(*s, regs, writable_only, plen - 1, kScanCap, cancel, progress,
         [&pattern, &mask, plen, firstFixed, zero](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             if (len < plen) return;
             size_t limit = len - plen;   // last valid start offset
@@ -2635,12 +2694,16 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
                 return true;
             };
             if (firstFixed < 0) {   // all wildcards: every position matches
-                for (size_t s = 0; s <= limit; ++s) { out.a.push_back(base + s); out.v.push_back(zero); }
+                for (size_t s = 0; s <= limit; ++s) {
+                    if (out.full()) return;
+                    out.a.push_back(base + s); out.v.push_back(zero);
+                }
                 return;
             }
             uint8_t fb = pattern[firstFixed];
             size_t searchFrom = (size_t)firstFixed;
             while (searchFrom < len) {
+                if (out.full()) return;
                 const uint8_t* found = (const uint8_t*)memchr(buf + searchFrom, fb, len - searchFrom);
                 if (!found) break;
                 size_t j = (size_t)(found - buf);
@@ -2662,6 +2725,7 @@ size_t Target::aob_scan(const std::vector<uint8_t>& pattern, const std::vector<b
     std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     if (state_ != s || scan_generation_ != generation) return 0;
+    scanTruncated_.store(truncated);
     results_.swap(rr);
     last_.swap(ll);
     return results_.size();
@@ -2704,7 +2768,7 @@ size_t Target::pattern_match_count(const std::vector<uint8_t>& pattern,
     const size_t plen = pattern.size();
     std::atomic<size_t> total{0};
 
-    run_parallel(*s, regs, /*writable_only=*/false, plen - 1, cap, cancel, nullptr,
+    (void)run_parallel(*s, regs, /*writable_only=*/false, plen - 1, cap, cancel, nullptr,
         [&pattern, &mask, plen, cap, &total](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
             if (len < plen) return;
             size_t firstFixed = plen;

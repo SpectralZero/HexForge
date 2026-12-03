@@ -2253,3 +2253,83 @@ Data suite **2207/0** (was 2186), three clean runs. Controller 402/0, injection
 wildcarded), **36** (Stick?), **37** (Diagnose recipe). Total is now 25 tests,
 23 runnable, 262 minutes of test time (~5 h 15 with setup), split across five
 sessions.
+
+---
+
+## C.40 CRITICAL: unknown scan aborted the tool on a real game (found by manual test 34)
+
+### What the tester saw
+
+Test 34 (Auto-Track) on `re3.exe`: `Start Auto-Track (unknown value)` ran for ~25
+minutes, the GUI froze near 93%, then a Debug "abort() has been called" dialog,
+`hexforge-crash.dmp`, and log:
+
+```
+[12:19:46] auto-track armed: Ctrl+F5 decreased, ...
+*** CRASH: exception 0x80000003 — minidump written to hexforge-crash.dmp
+```
+
+`0x80000003` is the `int3` that MSVC `abort()` raises, i.e. `std::terminate`.
+
+### Root cause (two defects, both real)
+
+1. **The result cap was applied too late.** `run_parallel` passed `cap` but only
+   enforced it while *merging* per-thread results (`outA.size() < cap`). The
+   chunk callbacks pushed into `LocalOut` with no bound. The unknown-value scan
+   matches **every slot**, so each worker allocated the entire writable address
+   space: hundreds of millions of entries at 24 bytes each (address + ScanValue),
+   tens of GB on a real game.
+
+2. **A worker exception was not caught.** Allocation failure threw
+   `std::bad_alloc` inside a worker `std::thread`. The `try` in `run_parallel`
+   only wrapped thread *creation*, so an escaping exception called
+   `std::terminate()` → `abort()`. That is the 0x80000003.
+
+3. **Bonus data race.** Four worker paths assigned to `app.scanStatus`, a
+   `std::string` the UI reads every frame. That is undefined behaviour on a
+   heap-owning object and can corrupt the heap on its own.
+
+### Fixes
+
+- `LocalOut` gained a hard `cap` and `full()`; every chunk callback checks it
+  (exact, unknown, AOB, and the pattern counter). A worker stops at its share.
+- `run_parallel` catches `std::bad_alloc`/anything per chunk, sets an `overflow`
+  flag, and returns `bool truncated` instead of throwing out of the thread.
+- `Target::scan_truncated()` exposes it. Default unknown cap lowered
+  `12,000,000 → 4,000,000` (still far more than narrowing needs).
+- Unknown scan can be scoped to an address range. **Main module only** is now the
+  Auto-Track default, because a whole-process unknown scan on a big game can
+  exceed any sane cap; a scoped scan is *complete* for that range.
+- The UI no longer implies completeness: a capped list shows
+  "CAPPED: this game is too large for a complete unknown scan - use a typed value
+  scan instead" plus an amber banner explaining narrowing an incomplete list can
+  miss the real value.
+- `app.scanStatus` is now written only on the UI thread; workers publish an
+  atomic `scanResultCount` / `scanResultCancelled` and a `scanJustFinished` flag.
+
+### Regression tests (data suite)
+
+```
+unknown scan: a real process returns a bounded candidate set (434176 <= 4,000,000)
+unknown scan: a real process completes in bounded time (0s), never crashing on allocation
+unknown scan: the capped flag matches whether the cap was reached
+unknown scan: an explicit cap stops the scan and reports truncation (1000 <= 1000)
+```
+
+The last one forces `capOverride = 1000`, which proves the truncation path itself
+rather than relying on a small test process to hit the default cap.
+
+### Honest limitation recorded
+
+An unknown scan of an entire large game cannot be both complete and cheap in this
+design (~24 bytes per candidate). The honest options are: scan the main module
+(complete, small), or use a typed exact scan. Silently truncating and letting the
+user narrow is *worse* than refusing, because a truncated list can miss the real
+value and look like "the cheat didn't work". The UI now says so.
+
+### Manual test 34 corrected
+
+It now requires **main module only** to be ticked, expects the scan to finish in
+well under a minute with no CAPPED warning, and numbers its steps 1-10 with an
+Expected on each. The previous version would have let this exact crash pass as an
+unexplained "freeze".
