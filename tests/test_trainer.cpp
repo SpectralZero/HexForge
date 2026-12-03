@@ -318,6 +318,7 @@ int main() {
             test_xref_index(check);
             test_signature(check);
             test_recipe(check);
+            test_ct_import(check);
             test_backend(check);
             test_debug_controller(check);
             test_debugger_native(check);

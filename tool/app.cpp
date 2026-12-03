@@ -13,6 +13,7 @@
 #include "xref_index.hpp"
 #include "signature.hpp"
 #include "recipe.hpp"
+#include "ct_import.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -555,6 +556,11 @@ struct App {
         "umf.log(\"GetProcAddress @ \" .. tostring(p))\n";
     std::string rtOutput;
     int luaSnippet = 0;
+    // Interactive Lua REPL: one-line prompt with history, and a running transcript.
+    char luaPrompt[1024] = "";
+    std::vector<std::string> luaHistory;
+    int luaHistoryIndex = -1;
+    std::string luaTranscript;
     std::unordered_set<uint32_t> runtimePids;
 
     std::vector<Cheat> cheats;
@@ -4225,6 +4231,59 @@ static void drawRuntime(App& app) {
         app.rtOutput = res.empty() ? ("error: " + err) : res;
     }
     if (!connected) ImGui::EndDisabled();
+
+    // ── REPL prompt ──────────────────────────────────────────────────────────
+    // One line at a time, with Up/Down history, evaluated through the same
+    // evalLua path as Run Lua. The transcript keeps prompt + response together.
+    ImGui::Separator();
+    ImGui::TextUnformatted("REPL:");
+    ImGui::BeginChild("luatranscript", ImVec2(0, 120), true);
+    ImGui::TextUnformatted(app.luaTranscript.empty() ? "(type Lua below and press Enter)"
+                                                      : app.luaTranscript.c_str());
+    ImGui::EndChild();
+    ImGui::SetNextItemWidth(-1);
+    if (!connected) ImGui::BeginDisabled();
+    auto historyCallback = [](ImGuiInputTextCallbackData* data) -> int {
+        App* self = static_cast<App*>(data->UserData);
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory && self) {
+            const int prev = self->luaHistoryIndex;
+            if (data->EventKey == ImGuiKey_UpArrow && !self->luaHistory.empty()) {
+                if (self->luaHistoryIndex < 0) self->luaHistoryIndex = (int)self->luaHistory.size() - 1;
+                else if (self->luaHistoryIndex > 0) --self->luaHistoryIndex;
+            } else if (data->EventKey == ImGuiKey_DownArrow && !self->luaHistory.empty()) {
+                if (self->luaHistoryIndex >= 0) {
+                    ++self->luaHistoryIndex;
+                    if (self->luaHistoryIndex >= (int)self->luaHistory.size()) self->luaHistoryIndex = -1;
+                }
+            }
+            if (prev != self->luaHistoryIndex) {
+                const char* text = self->luaHistoryIndex >= 0
+                                       ? self->luaHistory[self->luaHistoryIndex].c_str() : "";
+                data->DeleteChars(0, data->BufTextLen);
+                data->InsertChars(0, text);
+            }
+        }
+        return 0;
+    };
+    const bool submit = ImGui::InputText("##luaprompt", app.luaPrompt, sizeof(app.luaPrompt),
+                                         ImGuiInputTextFlags_EnterReturnsTrue |
+                                             ImGuiInputTextFlags_CallbackHistory,
+                                         historyCallback, &app);
+    if (!connected) ImGui::EndDisabled();
+    if (submit && app.luaPrompt[0]) {
+        const std::string code = app.luaPrompt;
+        app.luaHistory.push_back(code);
+        app.luaHistoryIndex = -1;
+        std::string err;
+        std::string res = app.rt.call("evalLua", "{\"code\":\"" + json_escape(code) + "\"}", err);
+        app.luaTranscript += "> " + code + "\n";
+        app.luaTranscript += (res.empty() ? ("error: " + err) : res) + "\n\n";
+        if (app.luaTranscript.size() > 40000) app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
+        app.luaPrompt[0] = '\0';
+        ImGui::SetKeyboardFocusHere(-1);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear REPL")) app.luaTranscript.clear();
     ImGui::SameLine();
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
@@ -4575,6 +4634,59 @@ static void drawWizard(App& app) {
     }
 }
 
+// Import value cheats from a Cheat Engine .CT table. Fixed-address entries become
+// absolute value cheats; module-relative entries are resolved against the attached
+// modules' current base when possible. Pointer chains and scripts are reported,
+// never silently converted, because they need the user's own verification.
+static void import_ct_table(App& app) {
+    const std::string path = pick_file(false, L"Cheat Engine table (*.CT)\0*.CT\0All files\0*.*\0", L"CT");
+    if (path.empty()) return;
+    std::string bytes;
+    std::string error;
+    if (!hx::read_file(widen(path), 4u << 20, bytes, &error)) {
+        app.addlog("CT import failed: " + error);
+        return;
+    }
+    auto result = hx::parse_ct(bytes);
+    if (!result.ok()) {
+        app.addlog("CT import failed: " + result.error);
+        app.toast("CT import failed - see Log");
+        return;
+    }
+
+    size_t added = 0, unresolved = 0;
+    for (const auto& ct : result.cheats) {
+        uintptr_t address = ct.value;
+        if (ct.moduleRelative) {
+            address = 0;
+            for (const auto& m : app.modules) {
+                std::wstring name = m.name;
+                for (wchar_t& c : name) c = (wchar_t)towlower(c);
+                std::wstring want = ct.module;
+                for (wchar_t& c : want) c = (wchar_t)towlower(c);
+                if (name == want) { address = m.base + ct.value; break; }
+            }
+            if (!address) { ++unresolved; continue; }   // module not loaded yet
+        }
+        Cheat c;
+        c.kind = 0;
+        c.type = ct.type;
+        c.addr = address;
+        snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 63).c_str());
+        app.cheats.push_back(std::move(c));
+        ++added;
+    }
+    for (const auto& note : result.notes) app.addlog("CT: " + note);
+    app.hotkeysDirty = true;
+    std::string summary = "CT import: " + std::to_string(added) + " added";
+    if (unresolved) summary += ", " + std::to_string(unresolved) + " awaiting their module";
+    if (result.skippedPointer || result.skippedScript || result.skippedOther)
+        summary += ", " + std::to_string(result.skippedPointer + result.skippedScript + result.skippedOther) +
+                   " skipped (see Log)";
+    app.addlog(summary);
+    app.toast(summary);
+}
+
 static void drawTrainer(App& app) {
     bool attached = app.target.attached();
     ImGui::SetNextItemWidth(170);
@@ -4584,6 +4696,12 @@ static void drawTrainer(App& app) {
     ImGui::InputText("file", app.trainerFile, sizeof(app.trainerFile));
     ImGui::SameLine(); if (ImGui::Button("Save")) save_trainer(app);
     ImGui::SameLine(); if (ImGui::Button("Load")) load_trainer(app);
+    ImGui::SameLine();
+    if (ImGui::Button("Import .CT")) import_ct_table(app);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Import value cheats from a Cheat Engine .CT table.\n"
+                          "Fixed-address and module-relative entries are added;\n"
+                          "pointer chains and scripts are reported, not converted.");
 
     if (ImGui::Button("Add blank")) { app.cheats.push_back(Cheat{}); app.hotkeysDirty = true; }
     ImGui::SameLine();

@@ -2737,3 +2737,61 @@ Not included in this change. See the separate status: CT import, Lua REPL and th
 trainer UI editor are the three Phase F items; each is a distinct feature, and
 this session stopped after items 1 and 2 were verified rather than shipping
 unverified shadows of them.
+
+---
+
+## C.46 Phase F: CT import and the Lua REPL (partial Phase F, stated honestly)
+
+### Done: .CT import (tool/ct_import.{hpp,cpp})
+
+Parses Cheat Engine XML tables and imports the entries it can represent
+faithfully:
+- fixed-address value cheats (`<Address>00A1B2C3</Address>`),
+- module-relative value cheats (`"re3.exe"+1FC2204` and `game.exe+1234`),
+- type mapping from `<VariableType>` (Byte / 2 / 4 / 8 Bytes / Float / Double).
+
+It does **not** guess: pointer chains (`<Offsets>`) and `<AssemblerScript>`
+entries are counted and reported by name, and an address form it cannot represent
+(`[rbx+10]`, hex+hex arithmetic) is skipped with a note rather than half-converted.
+A non-table file is rejected with no partial import.
+
+UI: Trainer tab **Import .CT**. Fixed entries become absolute value cheats;
+module-relative entries resolve against the attached modules' current base, and
+entries whose module is not loaded are reported as "awaiting their module" rather
+than written to a wrong address.
+
+Tests (data suite): import two of four entries (pointer + script skipped), exact
+address and type, module+offset preserved, type mapping incl. rejection of an
+unknown type, non-table rejected, unrepresentable address skipped with a note,
+unquoted module+offset imported.
+
+### Done: Lua REPL prompt (tool/app.cpp, Runtime tab)
+
+The Runtime tab already had a multi-line Lua editor, snippets, `Run Lua`
+(`evalLua`), a response pane and a live log stream. Added a proper one-line REPL
+on top of the same `evalLua` path: a prompt with **Up/Down history**, Enter to
+evaluate, and a transcript that keeps each `> code` with its response.
+
+### Not done, and why (no fakes)
+
+- **`umf.scan()` inside Lua, cancellable.** The runtime Lua bindings
+  (`src/sandbox/umf_lua_hook.c`) expose `aob`, reads/writes, `hook`, `nop`,
+  `alloc/free/detach/assemble/protect` — but not a general `scan`. Adding one is a
+  runtime C binding plus real cancellation inside a synchronous Lua call (a debug
+  hook or a chunked scan that yields). That is a runtime feature requiring a live
+  injected process to verify; it was **not** stubbed.
+- **Lua syntax highlighting and error-line jumping.** The editor is plain text.
+  Highlighting needs a syntax-aware editor; error-line jumping needs the runtime
+  to return a line number in its evalLua error, which it does not currently.
+- **Trainer UI drag-and-drop editor.** `trainer_runner.cpp` draws a fixed layout.
+  A drag-and-drop editor plus a layout descriptor serialized into the exported
+  .exe is a substantial UI feature of its own; it was **not** faked.
+
+These three are the honest remainder of Phase F. The CT importer and the REPL are
+real and tested/wired; the other three are listed so the next engineer does not
+assume they exist.
+
+### Gates
+
+Data 2247/0 (2 runs), engine 631/0, controller 402/0, code-write probe PASS,
+32-bit probe PASS, full Debug build clean.
