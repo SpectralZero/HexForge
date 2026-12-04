@@ -3756,3 +3756,38 @@ is the right test.
 ### Gates
 
 Engine 635/0, full Debug build clean.
+
+## C.62 Phase F closed: exact-typed cancellable scan, and the body the handoff was missing
+
+`handoff3.md` had the Phase F heading followed immediately by Phase G: F's goal,
+exit gate and "current status" had drifted below G's body. The F section now has
+its own body (goal, exit gate, what is implemented, what is deliberately not,
+tests and manual rows) and the stray fragment is gone.
+
+The one remaining code gap was real: the scan core collapsed i64 through a
+double. `case UMF_SCAN_I64: *out = (double)v;` rounds every value above 2^53, so
+`0x0020000000000001` becomes `0x0020000000000000` and two distinct integers can
+compare equal. Added `ScanNumber` / `read_number` / `number_matches` and the
+exact API `UmfScanValueEx` + `umf_scan_first_ex` / `_next_ex` / `_value_at_ex`;
+the old double entry points are wrappers over it. Three new scan checks pin the
+behaviour: 2^53 + 1 is found, `value_at_ex` returns it exactly, and the legacy
+double round-trip is shown to collapse it.
+
+Phase F status at this point:
+
+- **Done:** REPL with Up/Down history and error line (`tool/lua_text`), Lua
+  highlighting, `.CT` value-cheat import with honest reporting of pointer chains
+  and AA scripts, trainer layout editor/export (`#LAYOUT`), and the cancellable
+  Lua `umf.scan()` with exact typed i64.
+- **Open (stated, not stubbed):** visual hook argument inspection, a Studio mod
+  packager (runtime manifest validation already exists), scoped previewed string
+  replacement, and a CT table-tree editor.
+
+### Gates
+
+- `umf_test` 639/0 (includes the 3 new exact-i64 checks and the 18-check scan
+  suite).
+- Admission 432/0, data 2363/0 (run in isolation; a first pass aborted the
+  native-debugger warm-up because of leftover OWNED handles from concurrent test
+  runs — a clean second run is 2363/0), controller 402/0, ui-stack PASS.
+- `umf_runtime.dll` relinked after `re3` exited (LNK1168 previously blocked it).

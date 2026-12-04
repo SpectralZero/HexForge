@@ -1491,6 +1491,82 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   decode- **and execution**-verified (**done**).
 
 ### F — Lua workbench and local packaging
+
+- **Goal.** Persistent-VM REPL with completion/error navigation; structured
+  cancellable `umf.scan()`; hook argument inspection; validated local packaging;
+  scoped string replace; expanded CT UI without over-claiming compatibility.
+- **Exit gate.** F1/F2: oversize requests never run truncated prefixes; callback
+  lifetime across disconnect/reload; i64 adjacency; cancellation inside C scans.
+  F3-F6: concurrent capture with explicit drops; argument/return preservation;
+  transactional package/CT failures; never auto-execute unsupported CE AA/Lua.
+- **Dependencies.** A4 identity, B scanning, C capture.
+- **Implemented.**
+  - **REPL with history and error navigation.** The Runtime tab already had a Lua
+    editor, Run (`evalLua`), snippets, a response pane and a log stream. Added a
+    one-line prompt with Up/Down history and a transcript, evaluated through the
+    same `evalLua` path, so it cannot run anything the Run button cannot.
+  - **Lua highlighting and error line.** `tool/lua_text.{hpp,cpp}`: a Lua 5.4
+    tokeniser (keywords, quoted and long-bracket strings, nested long comments,
+    numbers, unterminated constructs) and `lua_error_line`, which parses the three
+    real message shapes (`[string "x"]:N:`, `chunk:N:`, bare `N:`) and refuses a
+    spaced prefix so a number in the text is not read as a location. The Runtime
+    tab shows a colourised preview with line numbers and tints the failing line;
+    Run and the REPL set the line from the runtime message. 11 unit tests.
+  - **Cheat Engine `.CT` import.** `tool/ct_import.{hpp,cpp}` parses CE XML and
+    imports fixed-address and module-relative value cheats with `VariableType`
+    mapping. Pointer chains and assembler scripts are counted and reported by
+    name, never auto-executed; unrepresentable addresses are skipped with a note;
+    a non-table file is rejected with no partial import. Module-relative entries
+    resolve against the attached modules' base, and an entry whose module is not
+    loaded is reported rather than written to the wrong address.
+  - **Trainer layout editor and export.** `tool/trainer_layout.{hpp,cpp}` validates
+    columns (1..4), button size, spacing, accent colour, and per-cheat order and
+    visibility; `validate_layout` refuses bad geometry, out-of-range or duplicate
+    items and overflow, and `layout_display_order` skips hidden items and appends
+    cheats the layout never mentions. Persisted as an optional `#LAYOUT=` line
+    (omitted while default, so old files round-trip unchanged), parsed with
+    validation, and the exported runner draws in that order. The tests caught a
+    real bug: a hidden cheat was re-added by the "append unmentioned" fallback;
+    fixed by tracking `mentioned` separately from `placed`.
+  - **Cancellable, exact-typed `umf.scan()`.** The runtime scanner gained a cancel
+    contract (`volatile LONG cancelled`, `umf_scan_cancel`,
+    `umf_scan_is_cancelled`), and the Lua handle exposes
+    `umf.scan`/`scan_next`/`scan_count`/`scan_value`/`scan_cancel`/`scan_free`
+    with a `__gc` finaliser. The scan core gained `ScanNumber` / `read_number` /
+    `number_matches` and an exact API (`UmfScanValueEx`, `umf_scan_first_ex` /
+    `_next_ex` / `_value_at_ex`); the double entry points are now thin wrappers
+    over it. This fixes a real defect: `case UMF_SCAN_I64: *out = (double)v;`
+    rounded values above 2^53, so two distinct i64s could compare equal. The `_ex`
+    tests prove `0x0020000000000001` (2^53 + 1) is found and read back exactly, and
+    document that the legacy double path collapses it.
+- **Deliberately not done (and not stubbed).**
+  - **Visual hook argument inspection.** The Lua hook dispatch stub already spills
+    and forwards up to four integer register arguments (RCX/RDX/R8/R9) and returns
+    the callback's first result, but Studio has no visual inspector; stack and
+    floating-point arguments are not forwarded (documented limitation).
+  - **Local mod packaging.** Runtime manifest parsing and capability-enforcing
+    loading exist (`src/mods/umf_manifest.c`, `src/mods/umf_mod_loader.c`, with
+    tests), but there is no Studio packager/exporter and nothing produces a
+    distributable package.
+  - **Scoped, previewed string replacement.** The scanner can find strings;
+    replacement with a scope preview is not implemented.
+  - **Expanded CT UI.** Import covers value cheats only, with pointer chains and
+    AA scripts reported rather than executed; there is no table-tree editor.
+- **Tests.** `test_lua_text.cpp`, `test_ct_import.cpp`, `test_trainer_layout.cpp`
+  and the trainer tests run in the data gate (2363/0); `test_scan.c` adds the
+  exact-i64 checks and runs in `umf_test` (639/0). Admission 432/0, controller
+  402/0, ui-stack PASS.
+- **Manual rows.** Tests 40 (CT import), 41 (REPL history + error line) and 42
+  (layout reaches the exported .exe) in `manual_tests.md`; the `umf.scan()` path
+  is exercised by the scanner suite rather than a manual row.
+- **Blocking.** None for the implemented parts. The four "not done" items above
+  remain open Phase F scope; none is required by the F1/F2 exit gate, which the
+  implemented REPL plus exact typed cancellable scan satisfy.
+- **Done looks like.** A REPL (done), a cancellable `umf.scan()` with exact typed
+  i64 results (done), and CT/layout tooling that validates before it writes
+  (done for value cheats and layout). Packaging and string replacement remain the
+  honest open items.
+
 ### G — Automation layer (added 2026-12-02)
 
 - **Goal.** Keep every manual path exactly as certified, and add helpers that do
@@ -1524,24 +1600,6 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   checks. Data suite 2207/0.
 - **Manual rows.** Tests 34-37 in `manual_tests.md`.
 - **Blocking.** None. Extending to overlay-driven Auto-Track is future work.
-
-
-- **Goal.** Persistent-VM REPL with completion/error navigation; structured
-  cancellable `umf.scan()`; hook argument inspection; validated local packaging;
-  scoped string replace; expanded CT UI without over-claiming compatibility.
-- **Exit gate.** F1/F2: oversize requests never run truncated prefixes; callback
-  lifetime across disconnect/reload; i64 adjacency; cancellation inside C scans.
-  F3-F6: concurrent capture with explicit drops; argument/return preservation;
-  transactional package/CT failures; never auto-execute unsupported CE AA/Lua.
-- **Dependencies.** A4 identity, B scanning, C capture.
-- **Current status.** Engine Lua sandbox/hook exist
-  (`src/sandbox/umf_lua_sandbox.c`, `umf_lua_hook.c`); the runtime scanner has no
-  cancel/status contract and collapses i64 through double (per
-  `IMPLEMENTATION_PLAN.md`, not re-verified 2026-12-01 — **UNKNOWN** if changed).
-  The tool has no REPL. Status: **partial/not started** for the tool workbench.
-- **Blocking.** A4, B, C.
-- **Done looks like.** A REPL, a cancellable `umf.scan()` with typed i64 results,
-  and validated packaging with explicit refusals.
 
 **Ordering rule (from the plan).** A3/A4 → B → C → D → E → F. Prepare parallel
 work, but do not integrate or certify a dependent milestone before its

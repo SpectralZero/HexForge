@@ -731,6 +731,18 @@ typedef enum {
 
 typedef struct UmfScanSession UmfScanSession;
 
+/* Exact-typed scan value. Integer scans use `i64`; float scans use `f64`. Use the
+ * _ex entry points when the value is an integer wider than 2^53: the double-based
+ * umf_scan_first/next round such values, so an exact i64 scan would miss matches. */
+typedef struct {
+    int64_t i64;
+    double  f64;
+} UmfScanValueEx;
+
+UMF_API UmfScanSession* umf_scan_first_ex(UmfScanType type, UmfScanValueEx value);
+UMF_API int  umf_scan_next_ex(UmfScanSession* s, UmfScanCompare compare, UmfScanValueEx value);
+UMF_API bool umf_scan_value_at_ex(UmfScanSession* s, int i, UmfScanValueEx* out);
+
 /* Begin a scan for `value` (interpreted per type). Returns a session. */
 UMF_API UmfScanSession* umf_scan_first(UmfScanType type, double value);
 

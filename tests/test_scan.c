@@ -89,4 +89,38 @@ void run_scan_tests(void) {
         CHECK(sn != NULL && !umf_scan_is_cancelled(sn), "cancel: a fresh session is not cancelled");
         if (sn) umf_scan_free(sn);
     }
+
+    /* ── Exact i64: a value above 2^53 must match without a double round-trip ──
+     * 0x0020000000000001 rounds to 0x0020000000000000 as a double, so the legacy
+     * double API cannot distinguish it. The _ex API compares i64 exactly. */
+    {
+        static volatile int64_t big = 0;
+        big = (int64_t)0x0020000000000001LL;   /* 2^53 + 1, unrepresentable as double */
+        UmfScanValueEx want;
+        want.i64 = (int64_t)0x0020000000000001LL;
+        want.f64 = 0;
+
+        UmfScanSession* se = umf_scan_first_ex(UMF_SCAN_I64, want);
+        CHECK(se != NULL, "i64 exact: first scan begins");
+        if (se) {
+            void* r[64];
+            int rn = umf_scan_results(se, r, 64);
+            bool hit = false;
+            for (int i = 0; i < rn; i++) if (r[i] == (void*)&big) hit = true;
+            CHECK(hit, "i64 exact: an i64 above 2^53 is found by exact comparison");
+
+            UmfScanValueEx got;
+            int idx = -1;
+            for (int i = 0; i < rn; i++) if (r[i] == (void*)&big) idx = i;
+            CHECK(idx >= 0 && umf_scan_value_at_ex(se, idx, &got) && got.i64 == want.i64,
+                  "i64 exact: value_at_ex returns the exact 64-bit value");
+            umf_scan_free(se);
+        }
+
+        /* The legacy double entry point cannot represent 2^53+1: (double)want.i64
+         * equals (double)(want.i64 - 1), proving why _ex exists. */
+        double approx = (double)want.i64;
+        CHECK(approx == (double)(want.i64 - 1),
+              "i64 exact: a double round-trip collapses 2^53+1 (documents the _ex rationale)");
+    }
 }

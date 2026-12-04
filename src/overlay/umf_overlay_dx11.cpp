@@ -165,9 +165,10 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
         static LONG loggedFrames = 0;
         if (InterlockedIncrement(&loggedFrames) == 1) {
             const ImGuiIO& io = ImGui::GetIO();
-            UMF_INFO("Overlay: first draw frame: display %.0fx%.0f, vertices %d, rtv %s",
+            UMF_INFO("Overlay: first draw frame: display %.0fx%.0f, vertices %d, rtv %s, cb %s",
                      io.DisplaySize.x, io.DisplaySize.y,
-                     draw ? draw->TotalVtxCount : -1, g_rtv ? "ok" : "NULL");
+                     draw ? draw->TotalVtxCount : -1, g_rtv ? "ok" : "NULL",
+                     g_frame_cb ? "set" : "NULL");
         }
         if (g_rtv && draw && draw->TotalVtxCount > 0) {
             g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
@@ -260,18 +261,29 @@ bool umf_overlay_is_active(void) { return g_active; }
 static void draw_overlay_model() {
     if (!umf_overlay_model_enabled()) return;
     const int count = umf_overlay_model_count();
-    if (count <= 0) return;
 
-    ImGui::SetNextWindowSize(ImVec2(320, 0), ImGuiCond_FirstUseEver);
+    static LONG logged = 0;
+    if (InterlockedIncrement(&logged) == 1)
+        UMF_INFO("Overlay: drawing model, enabled=1, rows=%d", count);
+
+    // Always submit a window, even with zero rows. Returning early on an empty
+    // model produced 0 vertices and looked identical to "overlay not drawing at
+    // all"; a placeholder proves the graphics path and tells the user why it is
+    // empty (no Trainer cheats pushed yet).
+    ImGui::SetNextWindowSize(ImVec2(340, 0), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(40, 80), ImGuiCond_FirstUseEver);
     ImGui::Begin("HexForge", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    for (int i = 0; i < count; ++i) {
-        UmfOverlayRow row{};
-        if (!umf_overlay_model_get(i, &row)) continue;
-        bool on = row.on != 0;
-        ImGui::PushID(i);
-        if (ImGui::Checkbox(row.label, &on)) umf_overlay_model_toggle(i);
-        ImGui::PopID();
+    if (count <= 0) {
+        ImGui::TextDisabled("No cheats yet - add them in the Trainer tab.");
+    } else {
+        for (int i = 0; i < count; ++i) {
+            UmfOverlayRow row{};
+            if (!umf_overlay_model_get(i, &row)) continue;
+            bool on = row.on != 0;
+            ImGui::PushID(i);
+            if (ImGui::Checkbox(row.label, &on)) umf_overlay_model_toggle(i);
+            ImGui::PopID();
+        }
     }
     ImGui::End();
 }
