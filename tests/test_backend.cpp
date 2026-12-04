@@ -3197,7 +3197,65 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   error.find("advanced") != std::string::npos,
               "raw detour: without the acknowledgement it refuses to inject: " + error);
         check(hx::cheat_requires_acknowledgement(unack) && !hx::cheat_requires_acknowledgement(cheat),
-              "raw detour: the gate predicate is true only before the acknowledgement");
+               "raw detour: the gate predicate is true only before the acknowledgement");
+    }
+    {
+        // Reset must clear a raw detour's undo state. Without this, a re-attached
+        // session inherits rtReplace.ok from the dead process and silently does
+        // nothing on re-enable, and the cheat still claims to own memory.
+        Fixture f(true);
+        check(f.attach(error), "raw detour reset: fixture attaches");
+        hx::Cheat cheat;
+        cheat.kind = 4;
+        cheat.advanced = true;
+        strcpy_s(cheat.aob, "B8 01 00 00 00 C3");
+        strcpy_s(cheat.module, "sealed.exe");
+        cheat.script = "mov eax, 9";
+        const bool applied = hx::apply_patch_cheat(f.target, cheat, true, &error);
+        check(applied && cheat.rtReplace.ok && hx::code_cheat_owns_memory(cheat),
+              "raw detour reset: applied cheat owns memory before reset: " + error);
+        std::vector<hx::Cheat> copy{cheat};
+        hx::reset_code_cheat_state(copy);
+        check(cheat.rtReplace.ok, "raw detour reset: the live cheat is untouched by resetting a copy");
+        std::vector<hx::Cheat> live{cheat};
+        hx::reset_code_cheat_state(live);
+        check(!live[0].rtReplace.ok && !hx::code_cheat_owns_memory(live[0]) && !live[0].rtApplied,
+              "raw detour reset: reset clears rtReplace so a new session cannot inherit stale undo");
+        // Prove the consequence: after reset, enabling must really apply again, not
+        // short-circuit on a stale rtReplace.ok.
+        live[0].advanced = true;
+        error.clear();
+        const bool reapplied = hx::apply_patch_cheat(f.target, live[0], true, &error);
+        // The same fixture still holds the detour, so the AOB is genuinely absent.
+        // The bug was that a stale rtReplace.ok made apply return true SILENTLY,
+        // never touching the engine. Correct behaviour: it really runs the scan and
+        // reports that the pattern is gone. (A real re-attach sees a fresh process
+        // where the bytes are back, so this same path then applies.)
+        check(!reapplied && error.find("was not found") != std::string::npos && !live[0].rtReplace.ok,
+              "raw detour reset: after reset, re-enable runs the engine instead of short-circuiting: " + error);
+    }
+    {
+        // An armed raw detour must be visible to conflict detection so another
+        // patch cannot be armed over the same bytes.
+        Fixture f(true);
+        check(f.attach(error), "raw detour conflict: fixture attaches");
+        hx::Cheat cheat;
+        cheat.kind = 4;
+        cheat.advanced = true;
+        strcpy_s(cheat.label, "raw");
+        strcpy_s(cheat.aob, "B8 01 00 00 00 C3");
+        cheat.script = "mov eax, 9";
+        (void)hx::apply_patch_cheat(f.target, cheat, true, &error);
+        std::vector<hx::Cheat> cheats{cheat};
+        const auto busy = hx::armed_code_patches(f.target, cheats);
+        const uintptr_t site = cheat.rtReplace.site;
+        const bool listed = std::any_of(busy.begin(), busy.end(), [&](const hx::ActiveScript& s) {
+            return std::any_of(s.restore.begin(), s.restore.end(), [&](const auto& r) { return r.first == site; });
+        });
+        check(listed, "raw detour conflict: an armed raw detour is reported in the busy list");
+        const std::string conflict = hx::patch_conflict(site, 14, busy);
+        check(!conflict.empty() && conflict.find("raw") != std::string::npos,
+              "raw detour conflict: a second patch over the detour's bytes is refused, naming it: " + conflict);
     }
     {
         // A pattern that is not unique must be refused, not applied to a guess.

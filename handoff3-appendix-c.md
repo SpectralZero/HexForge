@@ -3351,3 +3351,48 @@ half-way here.
 
 Admission 432/0, data 2319/0 (x2), engine 631/0, controller 402/0, ui-stack PASS,
 code-write probe PASS, full Debug build clean.
+
+---
+
+## C.55 Two raw-detour state bugs found during the standing-by check
+
+Both are `kind 4` lifecycle bugs that the exported-trainer path does not hit (it
+loads a fresh document), but the *Studio* path does.
+
+### 1. Reset did not clear `rtReplace`
+
+`reset_code_cheat_state` cleared `rtScript`, `rtAddr`, `rtPid`, etc. for code
+cheats but **not** `rtReplace` (the kind-4 undo). So this sequence was broken:
+
+apply detour -> game closes or is re-attached -> `reset_code_cheat_state` runs ->
+`rtReplace.ok` is still true from the dead process -> `apply_patch_cheat(kind 4,
+enable)` hits `if (c.rtReplace.ok) return true;` and **silently does nothing**,
+and `code_cheat_owns_memory` keeps reporting owned memory for a patch that no
+longer exists.
+
+Fixed by clearing `c.rtReplace = ReplaceResult{}` in the reset.
+
+Regression: apply on the sealed fixture, reset a copy (live cheat untouched),
+reset a real copy (rtReplace.ok false, owns-memory false), then re-enable and
+prove it **runs the engine** (reports "pattern not found" against the still-patched
+same fixture, rather than the old silent `true`).
+
+### 2. An armed raw detour was invisible to conflict detection
+
+`armed_code_patches` collected kind-2 scripts, kind-1 NOP restore ranges, and the
+executable-lifetime list, but not kind-4 detours. A script or another detour could
+therefore be armed over the same bytes and undone out of order.
+
+Fixed by adding each armed kind-4 detour's `{site, original}` as a restore range,
+named `an armed raw detour (<label>)`.
+
+Regression: after applying a detour, `armed_code_patches` lists its site, and
+`patch_conflict(site, 14, busy)` refuses a second patch naming the detour.
+
+### Gates
+
+Admission 432/0; data **2327/0** on clean runs. One run aborted at 1517 with 4
+failures — the documented native detach flake (`STATUS_SINGLE_STEP`) aborting the
+native cycle mid-suite, unrelated to these changes; the next two runs were 2327/0.
+`hexforge_tool.exe` was **not** rebuilt (a running instance was under test); these
+edits compile into the data test and will reach the tool on the next build.

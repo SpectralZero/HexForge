@@ -157,6 +157,12 @@ inline void reset_code_cheat_state(std::vector<Cheat>& cheats) {
         c.rtAddr = 0;
         c.rtOrigLen = 0;
         c.rtScript = ActiveScript{};
+        // kind 4 keeps its undo in rtReplace. It must be cleared too: otherwise a
+        // re-attached session inherits rtReplace.ok from the dead process, so
+        // apply_patch_cheat believes the detour is "already applied" and silently
+        // does nothing, and code_cheat_owns_memory stays true for a patch that no
+        // longer exists.
+        c.rtReplace = ReplaceResult{};
         c.rtError.clear();
     }
 }
@@ -169,6 +175,16 @@ inline std::vector<ActiveScript> armed_code_patches(const Target& target, const 
     for (const auto& c : cheats)
         if (c.kind == 2 && code_cheat_owns_memory(c))
             v.push_back(c.rtScript);
+    // An armed raw detour (kind 4) owns the instructions it replaced, so its range
+    // must be visible to conflict detection too. Without this, a script or another
+    // detour could be armed over the same bytes and undo them out of order.
+    for (const auto& c : cheats)
+        if (c.kind == 4 && c.rtReplace.ok && !c.rtReplace.original.empty()) {
+            ActiveScript raw;
+            raw.name = std::string("an armed raw detour (") + c.label + ")";
+            raw.restore.push_back({c.rtReplace.site, c.rtReplace.original});
+            v.push_back(std::move(raw));
+        }
     ActiveScript nops;
     nops.name = "an armed AOB patch cheat";
     for (const auto& c : cheats)
