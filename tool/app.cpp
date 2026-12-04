@@ -26,6 +26,7 @@
 #include <commdlg.h>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include <d3d11.h>
@@ -2085,9 +2086,12 @@ static void drawPointerScan(App& app) {
     if (ImGui::Button("Scan", ImVec2(90, 0))) start_pointer_scan(app);
     if (!attached || scanning) ImGui::EndDisabled();
     ImGui::SameLine();
-    if (!attached || scanning || app.ptrRevalidating.load() || app.ptrChains.empty()) ImGui::BeginDisabled();
+    // Use the frame's snapshot (`revalidating`), not a fresh atomic read: reading
+    // the live flag again at EndDisabled is the same bug as the Auto Asm block --
+    // the worker can finish between the two reads and unbalance the ImGui stack.
+    if (!attached || scanning || revalidating || app.ptrChains.empty()) ImGui::BeginDisabled();
     if (ImGui::Button("Revalidate")) start_ptr_revalidate(app);
-    if (!attached || scanning || app.ptrRevalidating.load() || app.ptrChains.empty()) ImGui::EndDisabled();
+    if (!attached || scanning || revalidating || app.ptrChains.empty()) ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Re-resolve every path now. Do this after a game restart:\n"
                           "paths that still go green are the stable ones worth keeping.");
@@ -2971,11 +2975,16 @@ static void drawAutoAsm(App& app) {
     };
     poll_script();
 
-    if (!canRun || app.aaRunning.load()) ImGui::BeginDisabled();
+    // Evaluate the disabled condition ONCE. Reading app.aaRunning twice is a bug:
+    // the worker can finish between BeginDisabled and EndDisabled, so the second
+    // read is false and ImGui::EndDisabled() runs with nothing on its stack
+    // ("Calling EndDisabled() too many times!").
+    const bool scriptBusy = !canRun || app.aaRunning.load();
+    if (scriptBusy) ImGui::BeginDisabled();
     if (ImGui::Button("Enable (apply)")) run_script(false);
     ImGui::SameLine();
     if (ImGui::Button("Check (no writes)")) run_script(true);
-    if (!canRun || app.aaRunning.load()) ImGui::EndDisabled();
+    if (scriptBusy) ImGui::EndDisabled();
     if (app.aaRunning.load()) {
         ImGui::SameLine();
         ImGui::ProgressBar(app.aaProgress.load(), ImVec2(160, 0));
@@ -7223,6 +7232,20 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         drawUI(app);
+        // Every BeginDisabled must be matched by one EndDisabled. An unbalanced
+        // stack is what produced the "Calling EndDisabled() too many times!"
+        // assertion. Catching it here, one frame after the imbalance, names the
+        // exact frame instead of crashing later in an unrelated widget.
+#if !defined(NDEBUG)
+        if (ImGuiContext* frameCtx = ImGui::GetCurrentContext()) {
+            if (frameCtx->DisabledStackSize != 0) {
+                std::fprintf(stderr,
+                             "[ui] unbalanced ImGui disabled stack: %d Begin/End pair(s) not closed\n",
+                             (int)frameCtx->DisabledStackSize);
+                assert(frameCtx->DisabledStackSize == 0 && "BeginDisabled/EndDisabled mismatch");
+            }
+        }
+#endif
         ImGui::Render();
 
         const float clear[4] = { 0.02f, 0.03f, 0.05f, 1.0f };

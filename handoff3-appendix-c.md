@@ -2919,3 +2919,74 @@ ownership and that an AOB-resolved script applies and undoes exactly.
 Data 2287/0 (three clean runs), engine 631/0, controller 402/0, code-write probe
 PASS, 32-bit probe PASS, full Debug build clean. Native cycles intermittently hit
 the documented detach flake (exit 0x80000004), unrelated to these changes.
+
+---
+
+## C.49 ImGui "EndDisabled() too many times" on Auto Asm Check — fixed, with a guard
+
+### Root cause
+
+The button block read the worker flag twice:
+
+```cpp
+if (!canRun || app.aaRunning.load()) ImGui::BeginDisabled();
+...
+if (!canRun || app.aaRunning.load()) ImGui::EndDisabled();
+```
+
+`aaRunning` is set to false by the worker when the job finishes. If that happened
+between the two reads, `BeginDisabled` was skipped and `EndDisabled` still ran, so
+ImGui popped an empty stack: "Calling EndDisabled() too many times!".
+
+The same pattern existed in the Pointer Scan tab: `app.ptrRevalidating.load()` was
+read at both `BeginDisabled` and `EndDisabled` (a cached `revalidating` snapshot
+already existed one line above and was not used).
+
+### Fix
+
+- Auto Asm: evaluate once into `const bool scriptBusy`, use it for both calls.
+- Pointer Scan: use the existing frame snapshot `revalidating` (not a fresh atomic
+  read) for both calls.
+
+### Systemic audit
+
+Every `if (cond) BeginDisabled` / `if (cond) EndDisabled` pair in app.cpp was
+listed and checked for (a) the condition re-reading a live atomic and (b) an early
+return between them. All other pairs depend on values that cannot change inside a
+frame (`!attached`, `!canBack`, `!connected`, cached `scanning`, etc.), or use the
+`BeginDisabled(bool)` overload whose `EndDisabled` is unconditional and therefore
+always matched.
+
+### Guard against recurrence (and a test for the guard)
+
+The frame loop now asserts the ImGui disabled stack is empty immediately after
+`drawUI`, before `Render`, in Debug:
+
+```
+[ui] unbalanced ImGui disabled stack: N Begin/End pair(s) not closed
+assert(DisabledStackSize == 0 && "BeginDisabled/EndDisabled mismatch")
+```
+
+`tests/test_ui_stack.cpp` -> `hexforge_ui_stack_test` runs ImGui headless and proves
+the exact field the guard reads behaves as assumed:
+
+```
+[ ok ] balanced: two BeginDisabled and two EndDisabled leave the stack empty
+[ ok ] balanced: no disabled calls leave the stack empty
+[ ok ] imbalance: a missing EndDisabled leaves one entry (guard would fire)
+[ ok ] imbalance: a lone BeginDisabled leaves one entry (guard would fire)
+[ ok ] imbalance does not persist across frames
+ui-stack verdict: PASS
+```
+
+Writing that test also established a fact worth recording: Dear ImGui **already**
+asserts at `EndFrame` on an unbalanced stack ("Missing EndDisabled()"), so the
+window in which this can silently corrupt state is one frame. The new check fires
+earlier in that frame and prints the count, so the next occurrence names the exact
+frame instead of surfacing later in an unrelated widget.
+
+### Gates
+
+Data 2287/0 (three clean runs; one run hit the documented native detach flake),
+engine 631/0, controller 402/0, ui-stack PASS, code-write probe PASS, 32-bit probe
+PASS, full Debug build clean.

@@ -349,6 +349,12 @@ target_include_directories(hexforge_code_write_probe PRIVATE ${CMAKE_SOURCE_DIR}
 target_link_libraries(hexforge_code_write_probe PRIVATE Zydis::Zydis advapi32)
 add_dependencies(hexforge_code_write_probe hexforge_patch_fixture)
 
+# Proves the end-of-frame ImGui disabled-stack guard detects an imbalance.
+add_executable(hexforge_ui_stack_test
+    tests/test_ui_stack.cpp
+)
+target_link_libraries(hexforge_ui_stack_test PRIVATE imgui::imgui)
+
 # Deterministic ownership failures run independently of real process fixtures.
 add_executable(hexforge_controller_test
     tests/test_debug_controller.cpp
