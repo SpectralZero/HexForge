@@ -72,6 +72,7 @@ in the middle of a test.
 | 40 | Import a Cheat Engine .CT table | 6 | none |
 | 41 | Lua REPL with history and error line | 8 | none |
 | 42 | Trainer layout reaches the exported .exe | 10 | 25b |
+| 43 | Raw detour infinite-ammo trainer survives a restart | 20 | 35 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2060,6 +2061,118 @@ Step 2 observed: ___
 Step 3 observed: ___
 Step 4 observed: ___
 Step 5 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 43: Build an infinite-ammo raw detour trainer that survives a restart
+
+**Purpose:** Proves the unproven "raw detour" path: inject your own code at the
+instruction that changes ammo, save it as a trainer cheat, export a standalone
+.exe, and have it re-find and re-apply after a game restart.
+
+**Prerequisites:**
+- The game is running, in game, and you can fire a weapon.
+- HexForge is attached to the game.
+- You have the code pattern for the ammo-decrement instruction and the register it
+  uses. If you do not, do test 35 first: **Make Sig** on the Find Writes hit gives
+  you a restart-proof pattern. The instruction text you need is shown in Disasm
+  (for example `mov [rcx+0x20], eax`, or `sub [rcx+0x14], eax`).
+- Write the pattern here: __________
+- Write the instruction text here: __________
+
+**Expected duration:** 20 minutes
+
+**Steps:**
+
+1. Click the **Trainer** tab and click **Add raw detour**.
+   Expected: a new row appears labelled **raw detour** with **raw (unacknowledged)**
+   in its address column, and the log tells you to fill it in.
+
+2. Click the **i** button on that row.
+   Expected: a red banner reading "Unproven / author's responsibility", plus fields
+   for a location pattern, a module, a code box, and the acknowledgement checkbox.
+
+3. Type your pattern into the **location pattern** box.
+   Expected: the box holds the hex bytes and `??` wildcards.
+
+4. Type the game's module name (for example `re3.exe`) into the **module** box, or
+   leave it empty to scan the whole process.
+   Expected: the box holds the module name or is empty.
+
+5. In the code box, type a line that writes a large value the way the game does,
+   for example if the instruction was `mov [rcx+0x20], eax` type:
+
+   ```
+   mov dword ptr [rcx+0x20], 999
+   ```
+
+   Expected: the text is in the code box.
+
+6. Leave the acknowledgement box **unticked**, close the popup, and tick the
+   row's **Freeze** box in the main list.
+   Expected: the row un-ticks itself and the log says the acknowledgement is
+   required. The cheat does NOT turn on.
+
+7. Open the **i** popup again, tick **"I understand this injects custom logic and
+   cannot be certified"**, and close it.
+   Expected: the checkbox stays ticked and the row now reads **raw detour**
+   (acknowledged).
+
+8. Tick the row's **Freeze** box.
+   Expected: the row shows **ON**.
+
+9. Go to the game and fire several shots.
+   Expected: the ammo no longer drops below 999 (or stays at 999).
+
+10. Return to HexForge, untick **Freeze**, and fire once.
+    Expected: ammo drops by one again; the row shows off.
+
+11. Tick **Freeze** again, click **Save**, then **Export Trainer (.exe)** and save
+    to your Desktop.
+    Expected: a message shows the saved .exe path.
+
+12. Close HexForge completely, then close the game completely and reopen it, and
+    load your save so you are in game again.
+    Expected: the game runs normally with normal ammo behaviour.
+
+13. Double-click the exported .exe on your Desktop.
+    Expected: the trainer window opens with your raw detour row.
+
+14. In the trainer window, attach to the game if it asks, then tick the row's
+    **freeze** box.
+    Expected: the box ticks and the row shows **ON**.
+
+15. Go to the game and fire several shots.
+    Expected: ammo no longer drops below 999.
+
+**PASS if:** the detour applied in HexForge (step 9), reverted cleanly (step 10),
+and after a full restart the exported trainer re-found the site and applied it
+(step 15).
+
+**FAIL if:** the detour refuses with a pattern error you did not expect, the game
+closes, or the exported trainer cannot attach or apply after restart.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
+Step 8 observed: ___
+Step 9 observed: ___
+Step 10 observed: ___
+Step 11 observed: ___
+Step 12 observed: ___
+Step 13 observed: ___
+Step 14 observed: ___
+Step 15 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
