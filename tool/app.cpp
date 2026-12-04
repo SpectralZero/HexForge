@@ -24,6 +24,7 @@
 #include <Zydis/Zydis.h>
 #include <dbghelp.h>
 #include <commdlg.h>
+#include <shellapi.h>
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -586,6 +587,13 @@ struct App {
     int luaHistoryIndex = -1;
     std::string luaTranscript;
     int luaErrorLine = 0;
+    // Async Lua: evalLua runs on a runtime worker, so a long scan never blocks
+    // this UI or trips the 5s RPC watchdog. Pending id 0 = idle.
+    uint64_t luaPending = 0;
+    uint64_t luaPendingStart = 0;
+    std::string luaPendingCode;
+    bool luaPendingRepl = false;
+    float rtLogHeight = 220.0f;   // resizable Runtime log-stream height
     // In-game overlay: rows are pushed to the runtime, which draws them over the
     // target; in-game toggles are polled back and applied here.
     bool overlayArmed = false;
@@ -4231,6 +4239,89 @@ static void overlay_poll_toggles(App& app) {
     }
 }
 
+/* Extract and unescape a string field from a small JSON object. Used to show the
+ * real Lua error from evalLua's reply, which the runtime now includes. */
+static std::string json_string_field(const std::string& json, const char* key) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return {};
+    p += pat.size();
+    std::string out;
+    for (; p < json.size(); ++p) {
+        char c = json[p];
+        if (c == '"') break;
+        if (c == '\\' && p + 1 < json.size()) {
+            char e = json[++p];
+            switch (e) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                default:  out += e;    break;
+            }
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+static bool lua_reply_ok(const std::string& res) {
+    return res.find("\"ok\":true") != std::string::npos;
+}
+
+static std::string lua_reply_text(const std::string& res) {
+    if (lua_reply_ok(res)) return "ok";
+    std::string err = json_string_field(res, "error");
+    return err.empty() ? res : ("error: " + err);
+}
+
+// Submit a Lua chunk without blocking the UI. The reply is collected by
+// poll_lua_pending() on a later frame, however long the chunk takes.
+static void lua_submit(App& app, const std::string& code, bool repl) {
+    if (!app.rt.connected()) { app.rtOutput = "error: not connected"; return; }
+    if (app.luaPending) { app.toast("a Lua chunk is still running"); return; }
+    std::string err;
+    uint64_t id = app.rt.request("evalLua", "{\"code\":\"" + json_escape(code) + "\"}", err);
+    if (!id) { app.rtOutput = "error: " + err; return; }
+    app.luaPending = id;
+    app.luaPendingStart = GetTickCount64();
+    app.luaPendingCode = code;
+    app.luaPendingRepl = repl;
+    if (repl) {
+        app.luaTranscript += "> " + code + "\n";
+        if (app.luaTranscript.size() > 40000)
+            app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
+    } else {
+        app.rtOutput = "running...";
+    }
+}
+
+// Collect a finished async Lua reply. Safe to call every frame from any tab.
+static void poll_lua_pending(App& app) {
+    if (!app.luaPending) return;
+    std::string res;
+    if (!app.rt.take_result(app.luaPending, res)) {
+        if (!app.rt.connected()) {
+            app.luaPending = 0;
+            app.rtOutput = "error: the runtime disconnected while Lua was running";
+            app.luaPendingCode.clear();
+        }
+        return;
+    }
+    const bool ok = lua_reply_ok(res);
+    const std::string text = lua_reply_text(res);
+    if (app.luaPendingRepl) {
+        app.luaTranscript += text + "\n\n";
+        if (app.luaTranscript.size() > 40000)
+            app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
+    } else {
+        app.rtOutput = text;
+    }
+    app.luaErrorLine = ok ? 0 : hx::lua_error_line(text);
+    app.luaPending = 0;
+    app.luaPendingCode.clear();
+}
+
 static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) app.refreshProcs();
     ImGui::SameLine();
     ImGui::TextDisabled("%zu runtime%s detected", app.runtimePids.size(),
@@ -4398,18 +4489,20 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
           "\n"
           "umf.log(string.format(\"cave %X at %X (%d bytes)\", cave, site, len))\n"
           "-- undo:  umf.write_bytes(site, orig); umf.free(cave)\n" },
-        { "Ammo floor freeze (scan + per-frame)",
-          "-- 1) Scan for the current ammo value. Type 2 = I32.\n"
-          "h = umf.scan(2, 30)\n"
+        { "Ammo floor freeze (scoped scan + per-frame)",
+          "-- Scan only writable memory (heap/data): far faster than whole-process.\n"
+          "-- Type 2 = I32. Use \"re3.exe\" instead to scan just the module image.\n"
+          "-- Run Lua runs in the background, so the window stays responsive.\n"
+          "h = umf.scan(2, 30, \"writable\")\n"
           "umf.log(\"candidates: \" .. umf.scan_count(h))\n"
           "for i = 0, math.min(umf.scan_count(h), 8) - 1 do\n"
           "  umf.log(string.format(\"  [%d] 0x%X = %d\", i,\n"
           "           umf.scan_addr(h, i), umf.scan_value(h, i)))\n"
           "end\n"
-          "-- 2) Fire one shot, then narrow (3 = DECREASED, 0 = EXACT):\n"
+          "-- Fire one shot, then narrow (3 = DECREASED vs the value you pass):\n"
           "--    umf.scan_next(h, 3, 30)\n"
           "--    umf.scan_next(h, 0, 29)\n"
-          "-- 3) Freeze at 30 by re-writing it every frame (no code detour):\n"
+          "-- Freeze at 30 by re-writing it every frame (no code detour):\n"
           "--    ammo = umf.scan_addr(h, 0)\n"
           "--    umf.on_frame(function()\n"
           "--      if umf.read_i32(ammo) < 30 then umf.write_i32(ammo, 30) end\n"
@@ -4473,13 +4566,14 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     }
 
     if (!connected) ImGui::BeginDisabled();
-    if (ImGui::Button("Run Lua")) {
-        std::string params = "{\"code\":\"" + json_escape(app.luaCode) + "\"}";
-        std::string err;
-        std::string res = app.rt.call("evalLua", params, err);
-        app.rtOutput = res.empty() ? ("error: " + err) : res;
-        // Extract the failing line so the preview can point at it.
-        app.luaErrorLine = res.empty() ? hx::lua_error_line(err) : 0;
+    const bool luaBusy = app.luaPending != 0;
+    if (luaBusy) ImGui::BeginDisabled();
+    if (ImGui::Button("Run Lua") && !luaBusy) lua_submit(app, app.luaCode, false);
+    if (luaBusy) ImGui::EndDisabled();
+    if (luaBusy) {
+        ImGui::SameLine();
+        const double secs = (GetTickCount64() - app.luaPendingStart) / 1000.0;
+        ImGui::TextDisabled("running for %.1fs (UI stays responsive; a whole-process scan can take a while)", secs);
     }
     if (!connected) ImGui::EndDisabled();
 
@@ -4493,7 +4587,7 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
                                                       : app.luaTranscript.c_str());
     ImGui::EndChild();
     ImGui::SetNextItemWidth(-1);
-    if (!connected) ImGui::BeginDisabled();
+    if (!connected || luaBusy) ImGui::BeginDisabled();
     auto historyCallback = [](ImGuiInputTextCallbackData* data) -> int {
         App* self = static_cast<App*>(data->UserData);
         if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory && self) {
@@ -4520,17 +4614,12 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
                                          ImGuiInputTextFlags_EnterReturnsTrue |
                                              ImGuiInputTextFlags_CallbackHistory,
                                          historyCallback, &app);
-    if (!connected) ImGui::EndDisabled();
-    if (submit && app.luaPrompt[0]) {
+    if (!connected || luaBusy) ImGui::EndDisabled();
+    if (submit && !luaBusy && app.luaPrompt[0]) {
         const std::string code = app.luaPrompt;
         app.luaHistory.push_back(code);
         app.luaHistoryIndex = -1;
-        std::string err;
-        std::string res = app.rt.call("evalLua", "{\"code\":\"" + json_escape(code) + "\"}", err);
-        app.luaTranscript += "> " + code + "\n";
-        app.luaTranscript += (res.empty() ? ("error: " + err) : res) + "\n\n";
-        app.luaErrorLine = res.empty() ? hx::lua_error_line(err) : 0;
-        if (app.luaTranscript.size() > 40000) app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
+        lua_submit(app, code, true);
         app.luaPrompt[0] = '\0';
         ImGui::SetKeyboardFocusHere(-1);
     }
@@ -4539,9 +4628,9 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     ImGui::SameLine();
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
-    ImGui::TextDisabled("API: read/write_*, read/write_bytes, aob, nop, module_base, resolve, hook,\n"
-                        "call_original, log, alloc/free/assemble/detour/protect, scan/scan_next/\n"
-                        "scan_addr/scan_value/scan_cancel, and on_frame/off_frame (per-frame tick).");
+    ImGui::TextDisabled("API: read/write_*, aob, nop, module_base, resolve, hook, log,\n"
+                        "alloc/free/assemble/detour/protect, scan(type, value [, \"writable\"|module]),\n"
+                        "scan_next/scan_addr/scan_value, and on_frame/off_frame.");
 
     ImGui::TextUnformatted("Response:");
     ImGui::BeginChild("rtresp", ImVec2(0, 110), true);
@@ -4549,12 +4638,49 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     ImGui::EndChild();
 
     ImGui::TextUnformatted("Runtime log stream:");
-    ImGui::BeginChild("rtlog", ImVec2(0, 0), true);
+    if (ImGui::Button("Copy Log")) {
+        std::string all;
+        for (const auto& s : app.rt.logs()) { all += s; all += '\n'; }
+        ImGui::SetClipboardText(all.c_str());
+        app.toast("runtime log copied");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Open in Notepad")) {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring path = std::wstring(tmp) + L"hexforge-runtime-log.txt";
+        std::string all;
+        for (const auto& s : app.rt.logs()) { all += s; all += '\n'; }
+        std::string error;
+        if (hx::save_file(path, all, &error)) {
+            ShellExecuteW(nullptr, L"open", L"notepad.exe", path.c_str(), nullptr, SW_SHOWNORMAL);
+        } else {
+            app.addlog("could not write the runtime log: " + error);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear stream")) app.rt.clear_logs();
+    ImGui::SameLine();
+    ImGui::TextDisabled("drag the splitter below the box to resize");
+
+    ImGui::BeginChild("rtlog", ImVec2(0, app.rtLogHeight), true);
     const auto& lg = app.rt.logs();
     size_t shown = std::min<size_t>(lg.size(), 400);
     for (size_t i = lg.size() - shown; i < lg.size(); ++i) ImGui::TextUnformatted(lg[i].c_str());
     if (lg.empty()) ImGui::TextDisabled("(no log notifications)");
     ImGui::EndChild();
+
+    /* Horizontal splitter: a full-width invisible button whose drag changes the
+     * box height. Without it the box used the leftover content height, which
+     * collapsed to a few pixels inside a scrolling tab. */
+    ImGui::InvisibleButton("##rtlogsplit", ImVec2(-1, 6));
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    if (ImGui::IsItemActive()) {
+        app.rtLogHeight += ImGui::GetIO().MouseDelta.y;
+        app.rtLogHeight = std::clamp(app.rtLogHeight, 80.0f, 900.0f);
+    }
+    ImGui::Separator();
 }
 
 static int hk_index(int vk) { return hx::hk_key_index(hx::hk_vk_of(vk)); }
@@ -5560,6 +5686,7 @@ static void tick_trainer(App& app) {
 
 static void drawUI(App& app) {
     if (app.rt.connected()) app.rt.pump();
+    poll_lua_pending(app);
     if (app.editAddr && (!app.target.attached() || app.editPid != app.target.pid())) cancel_scalar_edit(app);
     if (app.structEdit >= 0 && (!app.target.attached() || app.structEditPid != app.target.pid())) cancel_struct_edit(app);
 

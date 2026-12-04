@@ -30,6 +30,11 @@ static SRWLOCK   g_sub_lock   = SRWLOCK_INIT;
 static bool      g_subscribed = false;
 static wchar_t   g_pipe_name[128];
 
+/* evalLua runs on its own thread so the pipe thread stays free to answer
+ * overlayPoll and other short requests while a long Lua scan runs. One eval at a
+ * time: a second request while busy is refused rather than silently queued. */
+static volatile LONG g_eval_busy = 0;
+
 extern UmfTrampolinePool   g_trampoline_pool;
 extern UmfMitigationStatus g_mitigations;
 
@@ -133,8 +138,49 @@ static void send_error(const char* id, int code, const char* msg) {
     pipe_write(buf);
 }
 
-static void handle_request(const char* line) {
-    char id[64];
+/* ── evalLua worker ──
+ * A long Lua chunk (a whole-process scan) used to run on the pipe thread, so
+ * the thread could not read the next request and the client's 5s RPC watchdog
+ * fired while the scan was still running. The eval now runs here; the pipe
+ * thread keeps serving other methods, and the reply is sent when the chunk
+ * finishes. */
+typedef struct {
+    char  id[64];
+    char* code;
+} EvalJob;
+
+static DWORD WINAPI eval_worker(LPVOID param) {
+    EvalJob* job = (EvalJob*)param;
+    struct lua_State* L = umf_lua_eval_state();
+    if (!L) {
+        send_error(job->id, -32603, "cannot create sandbox");
+    } else {
+        umf_lua_exec_lock();
+        bool ok = umf_lua_run_string(L, job->code);
+        umf_lua_exec_unlock();
+        /* Mark idle *before* replying so a client that sees the reply never
+         * races a still-busy flag, and the next evalLua is accepted. */
+        InterlockedExchange(&g_eval_busy, 0);
+        if (ok) {
+            send_result(job->id, "{\"ok\":true}");
+        } else {
+            char esc[1024];
+            json_escape(umf_lua_last_error(), esc, sizeof(esc));
+            char res[1200];
+            snprintf(res, sizeof(res), "{\"ok\":false,\"error\":\"%s\"}", esc);
+            send_result(job->id, res);
+        }
+        free(job->code);
+        free(job);
+        return 0;
+    }
+    InterlockedExchange(&g_eval_busy, 0);
+    free(job->code);
+    free(job);
+    return 0;
+}
+
+static void handle_request(const char* line) {    char id[64];
     json_get_id(line, id, sizeof(id));
 
     char method[64];
@@ -221,14 +267,32 @@ static void handle_request(const char* line) {
             send_error(id, -32602, "missing 'code'");
             return;
         }
-        /* Persistent sandbox so hooks installed by the script keep working
-         * after this call returns; execution is serialized with hook callbacks. */
-        struct lua_State* L = umf_lua_eval_state();
-        if (!L) { send_error(id, -32603, "cannot create sandbox"); return; }
-        umf_lua_exec_lock();
-        bool ok = umf_lua_run_string(L, code);
-        umf_lua_exec_unlock();
-        send_result(id, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+        if (InterlockedCompareExchange(&g_eval_busy, 1, 0) != 0) {
+            send_error(id, -32000, "a Lua eval is already running");
+            return;
+        }
+        EvalJob* job = (EvalJob*)calloc(1, sizeof(*job));
+        char* dup = job ? (char*)malloc(strlen(code) + 1) : NULL;
+        if (!job || !dup) {
+            free(job);
+            free(dup);
+            InterlockedExchange(&g_eval_busy, 0);
+            send_error(id, -32603, "out of memory");
+            return;
+        }
+        strcpy(dup, code);
+        strncpy(job->id, id, sizeof(job->id) - 1);
+        job->id[sizeof(job->id) - 1] = '\0';
+        job->code = dup;
+        HANDLE th = CreateThread(NULL, 0, eval_worker, job, 0, NULL);
+        if (!th) {
+            InterlockedExchange(&g_eval_busy, 0);
+            free(job->code);
+            free(job);
+            send_error(id, -32603, "cannot start the Lua worker");
+            return;
+        }
+        CloseHandle(th);   /* detached: the worker owns job memory */
 
     } else if (strcmp(method, "overlayBegin") == 0) {
         umf_overlay_model_clear();

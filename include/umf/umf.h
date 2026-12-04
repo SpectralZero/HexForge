@@ -739,9 +739,29 @@ typedef struct {
     double  f64;
 } UmfScanValueEx;
 
+/* Where a first scan looks. A whole-process scan visits every committed readable
+ * region (slow on a large game); MOST useful values live in writable memory, so
+ * UMF_SCAN_SCOPE_WRITABLE is the practical default for a heap value such as ammo.
+ * UMF_SCAN_SCOPE_MODULE confines the scan to one loaded module's image (code and
+ * static data), and UMF_SCAN_SCOPE_RANGE to an explicit [start, start+size). */
+typedef enum {
+    UMF_SCAN_SCOPE_ALL = 0,
+    UMF_SCAN_SCOPE_WRITABLE,
+    UMF_SCAN_SCOPE_MODULE,
+    UMF_SCAN_SCOPE_RANGE,
+} UmfScanScope;
+
 UMF_API UmfScanSession* umf_scan_first_ex(UmfScanType type, UmfScanValueEx value);
 UMF_API int  umf_scan_next_ex(UmfScanSession* s, UmfScanCompare compare, UmfScanValueEx value);
 UMF_API bool umf_scan_value_at_ex(UmfScanSession* s, int i, UmfScanValueEx* out);
+
+/* Scoped first scan. `module_name` is used only for UMF_SCAN_SCOPE_MODULE
+ * (NULL/"" = main executable); `range_start`/`range_size` only for
+ * UMF_SCAN_SCOPE_RANGE. Returns NULL when the scope cannot be resolved (e.g. an
+ * unloaded module), never a silently empty whole-process scan. */
+UMF_API UmfScanSession* umf_scan_first_scope_ex(UmfScanType type, UmfScanValueEx value,
+                                                UmfScanScope scope, const char* module_name,
+                                                const void* range_start, size_t range_size);
 
 /* Begin a scan for `value` (interpreted per type). Returns a session. */
 UMF_API UmfScanSession* umf_scan_first(UmfScanType type, double value);
@@ -1158,6 +1178,10 @@ UMF_API void umf_lua_setup_api(struct lua_State* L, UmfMod* mod);
 /* Compile and run a Lua chunk. Returns true on success. */
 UMF_API bool umf_lua_run_string(struct lua_State* L, const char* chunk);
 
+/* Message of the last failure on this thread, or "" if the last run succeeded.
+ * Valid until the next umf_lua_run_string on the same thread. */
+UMF_API const char* umf_lua_last_error(void);
+
 /* Persistent sandbox for interactive eval (Runtime tab / IPC evalLua). Lazily
  * created and kept alive so hooks installed from a script keep working after
  * the call returns. Lua execution is serialized with the exec lock below so an
@@ -1165,6 +1189,9 @@ UMF_API bool umf_lua_run_string(struct lua_State* L, const char* chunk);
 UMF_API struct lua_State* umf_lua_eval_state(void);
 UMF_API void umf_lua_exec_lock(void);
 UMF_API void umf_lua_exec_unlock(void);
+/* Non-blocking lock attempt. The per-frame tick uses this so a long interactive
+ * eval (a whole-process scan) can never stall the render thread. */
+UMF_API bool umf_lua_exec_try_lock(void);
 
 /* Run the callbacks registered with Lua `umf.on_frame(fn)` once. The host calls
  * this from a per-frame tick (the Present hook). Callbacks run under the exec

@@ -1548,6 +1548,17 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
     register; callbacks run under the exec lock with a 1M-instruction budget, and
     one that raises is logged once and removed. `umf.resolve` also accepts the
     documented two-argument `("dll","func")` form.
+  - **Scoped and asynchronous scanning.** `umf.scan(type, value [, scope])` now
+    accepts `"writable"` (committed writable pages only: heap/stack/data — the
+    fast, practical scope for a live value), a module name (its image only), or
+    `{base=,size=}` for an explicit range (`umf_scan_first_scope_ex`). An
+    unresolved module returns NULL plus an error rather than silently scanning
+    the whole process. In the tool, `evalLua` runs on a runtime worker thread, so
+    the pipe thread still answers overlay polling and the UI cannot freeze or hit
+    the 5s RPC timeout while a scan runs; the Studio issues it asynchronously and
+    polls for the reply. The per-frame tick now try-locks, so a long eval skips a
+    tick instead of stalling Present. The Runtime log stream is resizable and has
+    Copy Log / Open in Notepad buttons.
 - **Deliberately not done (and not stubbed).**
   - **Visual hook argument inspection.** The Lua hook dispatch stub already spills
     and forwards up to four integer register arguments (RCX/RDX/R8/R9) and returns

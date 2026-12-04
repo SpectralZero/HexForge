@@ -3828,3 +3828,43 @@ Tests: Lua hook suite 16/0 (adds refusal on a non-REPL sandbox, two host ticks,
 removal stops ticking), scan suite 20/0 (adds address lookup + out-of-range
 refusal), full `umf_test` 647/0. Admission 432/0, data 2363/0, controller
 402/0, ui-stack PASS. `umf_runtime.dll` and `hexforge_tool.exe` relinked.
+
+## C.64 Lua scans no longer freeze Studio; scoped scans; resizable log
+
+Manual use of `umf.scan(2, 64)` exposed three problems, two of them real design
+defects rather than tuning:
+
+1. **The pipe thread ran evalLua inline.** A whole-process scan held the only IPC
+   dispatch thread for ~20s, so the client's 5s RPC watchdog fired ("rpc timeout")
+   even though the scan was healthy, and every overlayPoll queued behind it.
+   `evalLua` now runs on a worker thread: the pipe thread stays free, a second
+   eval is refused with -32000 rather than queued, and the reply (now including
+   the Lua error text via `umf_lua_last_error`) is sent when the chunk finishes.
+   The IPC test proves a 40M-instruction chunk does not block `ping` and that a
+   concurrent eval is refused.
+2. **The tool called evalLua synchronously.** Even with a responsive runtime, a
+   5s blocking call in the UI thread freezes the window. RuntimeClient gained an
+   async request/take_result pair (replies are now kept by id instead of being
+   dropped), and Run Lua / the REPL issue the chunk and poll once per frame.
+   The prompt shows elapsed time; a long scan no longer blocks the UI.
+3. **A long eval could stall the render thread.** `umf_lua_frame_tick` took the
+   exec lock unconditionally, so an eval held it across the whole scan and
+   Present waited. It now try-locks and simply skips that frame's tick.
+
+**Scoped scans** were the actual request, and are now first-class:
+`umf_scan_first_scope_ex(type, value, scope, module, range_start, range_size)`
+with `ALL`, `WRITABLE`, `MODULE`, `RANGE`. Lua exposes it as
+`umf.scan(type, value [, "writable" | "module.exe" | {base=,size=}])`; an
+unloaded module returns nil plus an error, never a silent whole-process scan.
+"writable" is the useful scope for a live heap value such as ammo; module scope
+is for image/static data. Lua integer arguments now go through the exact `_ex`
+path, so i64 scans stay exact from the REPL.
+
+**Runtime log stream** is resizable (drag handle under the box, 80..900px) and
+has Copy Log, Open in Notepad, and Clear stream.
+
+Tests: scan 29/0 (module/range/writable scopes, unresolved module, empty range,
+invalid type), lua_hook 17/0 (Lua range scope + unloaded-module refusal), ipc
+16/0 (worker responsiveness + concurrent refusal), full `umf_test` 660/0.
+Admission 432/0, data 2363/0, controller 402/0, ui-stack PASS. Manual TEST 44
+scripts the async + scoped flow. Runtime DLL and Studio relinked.

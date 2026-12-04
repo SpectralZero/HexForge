@@ -101,6 +101,25 @@ void run_lua_hook_tests(void) {
               "on_frame: off_frame removes the callback");
         umf_lua_frame_tick();
         CHECK(frame_hits == 2, "on_frame: no callback runs after removal");
+
+        /* Scoped scan from Lua: an explicit range must find exactly the probe,
+         * and an unresolved module must return nil + an error, not a whole-
+         * process scan. */
+        static volatile int32_t lua_scope_probe = 0;
+        lua_scope_probe = (int32_t)0x0BADF00D;
+        char scan_script[512];
+        snprintf(scan_script, sizeof(scan_script),
+                 "h = umf.scan(2, 0x0BADF00D, {base=0x%llX, size=4})\n"
+                 "assert(h ~= nil, 'range scan returned nil')\n"
+                 "assert(umf.scan_count(h) == 1, 'range scan count')\n"
+                 "assert(umf.scan_addr(h, 0) == 0x%llX, 'range scan address')\n"
+                 "umf.scan_free(h)\n"
+                 "local bad, err = umf.scan(2, 1, 'definitely_not_a_loaded_module.dll')\n"
+                 "assert(bad == nil and type(err) == 'string', 'unloaded module must refuse')\n",
+                 (unsigned long long)(uintptr_t)&lua_scope_probe,
+                 (unsigned long long)(uintptr_t)&lua_scope_probe);
+        CHECK(umf_lua_run_string(E, scan_script),
+              "scan: Lua range scope finds the probe; unloaded module refuses");
     }
 
     umf_lua_destroy_sandbox(L);

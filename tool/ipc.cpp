@@ -19,6 +19,7 @@ bool RuntimeClient::connect(uint32_t pid, std::string& err) {
     }
     pipe_ = h;
     rbuf_.clear();
+    inbox_.clear();
     // Subscribe so the runtime streams log notifications to us.
     std::string ignored;
     call("subscribe", "null", ignored);
@@ -31,6 +32,7 @@ void RuntimeClient::disconnect() {
         pipe_ = INVALID_HANDLE_VALUE;
     }
     rbuf_.clear();
+    inbox_.clear();
 }
 
 bool RuntimeClient::read_available() {
@@ -47,7 +49,7 @@ bool RuntimeClient::read_available() {
     }
 }
 
-void RuntimeClient::process_lines(std::vector<std::pair<uint64_t, std::string>>& responses) {
+void RuntimeClient::process_lines() {
     size_t pos;
     while ((pos = rbuf_.find('\n')) != std::string::npos) {
         std::string line = rbuf_.substr(0, pos);
@@ -59,7 +61,10 @@ void RuntimeClient::process_lines(std::vector<std::pair<uint64_t, std::string>>&
         size_t idpos = line.find("\"id\":");
         if ((has_result || has_error) && idpos != std::string::npos) {
             uint64_t id = strtoull(line.c_str() + idpos + 5, nullptr, 10);
-            responses.push_back({id, line});
+            /* Keep every reply until its owner collects it. Dropping replies we
+             * are not synchronously waiting for is what made an async call
+             * unusable: the answer arrived and was thrown away. */
+            inbox_[id] = line;
         } else if (line.find("\"method\":\"log\"") != std::string::npos) {
             // Extract the "msg" for readability, keep raw otherwise.
             size_t m = line.find("\"msg\":\"");
@@ -85,13 +90,12 @@ void RuntimeClient::process_lines(std::vector<std::pair<uint64_t, std::string>>&
     }
 }
 
-std::string RuntimeClient::call(const std::string& method, const std::string& paramsJson,
-                                std::string& err) {
+bool RuntimeClient::send_request(uint64_t id, const std::string& method,
+                                 const std::string& paramsJson, std::string& err) {
     if (pipe_ == INVALID_HANDLE_VALUE) {
         err = "not connected to a runtime";
-        return "";
+        return false;
     }
-    uint64_t id = next_id_++;
     char req[8192];
     int n = snprintf(req, sizeof(req),
                      "{\"jsonrpc\":\"2.0\",\"id\":%llu,\"method\":\"%s\",\"params\":%s}\n",
@@ -100,17 +104,25 @@ std::string RuntimeClient::call(const std::string& method, const std::string& pa
     DWORD written = 0;
     if (!WriteFile(pipe_, req, (DWORD)n, &written, nullptr) || written != (DWORD)n) {
         err = "pipe write failed";
-        return "";
+        return false;
     }
+    return true;
+}
+
+std::string RuntimeClient::call(const std::string& method, const std::string& paramsJson,
+                                std::string& err) {
+    uint64_t id = next_id_++;
+    if (!send_request(id, method, paramsJson, err)) return "";
 
     DWORD start = GetTickCount();
-    std::vector<std::pair<uint64_t, std::string>> responses;
     for (;;) {
-        read_available();
-        process_lines(responses);
-        for (auto& r : responses)
-            if (r.first == id) return r.second;
-        responses.clear();
+        pump();
+        auto it = inbox_.find(id);
+        if (it != inbox_.end()) {
+            std::string line = it->second;
+            inbox_.erase(it);
+            return line;
+        }
         if (GetTickCount() - start > 5000) {
             err = "rpc timeout";
             return "";
@@ -119,11 +131,27 @@ std::string RuntimeClient::call(const std::string& method, const std::string& pa
     }
 }
 
+uint64_t RuntimeClient::request(const std::string& method, const std::string& paramsJson,
+                                std::string& err) {
+    uint64_t id = next_id_++;
+    if (!send_request(id, method, paramsJson, err)) return 0;
+    return id;
+}
+
+bool RuntimeClient::take_result(uint64_t id, std::string& response) {
+    if (!id) return false;
+    pump();
+    auto it = inbox_.find(id);
+    if (it == inbox_.end()) return false;
+    response = it->second;
+    inbox_.erase(it);
+    return true;
+}
+
 int RuntimeClient::pump() {
     size_t before = logs_.size();
-    std::vector<std::pair<uint64_t, std::string>> responses;
     read_available();
-    process_lines(responses);
+    process_lines();
     return (int)(logs_.size() - before);
 }
 

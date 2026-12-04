@@ -99,6 +99,16 @@ static bool region_scan_ok(uint32_t protect) {
             p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY);
 }
 
+/* Writable data pages only: heap, stack, and writable module sections. This is
+ * where a live value such as ammo actually lives, and it excludes the far larger
+ * read-only/executable image, which is what makes a scoped scan fast. */
+static bool region_writable(uint32_t protect) {
+    DWORD p = protect & 0xFF;
+    return !(protect & PAGE_GUARD) &&
+           (p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE ||
+            p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY);
+}
+
 static void session_push(UmfScanSession* s, void* addr) {
     if (s->count >= UMF_SCAN_MAX_RESULTS) return;
     if (s->count >= s->capacity) {
@@ -112,35 +122,56 @@ static void session_push(UmfScanSession* s, void* addr) {
     s->addrs[s->count++] = addr;
 }
 
-UmfScanSession* umf_scan_first_ex(UmfScanType type, UmfScanValueEx value) {
+/* Image range [base, base + SizeOfImage) of a loaded module. NULL name = the
+ * main executable. Returns false if the module is not loaded or not a PE. */
+static bool module_range(const char* name, uintptr_t* lo, uintptr_t* hi) {
+    HMODULE mod = (name && name[0]) ? GetModuleHandleA(name) : GetModuleHandleW(NULL);
+    if (!mod) return false;
+    const uint8_t* base = (const uint8_t*)mod;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    if (!nt->OptionalHeader.SizeOfImage) return false;
+    *lo = (uintptr_t)base;
+    *hi = *lo + nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
+/* Shared first-scan walker over [lo, hi). lo/hi == 0 means the whole process.
+ * `only_writable` narrows to writable data pages. */
+static UmfScanSession* scan_first_range(UmfScanType type, ScanNumber want,
+                                        uintptr_t lo, uintptr_t hi,
+                                        bool only_writable) {
     UmfScanSession* s = (UmfScanSession*)calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->type  = type;
     s->width = type_width(type);
 
-    ScanNumber want;
-    want.isFloat = type_is_float(type);
-    want.i = value.i64;
-    want.f = value.f64;
+    if (!lo || !hi || hi <= lo) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        lo = (uintptr_t)si.lpMinimumApplicationAddress;
+        hi = (uintptr_t)si.lpMaximumApplicationAddress;
+    }
 
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
-    uintptr_t limit = (uintptr_t)si.lpMaximumApplicationAddress;
-
-    while (addr < limit && s->count < UMF_SCAN_MAX_RESULTS) {
+    uintptr_t addr = lo;
+    while (addr < hi && s->count < UMF_SCAN_MAX_RESULTS) {
         if (InterlockedCompareExchange(&s->cancelled, 0, 0)) break;
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery((void*)addr, &mbi, sizeof(mbi)) == 0) break;
 
         uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        uintptr_t scan_end = region_end < hi ? region_end : hi;
+        bool usable = mbi.State == MEM_COMMIT && region_scan_ok(mbi.Protect) &&
+                      mbi.RegionSize <= (64ULL << 20);   /* skip giant regions */
+        if (usable && only_writable && !region_writable(mbi.Protect)) usable = false;
 
-        if (mbi.State == MEM_COMMIT && region_scan_ok(mbi.Protect) &&
-            mbi.RegionSize <= (64ULL << 20)) {   /* skip giant regions */
+        if (usable && scan_end > (uintptr_t)mbi.BaseAddress) {
             uint8_t* base = (uint8_t*)mbi.BaseAddress;
+            size_t span = (size_t)(scan_end - (uintptr_t)base);
             bool regionCancelled = false;
-            for (size_t off = 0; off + s->width <= mbi.RegionSize;
-                 off += s->width) {
+            for (size_t off = 0; off + s->width <= span; off += s->width) {
                 if ((off & 0xFFFFF) == 0 && InterlockedCompareExchange(&s->cancelled, 0, 0)) {
                     regionCancelled = true;
                     break;
@@ -161,8 +192,46 @@ UmfScanSession* umf_scan_first_ex(UmfScanType type, UmfScanValueEx value) {
         addr = region_end;
     }
 
-    UMF_INFO("Scan: %d result(s) (type %d)", s->count, type);
+    UMF_INFO("Scan: %d result(s) (type %d%s)", s->count, type,
+             only_writable ? ", writable only" : "");
     return s;
+}
+
+UmfScanSession* umf_scan_first_scope_ex(UmfScanType type, UmfScanValueEx value,
+                                        UmfScanScope scope, const char* module_name,
+                                        const void* range_start, size_t range_size) {
+    if (type < UMF_SCAN_I8 || type > UMF_SCAN_F64) return NULL;
+
+    ScanNumber want;
+    want.isFloat = type_is_float(type);
+    want.i = value.i64;
+    want.f = value.f64;
+
+    uintptr_t lo = 0, hi = 0;
+    bool writable = false;
+    switch (scope) {
+        case UMF_SCAN_SCOPE_ALL:
+            break;
+        case UMF_SCAN_SCOPE_WRITABLE:
+            writable = true;
+            break;
+        case UMF_SCAN_SCOPE_MODULE:
+            if (!module_range(module_name, &lo, &hi)) return NULL;
+            break;
+        case UMF_SCAN_SCOPE_RANGE:
+            if (!range_start || range_size == 0) return NULL;
+            lo = (uintptr_t)range_start;
+            hi = lo + range_size;
+            if (hi <= lo) return NULL;
+            break;
+        default:
+            return NULL;
+    }
+    return scan_first_range(type, want, lo, hi, writable);
+}
+
+UmfScanSession* umf_scan_first_ex(UmfScanType type, UmfScanValueEx value) {
+    return umf_scan_first_scope_ex(type, value, UMF_SCAN_SCOPE_ALL, NULL, NULL, 0);
 }
 
 UmfScanSession* umf_scan_first(UmfScanType type, double value) {

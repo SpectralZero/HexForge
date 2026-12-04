@@ -65,6 +65,10 @@ void umf_lua_exec_lock(void) {
 void umf_lua_exec_unlock(void) {
     LeaveCriticalSection(&g_lua_exec_cs);
 }
+bool umf_lua_exec_try_lock(void) {
+    InitOnceExecuteOnce(&g_exec_once, init_exec_cs, NULL, NULL);
+    return TryEnterCriticalSection(&g_lua_exec_cs) != 0;
+}
 lua_State* umf_lua_eval_state(void) {
     umf_lua_exec_lock();
     if (!g_eval_L) {
@@ -513,12 +517,87 @@ typedef struct {
     UmfScanSession* session;
 } LuaScanHandle;
 
+static bool lua_scan_type_is_float(UmfScanType t) {
+    return t == UMF_SCAN_F32 || t == UMF_SCAN_F64;
+}
+
+/* Keep integer scans exact: Lua 5.4 has a real 64-bit integer type, so an
+ * integer argument is passed as i64 rather than round-tripped through double. */
+static UmfScanValueEx lua_scan_value(lua_State* L, int idx, UmfScanType type) {
+    UmfScanValueEx v;
+    memset(&v, 0, sizeof(v));
+    if (lua_scan_type_is_float(type)) {
+        v.f64 = luaL_checknumber(L, idx);
+        v.i64 = (int64_t)v.f64;
+    } else {
+        int isnum = 0;
+        lua_Integer i = lua_tointegerx(L, idx, &isnum);
+        if (!isnum) i = (lua_Integer)luaL_checknumber(L, idx);
+        v.i64 = (int64_t)i;
+        v.f64 = (double)i;
+    }
+    return v;
+}
+
+/* Optional scope argument for umf.scan:
+ *   nil / "all"                 every readable region (slow)
+ *   "writable" / "data" / "heap" committed writable pages only (fast, typical)
+ *   "re3.exe"                   one loaded module image
+ *   { base = 0x..., size = N }  explicit range                                */
+static UmfScanSession* lua_scoped_scan(lua_State* L, UmfScanType type,
+                                       UmfScanValueEx value, int scopeIdx,
+                                       const char** err) {
+    *err = NULL;
+    if (lua_isnoneornil(L, scopeIdx))
+        return umf_scan_first_scope_ex(type, value, UMF_SCAN_SCOPE_ALL, NULL, NULL, 0);
+
+    if (lua_isstring(L, scopeIdx)) {
+        const char* s = lua_tostring(L, scopeIdx);
+        if (!s || !s[0] || _stricmp(s, "all") == 0)
+            return umf_scan_first_scope_ex(type, value, UMF_SCAN_SCOPE_ALL, NULL, NULL, 0);
+        if (_stricmp(s, "writable") == 0 || _stricmp(s, "data") == 0 ||
+            _stricmp(s, "heap") == 0)
+            return umf_scan_first_scope_ex(type, value, UMF_SCAN_SCOPE_WRITABLE, NULL, NULL, 0);
+        UmfScanSession* ss = umf_scan_first_scope_ex(type, value, UMF_SCAN_SCOPE_MODULE,
+                                                     s, NULL, 0);
+        if (!ss) *err = "module not loaded (or not a PE image)";
+        return ss;
+    }
+
+    if (lua_istable(L, scopeIdx)) {
+        lua_getfield(L, scopeIdx, "base");
+        lua_getfield(L, scopeIdx, "size");
+        int hasBase = lua_isnumber(L, -2), hasSize = lua_isnumber(L, -1);
+        uint64_t base = hasBase ? (uint64_t)lua_tointeger(L, -2) : 0;
+        uint64_t size = hasSize ? (uint64_t)lua_tointeger(L, -1) : 0;
+        lua_pop(L, 2);
+        if (!base || !size) { *err = "range table needs numeric base and size"; return NULL; }
+        UmfScanSession* ss = umf_scan_first_scope_ex(type, value, UMF_SCAN_SCOPE_RANGE,
+                                                     NULL, (const void*)(uintptr_t)base,
+                                                     (size_t)size);
+        if (!ss) *err = "invalid range";
+        return ss;
+    }
+
+    *err = "scope must be nil, a module name, 'writable', or {base=,size=}";
+    return NULL;
+}
+
 static int l_scan(lua_State* L) {
     UmfScanType type = (UmfScanType)(int)luaL_optinteger(L, 1, UMF_SCAN_I32);
-    double value = (double)luaL_optnumber(L, 2, 0);
-    if (type < UMF_SCAN_I8 || type > UMF_SCAN_F64) { lua_pushnil(L); return 1; }
-    UmfScanSession* s = umf_scan_first(type, value);
-    if (!s) { lua_pushnil(L); return 1; }
+    if (type < UMF_SCAN_I8 || type > UMF_SCAN_F64) {
+        lua_pushnil(L);
+        lua_pushstring(L, "type must be 0..5 (I8,I16,I32,I64,F32,F64)");
+        return 2;
+    }
+    UmfScanValueEx value = lua_scan_value(L, 2, type);
+    const char* err = NULL;
+    UmfScanSession* s = lua_scoped_scan(L, type, value, 3, &err);
+    if (!s) {
+        lua_pushnil(L);
+        lua_pushstring(L, err ? err : "scan failed (out of memory?)");
+        return 2;
+    }
     LuaScanHandle* h = (LuaScanHandle*)lua_newuserdata(L, sizeof(*h));
     h->session = s;
     luaL_getmetatable(L, "umf.scan");
@@ -535,9 +614,24 @@ static int l_scan_next(lua_State* L) {
     UmfScanSession* s = scan_arg(L, 1);
     if (!s) { lua_pushinteger(L, 0); return 1; }
     UmfScanCompare cmp = (UmfScanCompare)(int)luaL_optinteger(L, 2, UMF_SCAN_EXACT);
-    double value = (double)luaL_optnumber(L, 3, 0);
-    if (cmp < UMF_SCAN_EXACT || cmp > UMF_SCAN_DECREASED) { lua_pushinteger(L, umf_scan_count(s)); return 1; }
-    lua_pushinteger(L, umf_scan_next(s, cmp, value));
+    if (cmp < UMF_SCAN_EXACT || cmp > UMF_SCAN_DECREASED) {
+        lua_pushinteger(L, umf_scan_count(s));
+        return 1;
+    }
+    UmfScanValueEx value;
+    memset(&value, 0, sizeof(value));
+    int isnum = 0;
+    lua_Number num = lua_tonumberx(L, 3, &isnum);
+    int isinteger = 0;
+    lua_Integer i64 = lua_tointegerx(L, 3, &isinteger);
+    if (isinteger) {
+        value.i64 = (int64_t)i64;
+        value.f64 = (double)i64;
+    } else {
+        value.f64 = isnum ? (double)num : 0.0;
+        value.i64 = (int64_t)value.f64;
+    }
+    lua_pushinteger(L, umf_scan_next_ex(s, cmp, value));
     return 1;
 }
 
@@ -642,7 +736,9 @@ void umf_lua_frame_tick(void) {
     if (InterlockedCompareExchange(&g_frame_count, 0, 0) <= 0) return;
     lua_State* L = g_eval_L;
     if (!L) return;
-    umf_lua_exec_lock();
+    /* Never stall the render thread behind a long interactive eval (e.g. a
+     * whole-process scan): skip this frame's tick instead of blocking Present. */
+    if (!umf_lua_exec_try_lock()) return;
     for (int i = 0; i < UMF_MAX_FRAME_CALLBACKS; i++) {
         if (!g_frame_cbs[i].used) continue;
         lua_rawgeti(L, LUA_REGISTRYINDEX, g_frame_cbs[i].ref);
@@ -735,14 +831,25 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     UMF_INFO("Lua 'umf' API installed");
 }
 
+/* Last error raised by umf_lua_run_string on this thread, for callers that want
+ * to report it (evalLua returns it to Studio instead of only logging it). */
+static __declspec(thread) char t_lua_error[512];
+
+const char* umf_lua_last_error(void) { return t_lua_error; }
+
 bool umf_lua_run_string(lua_State* L, const char* chunk) {
+    t_lua_error[0] = '\0';
     if (luaL_loadstring(L, chunk) != LUA_OK) {
-        UMF_ERROR("Lua load error: %s", lua_tostring(L, -1));
+        const char* e = lua_tostring(L, -1);
+        snprintf(t_lua_error, sizeof(t_lua_error), "%s", e ? e : "load error");
+        UMF_ERROR("Lua load error: %s", t_lua_error);
         lua_pop(L, 1);
         return false;
     }
     if (umf_lua_sandboxed_pcall(L, 0, 0, 0) != LUA_OK) {
-        UMF_ERROR("Lua runtime error: %s", lua_tostring(L, -1));
+        const char* e = lua_tostring(L, -1);
+        snprintf(t_lua_error, sizeof(t_lua_error), "%s", e ? e : "runtime error");
+        UMF_ERROR("Lua runtime error: %s", t_lua_error);
         lua_pop(L, 1);
         return false;
     }

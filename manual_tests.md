@@ -73,6 +73,7 @@ in the middle of a test.
 | 41 | Lua REPL with history and error line | 8 | none |
 | 42 | Trainer layout reaches the exported .exe | 10 | 25b |
 | 43 | Raw detour infinite-ammo trainer survives a restart | 20 | 35 |
+| 44 | A Lua scan runs in the background and can be scoped | 10 | 41 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2173,6 +2174,88 @@ Step 12 observed: ___
 Step 13 observed: ___
 Step 14 observed: ___
 Step 15 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 44: A Lua scan runs in the background and can be scoped
+
+**What it proves:** a Lua value scan no longer blocks the window or times out, and
+a scoped scan is much faster than a whole-process scan.
+
+**Prerequisites:**
+- HexForge is attached to the game and the runtime is connected.
+- The game is in game with a visible ammo count. Note the number: __________
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Open the **Runtime** tab. In the Lua editor, replace the text with:
+
+   ```lua
+   h = umf.scan(2, <ammo number>, "writable")
+   if h then
+     umf.log("candidates: " .. umf.scan_count(h))
+     for i = 0, math.min(umf.scan_count(h), 8) - 1 do
+       umf.log(string.format("[%d] 0x%X = %d", i,
+                umf.scan_addr(h, i), umf.scan_value(h, i)))
+     end
+   else
+     umf.log("scan refused")
+   end
+   ```
+
+2. Click **Run Lua**.
+   Expected: the button greys out and a "running for N.Ns" line appears. The
+   window still responds: you can switch tabs and the game keeps running.
+
+3. Wait for the run to end.
+   Expected: the Response box reads `ok`, the log stream shows
+   `[lua] candidates: ...`, and no `rpc timeout` appears.
+
+4. Drag the small divider just below the **Runtime log stream** box up or down.
+   Expected: the box grows or shrinks with the drag.
+
+5. Click **Copy Log**, then paste into Notepad.
+   Expected: the log lines are on the clipboard. **Open in Notepad** opens the
+   same text.
+
+6. Run a scoped code scan (module only) in the REPL:
+
+   ```lua
+   local hit = umf.aob("48 89 5C 24 08")   -- replace with a real pattern
+   local hs = umf.scan(2, 1, "re3.exe")
+   umf.log("module scan: " .. tostring(hs))
+   ```
+
+   Expected: both return quickly (a module scan visits only the image, not the
+   whole heap).
+
+7. Try an unloaded module:
+   `local h,e = umf.scan(2, 1, "not_a_module.dll")`
+   Expected: `h` is `nil` and `e` names the module problem; it does not fall back
+   to a whole-process scan.
+
+**PASS if:** step 2 never freezes the window, step 3 never times out, the log box
+resizes (step 4), and the scoped scan is clearly faster than the whole-process
+scan.
+
+**FAIL if:** the app stops responding, the Response box says `rpc timeout`, the
+log box cannot be resized, or an unloaded module silently scans everything.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
+Step 7 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,16 @@ public:
     // raw JSON response, or "" on timeout/error (err set).
     std::string call(const std::string& method, const std::string& paramsJson, std::string& err);
 
+    // Issue a request and return immediately (id 0 on failure). Use
+    // take_result() to collect the response later, so a long-running request
+    // such as a whole-process Lua scan never blocks the UI or times out.
+    uint64_t request(const std::string& method, const std::string& paramsJson,
+                     std::string& err);
+
+    // Return true and fill `response` once the request's reply has arrived.
+    // Calls pump() first, so the UI can simply poll once per frame.
+    bool take_result(uint64_t id, std::string& response);
+
     // Drain any pending notifications into the log buffer. Returns new count.
     int pump();
 
@@ -35,9 +46,12 @@ private:
     uint64_t next_id_ = 1;
     std::string rbuf_;
     std::vector<std::string> logs_;
+    std::map<uint64_t, std::string> inbox_;   // response id → raw JSON line
 
     bool read_available();
-    void process_lines(std::vector<std::pair<uint64_t, std::string>>& responses);
+    bool send_request(uint64_t id, const std::string& method,
+                      const std::string& paramsJson, std::string& err);
+    void process_lines();
 };
 
 } // namespace hx

@@ -129,4 +129,62 @@ void run_scan_tests(void) {
         CHECK(approx == (double)(want.i64 - 1),
               "i64 exact: a double round-trip collapses 2^53+1 (documents the _ex rationale)");
     }
+
+    /* ── Scoped scans: module, explicit range, writable-only ──────────────────
+     * A whole-process scan is the slow path. These confine it so a script can
+     * scan a heap-ish value quickly, and prove an unresolved scope does not
+     * silently fall back to a full scan. */
+    {
+        static volatile int32_t scope_probe = 0;
+        scope_probe = (int32_t)0x0BADF00D;
+        UmfScanValueEx v;
+        v.i64 = (int64_t)scope_probe;
+        v.f64 = (double)scope_probe;
+
+        UmfScanSession* sm = umf_scan_first_scope_ex(
+            UMF_SCAN_I32, v, UMF_SCAN_SCOPE_MODULE, NULL, NULL, 0);
+        CHECK(sm != NULL, "scope: module scan of the main executable begins");
+        if (sm) {
+            void* r[64];
+            int rn = umf_scan_results(sm, r, 64);
+            bool hit = false;
+            for (int i = 0; i < rn; i++) if (r[i] == (void*)(intptr_t)&scope_probe) hit = true;
+            CHECK(hit, "scope: the module scan finds the probe in the image");
+            umf_scan_free(sm);
+        }
+
+        UmfScanSession* sr = umf_scan_first_scope_ex(
+            UMF_SCAN_I32, v, UMF_SCAN_SCOPE_RANGE, NULL,
+            (const void*)(intptr_t)&scope_probe, sizeof(scope_probe));
+        CHECK(sr != NULL, "scope: explicit range scan begins");
+        if (sr) {
+            void* addr = NULL;
+            CHECK(umf_scan_count(sr) == 1 && umf_scan_addr_at(sr, 0, &addr) &&
+                  addr == (void*)(intptr_t)&scope_probe,
+                  "scope: an exact range returns exactly the probe address");
+            umf_scan_free(sr);
+        }
+
+        UmfScanSession* sw = umf_scan_first_scope_ex(
+            UMF_SCAN_I32, v, UMF_SCAN_SCOPE_WRITABLE, NULL, NULL, 0);
+        CHECK(sw != NULL, "scope: writable-only scan begins");
+        if (sw) {
+            void* r[64];
+            int rn = umf_scan_results(sw, r, 64);
+            bool hit = false;
+            for (int i = 0; i < rn; i++) if (r[i] == (void*)(intptr_t)&scope_probe) hit = true;
+            CHECK(hit, "scope: writable-only finds the probe (data is writable)");
+            umf_scan_free(sw);
+        }
+
+        CHECK(umf_scan_first_scope_ex(UMF_SCAN_I32, v, UMF_SCAN_SCOPE_MODULE,
+                                      "definitely_not_a_loaded_module.dll", NULL, 0) == NULL,
+              "scope: an unloaded module returns NULL (no silent whole-process scan)");
+        CHECK(umf_scan_first_scope_ex(UMF_SCAN_I32, v, UMF_SCAN_SCOPE_RANGE,
+                                      NULL, NULL, 0) == NULL,
+              "scope: an empty range returns NULL");
+        CHECK(umf_scan_first_scope_ex((UmfScanType)99, v, UMF_SCAN_SCOPE_ALL,
+                                      NULL, NULL, 0) == NULL,
+              "scope: an invalid type returns NULL");
+    }
 }

@@ -140,6 +140,21 @@ void run_ipc_tests(void) {
         CHECK(q_wait_for("\"ok\":true", resp, sizeof(resp), 2000),
               "evalLua runs a chunk");
 
+        /* evalLua runs on a worker: while a long chunk runs the pipe thread must
+         * still answer ping, and a second eval must be refused (not queued). */
+        send_line("{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"evalLua\","
+                  "\"code\":\"local n=0; for i=1,40000000 do n=n+1 end\"}");
+        send_line("{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"ping\"}");
+        send_line("{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"evalLua\","
+                  "\"code\":\"local y = 2 + 2\"}");
+        CHECK(q_wait_for("\"pong\":true", resp, sizeof(resp), 2000),
+              "a long evalLua does not block ping (worker thread)");
+        CHECK(q_wait_for("-32000", resp, sizeof(resp), 2000),
+              "a second evalLua while one runs is refused");
+        CHECK(q_wait_for("\"id\":50", resp, sizeof(resp), 5000) &&
+              strstr(resp, "\"ok\":true"),
+              "the long evalLua still replies when it finishes");
+
         send_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"subscribe\"}");
         CHECK(q_wait_for("\"subscribed\":true", resp, sizeof(resp), 2000),
               "subscribe acknowledged");
