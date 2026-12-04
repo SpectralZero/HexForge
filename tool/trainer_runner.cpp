@@ -283,7 +283,8 @@ static void sync_hotkeys(Runner& r) {
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
     for (size_t i = 0; i < r.doc.cheats.size() && i < 64; ++i)
         if (r.doc.cheats[i].hotkey)
-            RegisterHotKey(g_hwnd, HK_BASE + (int)i, 0, r.doc.cheats[i].hotkey);
+            RegisterHotKey(g_hwnd, HK_BASE + (int)i, hx::hk_mods_of(r.doc.cheats[i].hotkey),
+                           hx::hk_vk_of(r.doc.cheats[i].hotkey));
 }
 
 static uint32_t find_pid_by_name(const std::string& name) {
@@ -438,6 +439,7 @@ static void draw(Runner& r) {
         for (auto& c : r.doc.cheats) {
             if (hx::is_code_cheat(c)) {
                 if (c.rtRecoveryPending) { c.freeze = false; continue; }
+                if (hx::cheat_requires_acknowledgement(c)) { c.freeze = false; continue; }
                 if (c.freeze && !c.rtApplied) {
                     // A refused cheat un-ticks itself so it can't retry every
                     // frame or look armed when it didn't resolve. The busy list
@@ -640,7 +642,7 @@ static void draw(Runner& r) {
                     }
 
                     ImGui::TableSetColumnIndex(1);
-                    ImGui::TextUnformatted(c.hotkey ? hx::hk_name(c.hotkey) : "-");
+                    ImGui::TextUnformatted(c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
 
                     ImGui::TableSetColumnIndex(2);
                     if (hx::is_code_cheat(c))

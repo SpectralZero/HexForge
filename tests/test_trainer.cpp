@@ -312,6 +312,35 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
               hx::hotkey_conflicts(std::vector<int>{}) == std::vector<int>({}),
               "trainer: unset hotkeys and an empty list never conflict");
     }
+    // Modifier hotkeys: pack/unpack round trip, distinct (mod,key) bindings are
+    // distinct, and duplicate detection sees the modifier.
+    {
+        const int plain = hx::hk_pack(0, VK_F1);
+        const int ctrl = hx::hk_pack(MOD_CONTROL, VK_F1);
+        const int altNum = hx::hk_pack(MOD_ALT, VK_NUMPAD3);
+        check(hx::hk_vk_of(plain) == VK_F1 && hx::hk_mods_of(plain) == 0,
+              "hotkey: a bare key packs with no modifier");
+        check(hx::hk_vk_of(ctrl) == VK_F1 && hx::hk_mods_of(ctrl) == MOD_CONTROL && ctrl != plain,
+              "hotkey: Ctrl+F1 is distinct from F1");
+        check(hx::hk_vk_of(altNum) == VK_NUMPAD3 && hx::hk_mods_of(altNum) == MOD_ALT,
+              "hotkey: Alt+Numpad3 round trips");
+        check(hx::hk_name(ctrl) == "Ctrl+F1" && hx::hk_name(altNum) == "Alt+Numpad3" &&
+                  hx::hk_name(plain) == "F1" && hx::hk_name(0) == "none",
+              "hotkey: names include modifiers and the key");
+        check(hx::hk_name(hx::hk_pack(MOD_CONTROL | MOD_SHIFT, VK_F5)) ==
+                  "Ctrl+Shift+F5",
+              "hotkey: combined modifiers render in a stable order");
+        // Same key under different modifiers must not be reported as a conflict.
+        const std::vector<int> keys{ctrl, plain, hx::hk_pack(MOD_CONTROL, VK_F1)};
+        check(hx::hotkey_owner(keys, 1) == -1 && hx::hotkey_owner(keys, 2) == 0,
+              "hotkey: conflict detection distinguishes modifiers and catches a true duplicate");
+        // Key/mod index helpers round-trip through the UI tables.
+        check(hx::hk_key_vk(hx::hk_key_index(VK_NUMPAD7)) == VK_NUMPAD7 &&
+                  hx::hk_key_vk(hx::hk_key_index(VK_F11)) == VK_F11,
+              "hotkey: key table round trips for F-keys and the numpad");
+        check(hx::hk_mods_value(hx::hk_mods_index(MOD_ALT | MOD_SHIFT)) == (MOD_ALT | MOD_SHIFT),
+              "hotkey: modifier table round trips");
+    }
 }
 
 #ifdef HX_DATA_TEST_MAIN

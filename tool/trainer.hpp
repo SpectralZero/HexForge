@@ -76,6 +76,10 @@ struct Cheat {
 
 inline bool is_code_cheat(const Cheat& c) { return c.kind == 1 || c.kind == 2 || c.kind == 4; }
 inline bool is_value_cheat(const Cheat& c) { return c.kind == 0 || c.kind == 3; }
+// A raw detour (kind 4) cannot be enabled until its author has ticked the
+// acknowledgement. Both the Studio UI and the exported runner consult this so the
+// toggle can never be left ON for an unacknowledged injection.
+inline bool cheat_requires_acknowledgement(const Cheat& c) { return c.kind == 4 && !c.advanced; }
 inline bool code_cheat_owns_memory(const Cheat& c) {
     return is_code_cheat(c) && (c.rtApplied || c.rtRecoveryPending ||
            (c.kind == 2 && (!c.rtScript.restore.empty() || !c.rtScript.allocs.empty())) ||
@@ -342,12 +346,36 @@ inline bool disable_code_cheats(Target& target, std::vector<Cheat>& cheats, std:
     return complete;
 }
 
-// Hotkey mapping: combo index 0 = none, 1..12 = F1..F12.
-inline int hk_index(int vk) {
-    if (vk >= VK_F1 && vk <= VK_F12) return vk - VK_F1 + 1;
+// Hotkeys. `Cheat::hotkey` packs a VK code in the low byte and Win32 modifier
+// bits (MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4) in the next nibble. Packing keeps
+// one serialized field, so older rows (bare VK, no modifiers) still load.
+inline int hk_pack(int mods, int vk) { return (vk & 0xFF) | ((mods & 0x0F) << 8); }
+inline int hk_vk_of(int hotkey) { return hotkey & 0xFF; }
+inline int hk_mods_of(int hotkey) { return (hotkey >> 8) & 0x0F; }
+
+// Key choices offered by the UI (index -> VK). Index 0 = none.
+inline int hk_key_vk(int index) {
+    if (index <= 0) return 0;
+    if (index <= 12) return VK_F1 + (index - 1);          // F1..F12
+    if (index <= 21) return VK_NUMPAD1 + (index - 13);    // Numpad 1..9
     return 0;
 }
-inline int hk_vk(int index) { return index == 0 ? 0 : VK_F1 + (index - 1); }
+inline int hk_key_index(int vk) {
+    if (vk >= VK_F1 && vk <= VK_F12) return vk - VK_F1 + 1;
+    if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9) return 13 + (vk - VK_NUMPAD1);
+    return 0;
+}
+// Modifier choices (index -> Win32 MOD_*). Index 0 = none.
+inline int hk_mods_value(int index) {
+    static const int mods[] = {0, MOD_CONTROL, MOD_ALT, MOD_SHIFT,
+                               MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_SHIFT,
+                               MOD_ALT | MOD_SHIFT, MOD_CONTROL | MOD_ALT | MOD_SHIFT};
+    return (index >= 0 && index < 8) ? mods[index] : 0;
+}
+inline int hk_mods_index(int mods) {
+    for (int i = 0; i < 8; ++i) if (hk_mods_value(i) == (mods & 0x0F)) return i;
+    return 0;
+}
 
 // Returns the index of an earlier cheat that already uses the same non-zero
 // hotkey, or -1 when this key is free. RegisterHotKey silently fails on a
@@ -368,11 +396,21 @@ inline std::vector<int> hotkey_conflicts(const std::vector<int>& keys) {
         if (hotkey_owner(keys, i) >= 0) conflicts.push_back(static_cast<int>(i));
     return conflicts;
 }
-inline const char* hk_name(int vk) {
-    static const char* names[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6",
-                                   "F7", "F8", "F9", "F10", "F11", "F12" };
-    int i = hk_index(vk);
-    return (i >= 0 && i <= 12) ? names[i] : "none";
+
+// Human-readable packed hotkey, e.g. "Ctrl+F1", "Alt+Numpad3", or "none".
+inline std::string hk_name(int hotkey) {
+    if (!hotkey) return "none";
+    const int vk = hk_vk_of(hotkey);
+    std::string text;
+    const int mods = hk_mods_of(hotkey);
+    if (mods & MOD_CONTROL) text += "Ctrl+";
+    if (mods & MOD_ALT) text += "Alt+";
+    if (mods & MOD_SHIFT) text += "Shift+";
+    char key[16] = "?";
+    if (vk >= VK_F1 && vk <= VK_F12) std::snprintf(key, sizeof(key), "F%d", vk - VK_F1 + 1);
+    else if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9) std::snprintf(key, sizeof(key), "Numpad%d", vk - VK_NUMPAD1 + 1);
+    text += key;
+    return text;
 }
 
 // .hexforge text format (one source of truth):

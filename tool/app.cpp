@@ -906,7 +906,8 @@ static void sync_hotkeys(App& app) {
                        hx::hk_name(app.cheats[i].hotkey) + "; only the first is bound");
             continue;
         }
-        if (!RegisterHotKey(g_hwnd, HK_BASE + (int)i, 0, app.cheats[i].hotkey))
+        if (!RegisterHotKey(g_hwnd, HK_BASE + (int)i, hx::hk_mods_of(app.cheats[i].hotkey),
+                            hx::hk_vk_of(app.cheats[i].hotkey)))
             app.addlog(std::string("hotkey unavailable: ") + hx::hk_name(app.cheats[i].hotkey) +
                        " for " + app.cheats[i].label + " is already owned by another application");
     }
@@ -1004,7 +1005,7 @@ static bool start_next_scan(App& app, int compare = -1, const char* input = null
 // "Add to Trainer"), so a false positive cannot silently become a cheat.
 
 static void autotrack_step(App& app, int step) {
-    if (!app.target.attached()) { app.addlog("auto-track: attach a game first"); return; }
+    if (!app.target.attached()) { app.addlog("auto-track: attach a target first"); return; }
     if (app.scanning.load()) return;   // one scan at a time
     static const hx::ScanCompare kinds[kAutoTrackSteps] = {
         hx::ScanCompare::Decreased, hx::ScanCompare::Increased, hx::ScanCompare::Unchanged };
@@ -1015,7 +1016,7 @@ static void autotrack_step(App& app, int step) {
 }
 
 static void autotrack_start(App& app) {
-    if (!app.target.attached()) { app.toast("attach a game first"); return; }
+    if (!app.target.attached()) { app.toast("attach a target first"); return; }
     // Values live in heap memory, outside the game module. Scan the whole
     // process's writable memory by default. The scan cap is sized to physical
     // memory and heap regions are scanned first, so a large game still yields a
@@ -4440,8 +4441,8 @@ static void drawRuntime(App& app) {
     ImGui::EndChild();
 }
 
-static int hk_index(int vk) { return hx::hk_index(vk); }
-static int hk_vk(int index) { return hx::hk_vk(index); }
+static int hk_index(int vk) { return hx::hk_key_index(hx::hk_vk_of(vk)); }
+static int hk_vk(int index) { return hx::hk_key_vk(index); }
 
 static std::wstring widen(const std::string& s) {
     return u2w(s);
@@ -4582,7 +4583,7 @@ static void export_trainer(App& app) {
         return;
     }
     if (d.target.empty()) {
-        app.exportStatus = "attach to the game first so the trainer knows which process to find";
+        app.exportStatus = "attach to the target first so the trainer knows which process to find";
         app.addlog(app.exportStatus);
         return;
     }
@@ -4643,7 +4644,7 @@ static void drawWizard(App& app) {
     ImGui::TextDisabled("A guided way to find a value and turn it into a cheat - no need to understand the Scanner tab.");
     ImGui::Separator();
     if (!attached) {
-        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1), "Attach to a game first using the left panel (pick it, click Attach).");
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1), "Attach to a target first using the left panel (pick it, click Attach).");
         return;
     }
 
@@ -4887,7 +4888,7 @@ static void drawTrainer(App& app) {
     ImGui::PopStyleColor(2);
     ImGui::SameLine();
     const char* tgt = !app.attachedName.empty() ? app.attachedName.c_str()
-                      : (app.selectedName.empty() ? "(attach a game)" : app.selectedName.c_str());
+                      : (app.selectedName.empty() ? "(attach a target)" : app.selectedName.c_str());
     ImGui::TextDisabled("target: %s", tgt);
 
     // Branding that gets baked into the exported trainer.
@@ -4985,7 +4986,7 @@ static void drawTrainer(App& app) {
     }
 
     const char* types[] = { "int8", "int16", "int32", "int64", "float", "double" };
-    const char* hks[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
+    const char* hks[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9" };
     const char* modes[] = { "Toggle", "Set once" };
     int removeIdx = -1;
     ImGui::BeginChild("trainerc", ImVec2(0, 0), true);
@@ -5061,15 +5062,39 @@ static void drawTrainer(App& app) {
             }
             ImGui::TableSetColumnIndex(6);
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::BeginDisabled();
+            // An unacknowledged raw detour cannot be switched on at all: the
+            // checkbox is disabled rather than being allowed ON for a frame and
+            // then reverted, so the gate cannot be mistaken for success.
+            const bool ackRequired = hx::cheat_requires_acknowledgement(c);
+            if (ackRequired) ImGui::BeginDisabled();
             if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                 if (ImGui::SmallButton("Retry")) hx::apply_patch_cheat(app.target, c, false, &c.rtError);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Retry exact byte undo. Published caves remain retained until target exit.");
             } else ImGui::Checkbox("##f", &c.freeze);
+            if (ackRequired) {
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Tick the acknowledgement in this row's 'i' popup before enabling a raw detour.");
+            }
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(7);
             int hi = hk_index(c.hotkey);
+            int hmod = hx::hk_mods_index(hx::hk_mods_of(c.hotkey));
             ImGui::SetNextItemWidth(-1);
-            if (ImGui::Combo("##h", &hi, hks, 13)) { c.hotkey = hk_vk(hi); app.hotkeysDirty = true; }
+            if (ImGui::Combo("##h", &hi, hks, 22)) {
+                c.hotkey = hx::hk_pack(hx::hk_mods_value(hmod), hk_vk(hi));
+                app.hotkeysDirty = true;
+            }
+            // Modifier for the hotkey (Ctrl/Alt/Shift combinations).
+            static const char* modLabels[] = { "no mod", "Ctrl", "Alt", "Shift",
+                                               "Ctrl+Alt", "Ctrl+Shift", "Alt+Shift", "Ctrl+Alt+Shift" };
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::Combo("##hm", &hmod, modLabels, 8)) {
+                c.hotkey = hx::hk_pack(hx::hk_mods_value(hmod), hk_vk(hi));
+                app.hotkeysDirty = true;
+            }
+            if (c.hotkey && ImGui::IsItemHovered())
+                ImGui::SetTooltip("Bound as: %s", hx::hk_name(c.hotkey).c_str());
             ImGui::TableSetColumnIndex(8);
             if (hx::is_value_cheat(c)) {
                 if (ImGui::SmallButton("Set")) set_cheat_value(app, c);
@@ -5357,6 +5382,9 @@ static void tick_trainer(App& app) {
         }
         if (hx::is_code_cheat(c)) {
             if (c.rtRecoveryPending) { c.freeze = false; continue; }
+            // An unacknowledged raw detour is never enabled, even if freeze was set
+            // programmatically. Clear it silently (the checkbox is also disabled).
+            if (hx::cheat_requires_acknowledgement(c)) { c.freeze = false; continue; }
             if (c.freeze && !c.rtApplied) {
                 std::vector<hx::ActiveScript> busy = code_patch_owners(app);
                 std::string perr;

@@ -3196,6 +3196,8 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
         check(!hx::apply_patch_cheat(f.target, unack, true, &error) && !unack.rtApplied &&
                   error.find("advanced") != std::string::npos,
               "raw detour: without the acknowledgement it refuses to inject: " + error);
+        check(hx::cheat_requires_acknowledgement(unack) && !hx::cheat_requires_acknowledgement(cheat),
+              "raw detour: the gate predicate is true only before the acknowledgement");
     }
     {
         // A pattern that is not unique must be refused, not applied to a guess.

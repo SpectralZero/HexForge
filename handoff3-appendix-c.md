@@ -3286,3 +3286,68 @@ raw detour: an ambiguous pattern is refused
 
 Admission 432/0; data 2310/0 (x2); engine 631/0; controller 402/0; ui-stack PASS;
 code-write probe PASS; full Debug build clean.
+
+---
+
+## C.54 Phase G (part 1): acknowledgement gate hardened, modifier hotkeys, target terminology
+
+### Gate hardening (the thing being tested as test 43 step 6)
+
+Before: the Freeze checkbox was direct-bound to `Cheat::freeze`; `tick_trainer`
+then called `apply_patch_cheat`, which refused, and *then* cleared `freeze`. That
+means an unacknowledged raw detour could show the box ON for one frame before it
+was reverted — visually indistinguishable from success and easy to misread as a
+gate failure.
+
+Now:
+- `hx::cheat_requires_acknowledgement(c)` = `kind == 4 && !advanced` is the single
+  predicate.
+- The Studio `Freeze` checkbox is **disabled** while that predicate is true, with a
+  tooltip pointing at the acknowledgement, so it cannot be switched on at all.
+- `tick_trainer` (Studio) and the runner's maintain loop both clear `freeze`
+  silently for such a cheat before any apply, so a programmatic set is also
+  refused without log spam.
+
+Tests: the refusal path (no ack => refuses to inject) plus a direct predicate test
+(`cheat_requires_acknowledgement` true only before ack). Data suite 2311 -> 2319.
+
+### Modifier hotkeys
+
+`Cheat::hotkey` now packs VK in the low byte and Win32 `MOD_*` bits in the next
+nibble (`hk_pack`/`hk_vk_of`/`hk_mods_of`). One serialized field, so old rows
+(bare VK) still load. New helpers:
+- `hk_key_vk`/`hk_key_index`: F1-F12 and Numpad1-9.
+- `hk_mods_value`/`hk_mods_index`: none, Ctrl, Alt, Shift and their combinations.
+- `hk_name` renders e.g. `Ctrl+F1`, `Alt+Numpad3`, `Ctrl+Shift+F5`.
+- `sync_hotkeys` (Studio and runner) passes the modifiers to `RegisterHotKey`.
+- `parse_trainer` rejects a packed hotkey that has modifiers but no key
+  (`hk_vk_of == 0`), and the range widened 255 -> 4095.
+
+Tests: pack/unpack round-trip, Ctrl+F1 distinct from F1, name rendering and
+ordering, conflict detection distinguishing modifiers while catching a true
+duplicate, and key/modifier table round-trips. The existing "malformed row"
+test that used `256` as an invalid hotkey still passes because mods-without-key is
+now explicitly refused.
+
+### Terminology
+
+Attach/process strings moved from "game" to "target" (the TARGETS panel was
+already neutral). A full sweep of every remaining "game" string in help text and
+tooltips (~30 more, all display-only) is scoped as follow-up rather than done
+half-way here.
+
+### Still to do in Phase G (not started, stated honestly)
+
+- **In-game overlay**: the runtime already has `umf_overlay_dx11.cpp` /
+  `umf_overlay_gdi.c`; wiring an ImGui overlay *through* injection and the IPC
+  channel, with input capture, is a large, live-target feature. Not started.
+- **Lua `umf.scan()`**: needs a runtime C binding plus cancellation inside the
+  synchronous scan, verifiable only against a live injected process. Not started.
+- **Dynamic multipliers / float-slider code injection** and **in-game value edit
+  Apply button**: the value edit partially exists (`Set`); a multiplier needs a
+  context pointer cave (the poll template) which is the restricted path. Scoped.
+
+### Gates
+
+Admission 432/0, data 2319/0 (x2), engine 631/0, controller 402/0, ui-stack PASS,
+code-write probe PASS, full Debug build clean.

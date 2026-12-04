@@ -592,11 +592,13 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
             int freeze = 0;
             if (!copy(c.label, 0) || !copy(c.value, 3) || !copy(c.note, 7) || !copy(c.aob, 10) ||
                 !parse_uint64(f[1], 16, address) || address > UINTPTR_MAX ||
-                !number(2, 0, 5, c.type) || !number(4, 0, 1, freeze) || !number(5, 0, 255, c.hotkey) ||
+                !number(2, 0, 5, c.type) || !number(4, 0, 1, freeze) || !number(5, 0, 4095, c.hotkey) ||
                 !number(6, 0, 1, c.mode, true) || !number(8, 0, 2, c.freezeMode, true) ||
                 !number(9, 0, 4, c.kind, true)) return fail("invalid, overflowing or overlong field");
             c.addr = (uintptr_t)address;
             c.freeze = freeze != 0;
+            // A packed hotkey with modifiers but no key cannot be registered.
+            if (c.hotkey && hk_vk_of(c.hotkey) == 0) return fail("hotkey has modifiers but no key");
             if (nf >= 12) c.script = unesc_script(std::string(f[11]));
             if (c.script.size() > kMaxAsmSource || c.script.find('\0') != c.script.npos)
                 return fail("invalid script size or embedded NUL");
