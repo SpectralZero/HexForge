@@ -1874,10 +1874,28 @@ progress bar and a Cancel button, instead of freezing the UI.
    Expected: within a second the status shows "scan cancelled" (or the check ends),
    and the window stayed responsive.
 
-**PASS if:** the window never froze and the Cancel button stopped the work.
+5. Now replace the first script line with a whole-process scan, replacing
+   `PATTERN` with the bytes from test 35 (your Make Sig pattern):
 
-**FAIL if:** the window stops responding (you must force-close it), or Cancel does
-nothing.
+   ```
+   [ENABLE]
+   aobscan(scan, PATTERN)
+   alloc(newmem, 64, scan)
+   [DISABLE]
+   ```
+
+   Expected: the text is in the box.
+
+6. Click **Check (no writes)**.
+   Expected: the scan runs (it reads more memory than a module scan) and ends with
+   either "check passed" or a clear error; the words **unsupported directive** do
+   **not** appear.
+
+**PASS if:** the window never froze, Cancel stopped the work, and `aobscan` was
+accepted (not reported as unsupported).
+
+**FAIL if:** the window stops responding, Cancel does nothing, or `aobscan` is
+rejected as an unsupported directive.
 
 **Record your result here:**
 ```
@@ -1885,6 +1903,8 @@ Step 1 observed: ___
 Step 2 observed: ___
 Step 3 observed: ___
 Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

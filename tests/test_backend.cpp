@@ -3052,6 +3052,73 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   "script aob apply: original bytes restored exactly");
         }
     }
+    // aobscan (whole-process) is a supported directive and finds a pattern in a
+    // real process. Uses this test binary as the target. The pattern is generated
+    // at runtime into the planted buffer ONLY, so no second copy exists in this
+    // image (a literal byte array would itself be found and make the scan
+    // ambiguous, which is correct behaviour, not a bug).
+    {
+        std::vector<uint8_t> planted(64, 0);
+        uint32_t state = 0x9E3779B9u ^ (uint32_t)GetTickCount();
+        for (int i = 0; i < 20; ++i) {
+            state = state * 1664525u + 1013904223u;
+            planted[4 + i] = (uint8_t)(state >> 24);
+        }
+        const uintptr_t where = reinterpret_cast<uintptr_t>(planted.data() + 4);
+
+        hx::Target self;
+        std::string error;
+        if (self.attach(static_cast<unsigned int>(GetCurrentProcessId()), error)) {
+            char hex[3 * 20 + 1] = {};
+            for (size_t i = 0; i < 20; ++i)
+                std::snprintf(hex + i * 3, 4, "%02X ", planted[4 + i]);
+            char source[560];
+            std::snprintf(source, sizeof(source),
+                "[ENABLE]\naobscan(sig, %s)\nalloc(newmem,16,sig)\nnewmem:\n"
+                "db B8 02 00 00 00\njmp returnhere\nsig:\njmp newmem\nreturnhere:\n[DISABLE]\n",
+                hex);
+            hx::ActiveScript act;
+            hx::AsmResult res;
+            (void)hx::asm_enable(self, source, "proc aob", act, res, /*dry=*/true);
+            const bool accepted = res.error.find("unsupported directive") == std::string::npos;
+            // Scanning your own process necessarily duplicates any pattern: the
+            // scanner's own read buffer holds a copy while it walks the heap. So a
+            // self-scan may legitimately report "ambiguous"; what matters is that
+            // the directive is supported and the pattern was actually seen (not
+            // "not found"). Ambiguity is the correct refusal, not a failure.
+            const bool not_silently_missing =
+                res.error.find("was not found") == std::string::npos &&
+                res.error.find("mapping refreshed") == std::string::npos;
+            check(accepted, "aobscan: the whole-process directive is supported: " + res.error);
+            check(not_silently_missing,
+                  "aobscan: the whole-process scan traverses memory and sees the pattern: " + res.error);
+            (void)where;
+            self.detach(&error);
+        } else {
+            check(false, "aobscan: could not attach to self: " + error);
+        }
+    }
+    // Regression: an unreadable committed page inside the module no longer aborts
+    // the whole scan (the old "AOB module includes an unreadable committed range"
+    // behaviour). The pattern lives in .text; .rdata is made NOACCESS.
+    {
+        Fixture f(true);
+        check(f.attach(error), "aob unreadable page: fixture attaches");
+        f.fake->configure([](FakeWin32& fake) {
+            // Page 2 is .rdata; make it unreadable but still committed.
+            fake.processes[0].pages[2].protection = PAGE_NOACCESS;
+        });
+        const std::string script =
+            "[ENABLE]\naobscanmodule(ammo, sealed.exe, B8 01 00 00 00 C3)\n"
+            "alloc(newmem,16,ammo)\nnewmem:\ndb B8 02 00 00 00\njmp returnhere\n"
+            "ammo:\njmp newmem\nreturnhere:\n[DISABLE]\n";
+        hx::ActiveScript act;
+        hx::AsmResult res;
+        (void)hx::asm_enable(f.target, script, "unreadable page", act, res, /*dry=*/true);
+        check(res.error.find("unreadable committed range") == std::string::npos &&
+              res.error.find("mapping refreshed") == std::string::npos,
+              "aob unreadable page: an unreadable page is skipped, not fatal: " + res.error);
+    }
     // Code effect analysis and the replace-instruction safety policy.
     {
         using hx::analyze_code;

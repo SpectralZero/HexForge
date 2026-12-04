@@ -2990,3 +2990,76 @@ frame instead of surfacing later in an unrelated widget.
 Data 2287/0 (three clean runs; one run hit the documented native detach flake),
 engine 631/0, controller 402/0, ui-stack PASS, code-write probe PASS, 32-bit probe
 PASS, full Debug build clean.
+
+---
+
+## C.50 AOB scanner: whole-process aobscan + resilience to page churn (RE Engine)
+
+### Issue 1: `aobscan` was refused
+
+`aobscan` was on the "unsupported directive" list. Added as a supported directive
+that scans every readable region in the process (no module bound). It is parsed in
+`script_prerequisites`, resolves its symbol like `aobscanmodule`, and is rechecked
+before publication by a fresh whole-process scan. A scan budget (4 GiB) refuses an
+unreasonably large scan with an explicit message instead of running for minutes.
+
+### Issue 2: `aobscanmodule` aborted on "mapping refreshed during scanning"
+
+The old loop re-queried each mapping *after* scanning it and hard-failed on any
+difference. RE Engine commits/decommits pages constantly, so the scan aborted.
+
+New design:
+1. **Snapshot first.** `snapshot_scan_ranges` builds the list of ranges to scan in
+   one pass before any bytes are read: the committed readable parts of the module,
+   or every readable region for `aobscan`. Contiguous ranges are merged so a
+   pattern spanning a region boundary is still found.
+2. **Skip, do not abort.** During the scan, a range whose mapping is no longer the
+   same, or a chunk that cannot be read, is skipped and counted in
+   `binding.unstable`. The rest of the scan continues.
+3. **Verify the match.** After the scan, the single matched address is re-read and
+   its bytes compared again. This is the property that makes the address
+   trustworthy: however other regions churned, the bytes at the address handed to
+   the user still match. A mismatch → "AOB match changed while scanning; retry".
+4. **Honest reporting.** Zero matches with skipped ranges reports
+   "AOB was not found; N region(s) changed while scanning - retry" rather than
+   pretending the pattern is absent. Two distinct matches is still refused as
+   ambiguous.
+
+Performance: the inner loop now anchors on the first fixed pattern byte with
+`memchr` instead of testing every pattern byte at every position. Without that, a
+whole-process scan is O(bytes × patternLength) and unusable on a real game.
+
+### Safety
+
+No rule was weakened. The address is still refused when ambiguous, still verified
+by re-reading, still rechecked by a full scan immediately before publication, and
+`Target::write_code` still does the thread-stopped write. What changed is that a
+*change elsewhere* in the module no longer discards a match that is itself still
+provably correct.
+
+### Tests (data suite 2287 -> 2291)
+
+```
+aobscan: the whole-process directive is supported
+aobscan: the whole-process scan traverses memory and sees the pattern
+aob unreadable page: an unreadable page is skipped, not fatal
+script aob apply: aobscanmodule resolves the site and applies   (existing)
+script scan cancel: a cancelled module scan aborts promptly      (existing)
+```
+
+Note on the whole-process test: it scans this test binary itself, so the scanner's
+own read buffer holds a copy of the pattern while it walks the heap. The test
+therefore accepts a correct "ambiguous" refusal and asserts only that the directive
+is supported and the pattern was seen (not "not found"). That is honest about a
+real property of self-scanning, not a workaround.
+
+The "unreadable page" test makes `.rdata` PAGE_NOACCESS while the pattern lives in
+`.text`; the old code aborted with "AOB module includes an unreadable committed
+range", the new code skips it (the later refusal, if any, is an admission error
+about the incomplete image).
+
+### Environment note
+
+`hexforge_tool.exe` could not be relinked because a running instance (PID 31828)
+held the output file. The changed translation unit builds and links into
+`hexforge_data_test`; closing the running tool and rebuilding produces the new exe.

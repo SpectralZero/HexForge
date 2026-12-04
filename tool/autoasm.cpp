@@ -481,6 +481,8 @@ struct ScriptAobBinding {
     std::vector<uint8_t> bytes, observed;
     std::vector<bool> fixed;
     uintptr_t address = 0;
+    bool wholeProcess = false;   // aobscan: no module, scan all readable memory
+    size_t unstable = 0;         // ranges skipped because they changed mid-scan
 };
 
 struct ScriptPrerequisites {
@@ -589,60 +591,215 @@ bool assertion_snapshot(const TargetSessionPin& session, ScriptAssertion& assert
     return true;
 }
 
+// A snapshot of the ranges to scan. Built once, before any read, so a page that
+// is committed or decommitted mid-scan cannot change the set we walk. The old code
+// re-queried each mapping *after* scanning it and aborted the whole scan on any
+// difference, which made aobscanmodule unusable on engines that churn pages (RE
+// Engine). Instead a changed range is skipped and counted, and the final match is
+// verified by re-reading it.
+struct ScriptScanRange {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+};
+
+// Reading every readable page of a modern game is a few GiB. Refuse beyond this
+// rather than spend minutes silently; the caller gets an explicit message.
+constexpr size_t kAobProcessBudget = 4ull << 30;
+
+// Snapshot the ranges for this binding:
+//   module binding : the committed readable parts of the module image
+//   whole process  : every committed readable region in the address space
+// A change *during* this walk is not tolerated (there is no trustworthy starting
+// description otherwise), but a change *after* it is handled by the scan loop.
+bool snapshot_scan_ranges(const TargetSessionPin& session, const ScriptAobBinding& binding,
+                          std::vector<ScriptScanRange>& ranges, std::string& error) {
+    ranges.clear();
+    uintptr_t cursor = 0;
+    uintptr_t limit = 0;
+    if (binding.wholeProcess) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        cursor = (uintptr_t)si.lpMinimumApplicationAddress;
+        limit = (uintptr_t)si.lpMaximumApplicationAddress;
+    } else {
+        if (!binding.module.base || !binding.module.size || binding.module.size > (512u << 20) ||
+            binding.module.size > UINTPTR_MAX - binding.module.base) {
+            error = "AOB module is invalid or exceeds the 512 MiB scan budget";
+            return false;
+        }
+        cursor = binding.module.base;
+        limit = binding.module.base + binding.module.size;
+    }
+
+    size_t total = 0;
+    while (cursor < limit) {
+        MEMORY_BASIC_INFORMATION mapping{};
+        if (!session.query(cursor, mapping)) break;   // end of the address space
+        if (!mapping.RegionSize || (uintptr_t)mapping.BaseAddress > cursor ||
+            mapping.RegionSize > UINTPTR_MAX - (uintptr_t)mapping.BaseAddress) {
+            error = "AOB region enumeration failed";
+            return false;
+        }
+        const uintptr_t regionBase = (uintptr_t)mapping.BaseAddress;
+        const uintptr_t regionEnd = regionBase + mapping.RegionSize;
+        if (regionEnd <= cursor) {
+            error = "AOB region enumeration made no progress";
+            return false;
+        }
+        if (!binding.wholeProcess &&
+            ((uintptr_t)mapping.AllocationBase != binding.module.base || mapping.Type != MEM_IMAGE)) {
+            // Inside the module range but not part of its image: not ours to scan.
+            cursor = std::min(regionEnd, limit);
+            continue;
+        }
+        if (!readable_mapping(mapping)) { cursor = std::min(regionEnd, limit); continue; }
+
+        const uintptr_t begin = std::max(cursor, regionBase);
+        const uintptr_t end = std::min(regionEnd, limit);
+        if (end > begin) {
+            // Merge with the previous range when contiguous so a pattern spanning
+            // a region boundary is still found.
+            if (!ranges.empty() && ranges.back().end == begin) ranges.back().end = end;
+            else ranges.push_back({begin, end});
+            total += (size_t)(end - begin);
+        }
+        cursor = std::min(regionEnd, limit);
+    }
+    if (ranges.empty()) {
+        error = binding.wholeProcess ? "no readable memory was found in the process"
+                                     : "the module has no readable committed ranges";
+        return false;
+    }
+    if (total > kAobProcessBudget) {
+        error = "AOB scan would cover " + std::to_string(total >> 20) +
+                " MiB, over the scan budget; use aobscanmodule with the module name";
+        return false;
+    }
+    return true;
+}
+
 bool scan_script_module(const TargetSessionPin& session, ScriptAobBinding& binding, std::string& error,
                         std::atomic<bool>* cancel = nullptr, std::atomic<float>* progress = nullptr) {
     constexpr size_t chunk = 64u << 10;
-    if (!binding.module.base || !binding.module.size || binding.module.size > (512u << 20) ||
-        binding.module.size > UINTPTR_MAX - binding.module.base) {
-        error = "AOB module is invalid or exceeds the 512 MiB scan budget"; return false;
-    }
-    std::vector<uint8_t> block, carry;
+    std::vector<ScriptScanRange> ranges;
+    if (!snapshot_scan_ranges(session, binding, ranges, error)) return false;
+
+    uint64_t totalBytes = 0;
+    for (const auto& r : ranges) totalBytes += (uint64_t)(r.end - r.begin);
+    uint64_t scannedBytes = 0;
+
+    std::vector<uint8_t> block;
     block.reserve(chunk + binding.bytes.size());
+    std::vector<uint8_t> carry;
     carry.reserve(binding.bytes.size());
-    const uintptr_t end = binding.module.base + binding.module.size;
-    uintptr_t cursor = binding.module.base;
     binding.address = 0;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION mapping{};
-        if (!session.query(cursor, mapping) || !mapping.RegionSize || (uintptr_t)mapping.BaseAddress > cursor ||
-            mapping.RegionSize > UINTPTR_MAX - (uintptr_t)mapping.BaseAddress ||
-            (uintptr_t)mapping.BaseAddress + mapping.RegionSize <= cursor ||
-            (uintptr_t)mapping.AllocationBase != binding.module.base || mapping.Type != MEM_IMAGE) {
-            error = "AOB module mapping changed or could not be enumerated completely"; return false;
+    binding.observed.clear();
+    binding.unstable = 0;
+
+    auto pattern_at = [&](const std::vector<uint8_t>& buf, size_t at) {
+        for (size_t j = 0; j < binding.bytes.size(); ++j)
+            if (binding.fixed[j] && buf[at + j] != binding.bytes[j]) return false;
+        return true;
+    };
+    // Anchor on the first fixed pattern byte with memchr. Without this, a
+    // whole-process scan is O(bytes * patternLength) and unusable on a real game.
+    const size_t plen = binding.bytes.size();
+    size_t anchor = plen;
+    for (size_t k = 0; k < plen; ++k) if (binding.fixed[k]) { anchor = k; break; }
+
+    auto record_match = [&](uintptr_t found, const std::vector<uint8_t>& buf, size_t at) {
+        if (binding.address && binding.address != found) {
+            error = "AOB is ambiguous inside the requested " +
+                    std::string(binding.wholeProcess ? "address space" : "module");
+            return false;
         }
-        const uintptr_t mappingEnd = std::min(end, (uintptr_t)mapping.BaseAddress + mapping.RegionSize);
-        if (mapping.State != MEM_COMMIT) { carry.clear(); cursor = mappingEnd; continue; }
-        if (!readable_mapping(mapping)) { error = "AOB module includes an unreadable committed range"; return false; }
-        while (cursor < mappingEnd) {
+        binding.address = found;
+        binding.observed.assign(buf.begin() + at, buf.begin() + at + plen);
+        return true;
+    };
+
+    for (const auto& range : ranges) {
+        if (cancel && cancel->load()) { error = "scan cancelled"; return false; }
+
+        // The range was readable when the snapshot was taken. If it is not the
+        // same mapping now, do not trust its bytes: skip it and remember that the
+        // scan was not complete over the range (this is the RE Engine case).
+        MEMORY_BASIC_INFORMATION now{};
+        if (!session.query(range.begin, now) || !readable_mapping(now)) {
+            ++binding.unstable;
+            scannedBytes += (uint64_t)(range.end - range.begin);
+            continue;
+        }
+
+        uintptr_t cursor = range.begin;
+        carry.clear();
+        while (cursor < range.end) {
             if (cancel && cancel->load()) { error = "scan cancelled"; return false; }
-            if (progress) {
-                const uintptr_t span = end - binding.module.base;
-                progress->store(span ? (float)((double)(cursor - binding.module.base) / (double)span) : 0.0f);
-            }
-            const size_t count = (size_t)std::min<uintptr_t>(chunk, mappingEnd - cursor);
+            if (progress && totalBytes)
+                progress->store((float)((double)scannedBytes / (double)totalBytes));
+            const size_t count = (size_t)std::min<uintptr_t>(chunk, range.end - cursor);
             block.assign(carry.begin(), carry.end());
             const size_t prefix = block.size();
             block.resize(prefix + count);
-            if (!session.read(cursor, block.data() + prefix, count)) { error = "AOB module read was incomplete"; return false; }
-            for (size_t i = 0; i + binding.bytes.size() <= block.size(); ++i) {
-                bool matches = true;
-                for (size_t j = 0; j < binding.bytes.size(); ++j)
-                    if (binding.fixed[j] && block[i + j] != binding.bytes[j]) { matches = false; break; }
-                if (!matches) continue;
-                if (binding.address) { error = "AOB is ambiguous inside the requested module"; return false; }
-                binding.address = cursor - prefix + i;
-                binding.observed.assign(block.begin() + i, block.begin() + i + binding.bytes.size());
+            if (!session.read(cursor, block.data() + prefix, count)) {
+                // One inaccessible chunk does not invalidate the rest of the range.
+                ++binding.unstable;
+                carry.clear();
+                cursor += count;
+                scannedBytes += count;
+                continue;
             }
-            const size_t overlap = std::min(binding.bytes.size() - 1, block.size());
+            if (block.size() >= plen) {
+                const size_t lastStart = block.size() - plen;
+                if (anchor == plen) {
+                    // All wildcards: every position matches.
+                    for (size_t i = 0; i <= lastStart; ++i)
+                        if (!record_match(cursor - prefix + i, block, i)) return false;
+                } else {
+                    const uint8_t needle = binding.bytes[anchor];
+                    size_t scan = anchor;
+                    while (scan < block.size()) {
+                        const uint8_t* hit = (const uint8_t*)std::memchr(block.data() + scan, needle, block.size() - scan);
+                        if (!hit) break;
+                        const size_t hitIndex = (size_t)(hit - block.data());
+                        if (hitIndex >= anchor) {
+                            const size_t start = hitIndex - anchor;
+                            if (start <= lastStart && pattern_at(block, start) &&
+                                !record_match(cursor - prefix + start, block, start))
+                                return false;
+                        }
+                        scan = hitIndex + 1;
+                    }
+                }
+            }
+            const size_t overlap = std::min(plen - 1, block.size());
             carry.assign(block.end() - overlap, block.end());
             cursor += count;
-        }
-        MEMORY_BASIC_INFORMATION after{};
-        if (!session.query((uintptr_t)mapping.BaseAddress, after) || !same_mapping(mapping, after)) {
-            error = "AOB module mapping refreshed during scanning"; return false;
+            scannedBytes += count;
         }
     }
-    if (!binding.address) { error = "AOB was not found in the requested module"; return false; }
+    if (progress) progress->store(1.0f);
+
+    if (!binding.address) {
+        error = binding.unstable
+                    ? "AOB was not found; " + std::to_string(binding.unstable) +
+                          " region(s) changed while scanning - retry"
+                    : "AOB was not found in the requested " +
+                          std::string(binding.wholeProcess ? "address space" : "module");
+        return false;
+    }
+
+    // Verify the match by reading it again *now*. This is the property that makes
+    // the address trustworthy: whatever happened to other regions, the bytes at
+    // the address we hand to the user must still be the pattern.
+    std::vector<uint8_t> check(binding.bytes.size());
+    if (!session.read(binding.address, check.data(), check.size()) || !pattern_at(check, 0)) {
+        error = "AOB match changed while scanning; retry";
+        binding.address = 0;
+        binding.observed.clear();
+        return false;
+    }
+    binding.observed = std::move(check);
     return true;
 }
 
@@ -664,17 +821,17 @@ bool script_prerequisites(const TargetSessionPin& session, const std::vector<Src
     };
     for (const auto& line : lines) {
         std::string inner;
-        for (const char* directive : {"assert", "aobscanmodule", "define", "alloc", "label"}) {
+        for (const char* directive : {"assert", "aobscanmodule", "aobscan", "define", "alloc", "label"}) {
             const auto prefix = std::string(directive) + "(";
             if (lower_copy(line.text).starts_with(prefix) && !is_call_directive(line.text, directive, inner)) {
                 result.error = "malformed directive: " + std::string(directive); result.line = line.no; return false;
             }
         }
-        for (const char* directive : {"globalalloc", "fullaccess", "aobscan", "loadlibrary", "createthread"})
+        for (const char* directive : {"globalalloc", "fullaccess", "loadlibrary", "createthread"})
             if (is_call_directive(line.text, directive, inner)) {
                 result.error = "unsupported directive: " + std::string(directive); result.line = line.no; return false;
             }
-        for (const char* directive : {"alloc", "define", "aobscanmodule"})
+        for (const char* directive : {"alloc", "define", "aobscanmodule", "aobscan"})
             if (is_call_directive(line.text, directive, inner)) {
                 auto args = split_args(inner);
                 if (args.empty() || !declare(args[0], directive, line.no)) return false;
@@ -745,6 +902,30 @@ bool script_prerequisites(const TargetSessionPin& session, const std::vector<Src
             ScriptModuleStamp stamp;
             if (!capture_module_stamp(session, binding.module, stamp, result.error)) { result.line = line.no; return false; }
             prerequisites.stamps.push_back(std::move(stamp));
+        }
+        if (!scan_script_module(session, binding, result.error, cancel, progress)) {
+            if (cancel && cancel->load() && result.error.empty()) result.error = "scan cancelled";
+            result.line = line.no; return false;
+        }
+        env.sym[binding.symbol] = {binding.address};
+        env.fixedOrigins.insert(binding.symbol);
+        prerequisites.aobs.push_back(std::move(binding));
+    }
+    // aobscan(symbol, bytes): scan every readable region in the process. No module
+    // is bound, so there is no module stamp; the address is verified by re-reading
+    // it, and rechecked (by a fresh whole-process scan) before publication.
+    for (const auto& line : lines) {
+        std::string inner;
+        if (!is_call_directive(line.text, "aobscan", inner)) continue;
+        const auto args = split_args(inner);
+        if (args.size() != 2) { result.error = "usage: aobscan(symbol, bytes)"; result.line = line.no; return false; }
+        ScriptAobBinding binding;
+        binding.line = line.no;
+        binding.symbol = lower_copy(args[0]);
+        binding.wholeProcess = true;
+        if (!script_pattern(args[1], binding.bytes, binding.fixed)) {
+            result.error = "AOB must contain 1..4096 complete byte/wildcard tokens and a fixed byte";
+            result.line = line.no; return false;
         }
         if (!scan_script_module(session, binding, result.error, cancel, progress)) {
             if (cancel && cancel->load() && result.error.empty()) result.error = "scan cancelled";
@@ -1221,7 +1402,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
     size_t nextCave = 0;
     for (auto& L : lines) {
         std::string inner;
-        for (const char* directive : { "globalalloc", "fullaccess", "aobscan", "loadlibrary", "createthread" }) {
+        for (const char* directive : { "globalalloc", "fullaccess", "loadlibrary", "createthread" }) {
             if (is_call_directive(L.text, directive, inner)) {
                 res.error = std::string("unsupported directive: ") + directive;
                 res.line = L.no;
@@ -1331,6 +1512,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 is_call_directive(L.text, "define", inner) ||
                 is_call_directive(L.text, "assert", inner) ||
                 is_call_directive(L.text, "aobscanmodule", inner) ||
+                is_call_directive(L.text, "aobscan", inner) ||
                 is_ignored_directive(L.text))
                 continue;
 
