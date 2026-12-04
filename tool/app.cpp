@@ -61,6 +61,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 
 // ── logging + crash handling ─────────────────────────────────────────────────
 static std::wstring widen(const std::string& s);   // defined with the path helpers
+struct App;
+static void save_settings(struct App& app);        // defined with the settings tab
+static std::string read_whole_file(const std::wstring& path);
 
 static std::wstring exe_dir() {
     wchar_t p[MAX_PATH];
@@ -594,6 +597,11 @@ struct App {
     std::string luaPendingCode;
     bool luaPendingRepl = false;
     float rtLogHeight = 220.0f;   // resizable Runtime log-stream height
+    // Auto-run a saved script when the runtime connects. Persisted in the ini so
+    // a permanent cheat script runs on every injection without pasting it.
+    char luaScriptPath[MAX_PATH] = "";
+    bool luaRunOnConnect = false;
+    bool luaAutoRan = false;      // reset on disconnect, fires once per connection
     // In-game overlay: rows are pushed to the runtime, which draws them over the
     // target; in-game toggles are polled back and applied here.
     bool overlayArmed = false;
@@ -1040,6 +1048,16 @@ static bool start_next_scan(App& app, int compare = -1, const char* input = null
 static void autotrack_step(App& app, int step) {
     if (!app.target.attached()) { app.addlog("auto-track: attach a target first"); return; }
     if (app.scanning.load()) return;   // one scan at a time
+    // Never narrow a truncated candidate set. When the first scan hit its cap the
+    // set is incomplete, so a decreased/increased step can legitimately keep
+    // nothing even though the real value exists: that is the "Ctrl+F5 drops to 0"
+    // report. Fail safe and tell the operator to scan a typed value instead.
+    if (app.target.scan_truncated()) {
+        app.addlog("auto-track refused: the unknown first scan was capped and is incomplete; "
+                   "do a typed First Scan (or scope Auto-Track to the main module) before narrowing");
+        app.toast("auto-track: candidate set is capped - use a typed scan");
+        return;
+    }
     static const hx::ScanCompare kinds[kAutoTrackSteps] = {
         hx::ScanCompare::Decreased, hx::ScanCompare::Increased, hx::ScanCompare::Unchanged };
     if (step < 0 || step >= kAutoTrackSteps) return;
@@ -4381,7 +4399,7 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
             }
         }
     } else {
-        if (ImGui::Button("Disconnect")) { app.rt.disconnect(); app.addlog("runtime disconnected"); }
+        if (ImGui::Button("Disconnect")) { app.rt.disconnect(); app.luaAutoRan = false; app.addlog("runtime disconnected"); }
         ImGui::SameLine();
         std::string err;
         if (ImGui::Button("Mitigations")) app.rtOutput = app.rt.call("getMitigations", "null", err);
@@ -4548,6 +4566,16 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
           "--    end)\n"
           "-- NOTE: use globals (no `local`) so values survive between REPL lines.\n"
           "umf.scan_free(h)\n" },
+        { "Freeze through a pointer chain",
+          "-- Resolve base -> [base+off1] -> [ptr+off2] and freeze the value there.\n"
+          "-- ASLR-proof: base is the module handle, offsets are RVAs you found once.\n"
+          "local base = umf.module_base(\"re3.exe\")\n"
+          "local addr = base and umf.read_ptr_chain(base, 0x10, 0x20)\n"
+          "if not addr then umf.log(\"chain is null\") return end\n"
+          "umf.log(string.format(\"value @ 0x%X\", addr))\n"
+          "umf.on_frame(function()\n"
+          "  if umf.read_i32(addr) < 30 then umf.write_i32(addr, 30) end\n"
+          "end)\n" },
     };
     ImGui::SetNextItemWidth(300);
     if (ImGui::BeginCombo("snippet", snips[app.luaSnippet].name)) {
@@ -4616,7 +4644,27 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     }
     if (!connected) ImGui::EndDisabled();
 
-    // ── REPL prompt ──────────────────────────────────────────────────────────
+    // ── Auto-run a saved script on connect ───────────────────────────────────
+    ImGui::Separator();
+    ImGui::TextUnformatted("Run a saved script when the runtime connects:");
+    ImGui::SetNextItemWidth(-150);
+    ImGui::InputTextWithHint("##luascript", "path to a .lua file", app.luaScriptPath, sizeof(app.luaScriptPath));
+    ImGui::SameLine();
+    if (ImGui::Button("Browse##luaauto")) {
+        std::string p = pick_file(false, L"Lua scripts (*.lua)\0*.lua\0All files\0*.*\0", L"lua");
+        if (!p.empty()) { snprintf(app.luaScriptPath, sizeof(app.luaScriptPath), "%s", p.c_str()); save_settings(app); }
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Run on connect", &app.luaRunOnConnect)) save_settings(app);
+    ImGui::SameLine();
+    if (!connected || luaBusy) ImGui::BeginDisabled();
+    if (ImGui::Button("Run file now") && app.luaScriptPath[0]) {
+        std::string code = read_whole_file(widen(std::string(app.luaScriptPath)));
+        if (code.empty()) app.addlog("auto-run: cannot read or the file is empty: " + std::string(app.luaScriptPath));
+        else lua_submit(app, code, false);
+    }
+    if (!connected || luaBusy) ImGui::EndDisabled();
+    ImGui::TextDisabled("Saved in hexforge.ini. The file runs once per connection through the async eval path.");
     // One line at a time, with Up/Down history, evaluated through the same
     // evalLua path as Run Lua. The transcript keeps prompt + response together.
     ImGui::Separator();
@@ -4667,8 +4715,8 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     ImGui::SameLine();
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
-    ImGui::TextDisabled("API: read/write_*, aob, nop, module_base, resolve, hook, log,\n"
-                        "alloc/free/assemble/detour/protect, scan(type, value [, \"writable\"|module]),\n"
+    ImGui::TextDisabled("API: read/write_*, read_ptr/write_ptr/read_ptr_chain, aob, nop, module_base,\n"
+                        "resolve, hook, log, alloc/free/assemble/detour/protect, scan(type, value [, \"writable\"|module]),\n"
                         "scan_next/scan_addr/scan_value, and on_frame/off_frame.");
 
     ImGui::TextUnformatted("Response:");
@@ -4778,6 +4826,22 @@ static std::string read_whole_file(const std::wstring& path) {
     std::string text;
     if (!hx::read_file(path, 1u << 20, text)) return {};
     return text;
+}
+
+// Run the saved script once, on the transition to a connected runtime. The chunk
+// goes through the same async evalLua path as Run Lua, so it can never block the
+// UI; a script that installs on_frame callbacks stays live for the session.
+static void maybe_autorun_lua(App& app) {
+    if (!app.rt.connected()) { app.luaAutoRan = false; return; }
+    if (app.luaAutoRan || !app.luaRunOnConnect || !app.luaScriptPath[0]) return;
+    app.luaAutoRan = true;                     // one attempt per connection
+    std::string code = read_whole_file(widen(std::string(app.luaScriptPath)));
+    if (code.empty()) {
+        app.addlog("auto-run: cannot read or the file is empty: " + std::string(app.luaScriptPath));
+        return;
+    }
+    app.addlog("auto-run: executing " + std::string(app.luaScriptPath));
+    lua_submit(app, code, false);
 }
 
 static void save_trainer(App& app) {
@@ -5605,8 +5669,11 @@ static void drawLog(App& app) {
 
 static void save_settings(App& app) {
     std::wstring path = exe_dir() + L"hexforge.ini";
-    char text[96];
-    int count = snprintf(text, sizeof(text), "accent=%d\nwritableOnly=%d\n", app.accent, app.writableOnly ? 1 : 0);
+    char text[1024];
+    int count = snprintf(text, sizeof(text),
+        "accent=%d\nwritableOnly=%d\nluaRunOnConnect=%d\nluaScriptPath=%s\n",
+        app.accent, app.writableOnly ? 1 : 0, app.luaRunOnConnect ? 1 : 0,
+        app.luaScriptPath);
     std::string error;
     if (count < 0 || (size_t)count >= sizeof(text) ||
         !hx::save_file(path, std::string_view(text, (size_t)count), &error))
@@ -5626,6 +5693,8 @@ static void load_settings(App& app) {
         std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         if (k == "accent") app.accent = atoi(v.c_str());
         else if (k == "writableOnly") app.writableOnly = atoi(v.c_str()) != 0;
+        else if (k == "luaRunOnConnect") app.luaRunOnConnect = atoi(v.c_str()) != 0;
+        else if (k == "luaScriptPath") snprintf(app.luaScriptPath, sizeof(app.luaScriptPath), "%s", v.c_str());
     }
 }
 
@@ -5726,6 +5795,7 @@ static void tick_trainer(App& app) {
 static void drawUI(App& app) {
     if (app.rt.connected()) app.rt.pump();
     poll_lua_pending(app);
+    maybe_autorun_lua(app);
     if (app.editAddr && (!app.target.attached() || app.editPid != app.target.pid())) cancel_scalar_edit(app);
     if (app.structEdit >= 0 && (!app.target.attached() || app.structEditPid != app.target.pid())) cancel_struct_edit(app);
 

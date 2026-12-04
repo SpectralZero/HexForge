@@ -3909,3 +3909,42 @@ Gates after the pass: data 2363/0 (includes the Make Sig regression), build clea
 for `hexforge_tool.exe` and `hexforge_trainer.exe`. Manual re-checks: TEST 35
 (Make Sig), the Disasm-from-Find-Writes path, the cave-generator path, and TEST 25b
 (trainer close).
+
+## C.66 Phase 1 gate + Phase 2 (auto-run, pointer math)
+
+**Auto-Track "decreased drops to 0".** The backend unknown→decreased path is
+already proven: the self-process regression scans a heap range, changes one I32,
+and a `Decreased` step keeps exactly that address. The defect is the UI/truncation
+path. A whole-process unknown scan is capped and therefore incomplete; narrowing
+an incomplete set can legitimately keep nothing even though the real value exists.
+The hotkeys now refuse to narrow when `scan_truncated()` is set and say so, and a
+next scan whose generation is superseded returns the live set size instead of 0
+(that 0 was a race reported as "the value vanished"). The root fix for a real game
+is to scan a typed value or scope Auto-Track; both are now the stated path.
+
+**Auto-run a saved script (Phase 2, item 4).** Runtime tab gains a script path,
+Browse, "Run on connect", and "Run file now", persisted in `hexforge.ini`
+(`luaScriptPath=`, `luaRunOnConnect=`). On the connect transition the file is read
+(1 MiB cap, same as settings) and submitted through the async `evalLua` path, once
+per connection, so `on_frame` callbacks and NOP installs survive the session. No
+DLL change; the sandbox stays isolated.
+
+**Pointer math (Phase 2, item 5).** `umf.read_ptr(addr)`, `umf.write_ptr(addr, v)`,
+and `umf.read_ptr_chain(base, off1, off2, ...)`. Each chain step reads a pointer at
+`addr + offset` (signed offsets supported, overflow-checked) with the SEH
+`safe_copy` guard; a null or unreadable link returns nil. This lets a script
+resolve `[base+0x10] -> [ptr+0x20] -> value` and freeze the heap address directly,
+without a code NOP. A test builds a real two-hop chain, resolves it, writes through
+it, and proves a deliberately broken (null) link returns nil rather than faulting.
+
+**Phase 3 decisions (recorded).** A3: formally accept the detach-window #DB ceiling
+(LLVM #115712) — it is an OS/API race we cannot close from user mode, the
+CreateRemoteThread barrier adds risk without eliminating it, and Find Writes stays
+opt-in with the measured 1/40 idle / 5/40 loaded numbers already in the UI. Phase
+D timer scaling and Phase E cave widening remain design work, not implemented here;
+both would be Advanced-ack gated and must not widen what default admission writes.
+
+Tests: `umf_test` 662/0 (includes the pointer-chain checks), admission 432/0, data
+2363/0 (the native-detach suite is the documented single-step flake; a rerun is
+clean), controller 402/0, ui-stack PASS. `umf_runtime.dll`, `hexforge_tool.exe`,
+and `hexforge_trainer.exe` built. Manual TEST 45 scripts auto-run + pointer freeze.

@@ -2838,7 +2838,13 @@ size_t Target::next_scan(ScanCompare c, ScanValue value,
     if (progress) progress->store(1.0f);
     std::shared_lock<std::shared_mutex> session(session_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
-    if (state_ != s || scan_generation_ != generation) return 0;
+    if (state_ != s || scan_generation_ != generation) {
+        // Another scan superseded this one. Do NOT report 0: that made a race
+        // look like "the value vanished" and dropped the Auto-Track count to
+        // zero while the real set was intact. Report the set that is actually
+        // published; the caller's next scan still starts from it.
+        return results_.size();
+    }
     scanTruncated_.store(false);   // a next scan can only shrink the set
     results_.swap(keep);
     last_.swap(keepLast);

@@ -1559,6 +1559,20 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
     polls for the reply. The per-frame tick now try-locks, so a long eval skips a
     tick instead of stalling Present. The Runtime log stream is resizable and has
     Copy Log / Open in Notepad buttons.
+  - **Persistent scripts and pointer math.** The Runtime tab can save a `.lua`
+    path and a "Run on connect" flag (persisted in `hexforge.ini`); on the
+    transition to a connected runtime the Studio submits that file through the
+    same async `evalLua` path, so a permanent cheat script runs on every
+    injection without pasting. Lua gained `umf.read_ptr`, `umf.write_ptr` and
+    `umf.read_ptr_chain(base, off1, off2, ...)`: each chain step dereferences
+    `addr + offset` with a fault guard, and a null or unreadable link returns nil,
+    so a bad chain can never crash the worker. This is what lets a script freeze a
+    heap pointer instead of NOPing code.
+  - **Auto-Track fails safe on a capped set.** A whole-process unknown scan is
+    capped and therefore incomplete; narrowing it could (and did) report zero.
+    The Auto-Track hotkeys now refuse to narrow a truncated set and tell the
+    operator to use a typed scan, and a superseded next-scan reports the live set
+    size instead of a misleading zero.
 - **Deliberately not done (and not stubbed).**
   - **Visual hook argument inspection.** The Lua hook dispatch stub already spills
     and forwards up to four integer register arguments (RCX/RDX/R8/R9) and returns

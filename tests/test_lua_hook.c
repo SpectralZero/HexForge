@@ -120,6 +120,38 @@ void run_lua_hook_tests(void) {
                  (unsigned long long)(uintptr_t)&lua_scope_probe);
         CHECK(umf_lua_run_string(E, scan_script),
               "scan: Lua range scope finds the probe; unloaded module refuses");
+
+        /* Pointer math: read_ptr / write_ptr / read_ptr_chain. A real two-hop
+         * chain must resolve to the value address; a broken (null) link must
+         * return nil instead of faulting the worker. */
+        typedef struct { void* next; int32_t value; } PNode;
+        static PNode n0, n1, n2;
+        n0.next = &n1; n1.next = &n2; n2.next = NULL;
+        n2.value = 12345;
+        char ptr_script[768];
+        snprintf(ptr_script, sizeof(ptr_script),
+                 "local base = 0x%llX\n"
+                 "assert(umf.read_ptr(base + %zu) == 0x%llX, 'read_ptr hop 1')\n"
+                 "local v = umf.read_ptr_chain(base, %zu, %zu)\n"
+                 "assert(v == 0x%llX, 'chain end address')\n"
+                 "assert(umf.read_i32(v + %zu) == 12345, 'chain value')\n"
+                 "assert(umf.write_i32(v + %zu, 222), 'chain write')\n"
+                 "assert(umf.read_i32(v + %zu) == 222, 'chain readback')\n",
+                 (unsigned long long)(uintptr_t)&n0, offsetof(PNode, next),
+                 (unsigned long long)(uintptr_t)&n1,
+                 offsetof(PNode, next), offsetof(PNode, next),
+                 (unsigned long long)(uintptr_t)&n2, offsetof(PNode, value),
+                 offsetof(PNode, value), offsetof(PNode, value));
+        CHECK(umf_lua_run_string(E, ptr_script),
+              "pointer math: read_ptr, read_ptr_chain, and write through the chain work");
+
+        n1.next = NULL;   /* break the second link */
+        char bad_chain[256];
+        snprintf(bad_chain, sizeof(bad_chain),
+                 "assert(umf.read_ptr_chain(0x%llX, %zu, %zu) == nil, 'broken chain must be nil')\n",
+                 (unsigned long long)(uintptr_t)&n0, offsetof(PNode, next), offsetof(PNode, next));
+        CHECK(umf_lua_run_string(E, bad_chain),
+              "pointer math: a broken (null) chain link returns nil, not a fault");
     }
 
     umf_lua_destroy_sandbox(L);

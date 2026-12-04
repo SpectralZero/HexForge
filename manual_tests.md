@@ -74,6 +74,7 @@ in the middle of a test.
 | 42 | Trainer layout reaches the exported .exe | 10 | 25b |
 | 43 | Raw detour infinite-ammo trainer survives a restart | 20 | 35 |
 | 44 | A Lua scan runs in the background and can be scoped | 10 | 41 |
+| 45 | Auto-run a saved Lua script and freeze through a pointer chain | 12 | 41 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2256,6 +2257,64 @@ Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
 Step 7 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 45: Auto-run a saved Lua script and freeze through a pointer chain
+
+**What it proves:** a saved script runs on every connect, and `umf.read_ptr_chain`
+resolves a multi-level pointer safely so a value can be frozen without NOPing code.
+
+**Prerequisites:** HexForge attached and connected; you have a working script (for
+example the ammo floor-freeze using `umf.scan(2, n, "writable")`).
+
+**Expected duration:** 12 minutes
+
+**Steps:**
+
+1. Save your script as `ammo.lua` somewhere outside the game folder.
+2. Runtime tab, under "Run a saved script when the runtime connects": **Browse**
+   to `ammo.lua`, tick **Run on connect**. Restart HexForge.
+   Expected: the path and tick are still there after the restart (saved in
+   `hexforge.ini`).
+3. Reconnect to the runtime.
+   Expected: the log says `auto-run: executing ...` and the script's own logs
+   appear, with no paste needed.
+4. In the REPL, test pointer math against a real chain you know (or a two-hop
+   static you can read):
+   ```lua
+   local a = umf.read_ptr(0xBASE + 0x10)   -- first hop
+   local b = umf.read_ptr_chain(0xBASE, 0x10, 0x20)
+   umf.log(string.format("a=%s b=%s", tostring(a), tostring(b)))
+   ```
+   Expected: both print addresses; `read_ptr_chain` returns nil if any link is
+   null instead of crashing.
+5. Freeze through the chain:
+   ```lua
+   local addr = umf.read_ptr_chain(0xBASE, 0x10, 0x20)
+   if addr then umf.on_frame(function()
+     if umf.read_i32(addr) < 30 then umf.write_i32(addr, 30) end
+   end) end
+   ```
+   Expected: the value stays at 30 with no code patch installed.
+
+**PASS if:** the script auto-runs on connect after a restart, and the pointer chain
+resolves (or cleanly returns nil on a broken link) without stopping the worker.
+
+**FAIL if:** the script does not run on connect, the path is not remembered, or a
+bad chain crashes/errors the Lua worker.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

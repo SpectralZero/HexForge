@@ -348,6 +348,71 @@ static int l_write_bytes(lua_State* L) {
     return 1;
 }
 
+/* ── pointer math ───────────────────────────────────────────────────────────
+ * umf.read_ptr(addr) -> pointer value or nil (fault-guarded).
+ * umf.write_ptr(addr, value) -> bool.
+ * umf.read_ptr_chain(base, off1, off2, ...) -> final address or nil. Each step
+ * reads a pointer at the current address plus that offset; a null or unreadable
+ * link ends the chain with nil, so a bad chain can never crash the worker.
+ * Offsets are signed, so a negative offset is a real backward travel. */
+static bool lua_offset(uintptr_t addr, lua_Integer off, uintptr_t* out) {
+    if (off >= 0) {
+        const uint64_t add = (uint64_t)off;
+        if (add > UINTPTR_MAX - addr) return false;
+        *out = addr + (uintptr_t)add;
+    } else {
+        const uint64_t mag = (uint64_t)0 - (uint64_t)(int64_t)off;
+        if (mag > addr) return false;
+        *out = addr - (uintptr_t)mag;
+    }
+    return true;
+}
+
+static int l_read_ptr(lua_State* L) {
+    uintptr_t a = lua_addr(L, 1);
+    uint64_t v = 0;
+    if (!safe_copy(&v, (void*)a, sizeof(v))) { lua_pushnil(L); return 1; }
+    lua_pushinteger(L, (lua_Integer)v);
+    return 1;
+}
+
+static int l_write_ptr(lua_State* L) {
+    uintptr_t a = lua_addr(L, 1);
+    uint64_t v = (uint64_t)(lua_Integer)luaL_checkinteger(L, 2);
+    lua_pushboolean(L, prot_write(a, &v, sizeof(v)));
+    return 1;
+}
+
+static int l_read_ptr_chain(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n < 1) { lua_pushnil(L); return 1; }
+
+    uintptr_t addr;
+    if (lua_islightuserdata(L, 1)) {
+        addr = (uintptr_t)lua_touserdata(L, 1);
+    } else {
+        int ok = 0;
+        lua_Integer base = lua_tointegerx(L, 1, &ok);
+        if (!ok) { lua_pushnil(L); return 1; }
+        addr = (uintptr_t)base;
+    }
+    if (!addr) { lua_pushnil(L); return 1; }
+
+    for (int i = 2; i <= n; ++i) {
+        int ok = 0;
+        lua_Integer off = lua_tointegerx(L, i, &ok);
+        if (!ok) { lua_pushnil(L); return 1; }
+        uintptr_t step = 0;
+        if (!lua_offset(addr, off, &step) || !step) { lua_pushnil(L); return 1; }
+        uint64_t v = 0;
+        if (!safe_copy(&v, (void*)step, sizeof(v))) { lua_pushnil(L); return 1; }
+        addr = (uintptr_t)v;
+        if (!addr) { lua_pushnil(L); return 1; }
+    }
+    lua_pushinteger(L, (lua_Integer)addr);
+    return 1;
+}
+
 static int l_nop(lua_State* L) {
     uintptr_t a = lua_addr(L, 1);
     size_t n = (size_t)luaL_checkinteger(L, 2);
@@ -795,6 +860,9 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_pushcfunction(L, l_write_f32);  lua_setfield(L, -2, "write_float");
     lua_pushcfunction(L, l_write_f64);  lua_setfield(L, -2, "write_double");
     lua_pushcfunction(L, l_write_bytes);lua_setfield(L, -2, "write_bytes");
+    lua_pushcfunction(L, l_read_ptr);   lua_setfield(L, -2, "read_ptr");
+    lua_pushcfunction(L, l_write_ptr);  lua_setfield(L, -2, "write_ptr");
+    lua_pushcfunction(L, l_read_ptr_chain); lua_setfield(L, -2, "read_ptr_chain");
     lua_pushcfunction(L, l_nop);        lua_setfield(L, -2, "nop");
     lua_pushcfunction(L, l_module_base);lua_setfield(L, -2, "module_base");
     lua_pushcfunction(L, l_aob);        lua_setfield(L, -2, "aob");
