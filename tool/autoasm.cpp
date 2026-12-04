@@ -1761,7 +1761,12 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             res.line = s.no; fail_cleanup(); return false;
         }
         const auto& evidence = admitted.certificate->data();
-        if (s.orig.size() != 5 || !std::equal(s.orig.begin(), s.orig.end(), evidence.originalBody.begin())) {
+        // s.orig is the exact original bytes of the patch prefix. It must match the
+        // certified function's prefix (the body may be longer: a 14-byte absolute
+        // entry only needs the first fourteen bytes certified, the tail stays
+        // original).
+        if (s.orig.size() != s.bytes.size() || s.orig.size() > evidence.originalBody.size() ||
+            !std::equal(s.orig.begin(), s.orig.end(), evidence.originalBody.begin())) {
             res.error = "original code changed while preparing admission"; res.line = s.no; fail_cleanup(); return false;
         }
         const size_t bytes = evidence.headers.size() + evidence.pdata.size() +
@@ -1877,7 +1882,7 @@ bool asm_disable(Target& t, ActiveScript& s, std::string* error) {
                 for (auto& patch : state->patches) {
                     if (!patch.attempted) continue;
                     if (!patch_metadata_unchanged(*state, patch, failure)) return DebugWorkResult::Refused;
-                    std::array<uint8_t, 6> bytes{};
+                    std::vector<uint8_t> bytes(patch.certificate->data().originalBody.size());
                     if (state->session.read(patch.address, bytes.data(), bytes.size()) && bytes == patch.certificate->data().originalBody) {
                         patch.attempted = false; // Verified original state needs no byte replay.
                         continue;

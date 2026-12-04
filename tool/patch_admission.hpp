@@ -122,10 +122,13 @@ struct PatchAdmissionStatus {
     explicit operator bool() const noexcept { return code == PatchAdmissionCode::Accepted; }
 };
 
-// Offsets enumerate instruction starts and the exclusive function-end sentinel.
-// For this restricted grammar these are derived from bytes as {0, 5, 6}.
+// Offsets enumerate instruction starts and the exclusive function-end sentinel,
+// decoded from the actual bytes (not assumed). Variable length: the certified
+// function may be any whole-instruction leaf of up to `max_body` bytes.
+inline constexpr size_t max_certified_body = 64;
+
 struct PatchAdmissionBoundaries {
-    std::array<uint32_t, 3> offsets{};
+    std::vector<uint32_t> offsets;
     bool operator==(const PatchAdmissionBoundaries&) const = default;
 };
 
@@ -155,7 +158,7 @@ struct PatchAdmissionFunctionIdentity {
     bool operator==(const PatchAdmissionFunctionIdentity&) const = default;
 };
 
-enum class PatchAdmissionKind { MovEaxImmediate, JumpRel32 };
+enum class PatchAdmissionKind { MovEaxImmediate, JumpRel32, JumpAbs64 };
 enum class PatchAdmissionByteState { Original, Installed };
 
 struct PatchAdmissionCertificateData {
@@ -166,8 +169,10 @@ struct PatchAdmissionCertificateData {
     PatchAdmissionSpan patch;
     PatchAdmissionKind kind = PatchAdmissionKind::MovEaxImmediate;
     PatchAdmissionCave cave;
-    std::array<uint8_t, 6> originalBody{};
-    std::array<uint8_t, 6> installedBody{};
+    // Exact whole function bytes. Bounded to max_certified_body and never resized
+    // after admission, so recheck compares the same length it certified.
+    std::vector<uint8_t> originalBody;
+    std::vector<uint8_t> installedBody;
     PatchAdmissionBoundaries originalBoundaries;
     PatchAdmissionBoundaries installedBoundaries;
     // Exact loaded header/section table and COMPLETE bounded exception directory.

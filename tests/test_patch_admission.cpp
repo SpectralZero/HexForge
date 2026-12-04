@@ -166,6 +166,10 @@ struct ReadOnlyImage : std::enable_shared_from_this<ReadOnlyImage> {
         mappings.back() = {address, span, address, 0x40, 0x40, kCommit, kPrivate};
     }
 
+    void put_body(const std::vector<uint8_t>& body) {
+        std::copy(body.begin(), body.end(), bytes.begin() + kFunction);
+    }
+    // Accept a fixed array too (older call sites and the six-byte fixtures).
     void put_body(const std::array<uint8_t, 6>& body) {
         std::copy(body.begin(), body.end(), bytes.begin() + kFunction);
     }
@@ -284,16 +288,16 @@ void pure_body_tests(const Check& check) {
         body[5] = 0xc3;
         hx::PatchAdmissionBoundaries boundaries{{99, 77, 55}};
         const auto status = hx::verify_patch_admission_body(body, boundaries);
-        check(static_cast<bool>(status) && boundaries.offsets == std::array<uint32_t, 3>{0, 5, 6},
+        check(static_cast<bool>(status) && boundaries.offsets == std::vector<uint32_t>{0, 5, 6},
               "admission pure: independent full decode; immediate bytes never create boundaries");
     }
+    // Bodies that must still be refused: empty, truncated, no terminal ret,
+    // relative branch/call, jcc, and RIP-relative (position-dependent).
     const std::vector<std::vector<uint8_t>> unsupported{
         {}, {0xb8}, {0xb8, 1, 0, 0, 0}, {0xb8, 1, 0, 0, 0, 0xc3, 0x90},
-        {0x90, 0x90, 0x90, 0x90, 0x90, 0xc3}, {0xe9, 1, 0, 0, 0, 0xc3},
-        {0xe8, 1, 0, 0, 0, 0xc3}, {0x75, 1, 0x90, 0x90, 0x90, 0xc3},
-        {0x48, 0xb8, 1, 0, 0, 0, 0xc3}, {0x66, 0xb8, 1, 0, 0xc3, 0xc3},
-        {0xb9, 1, 0, 0, 0, 0xc3}, {0xb8, 1, 0, 0, 0, 0xc2},
-        {0xc3, 0x90, 0x90, 0x90, 0x90, 0xc3}, {0xff, 0x25, 0, 0, 0, 0}
+        {0xe9, 1, 0, 0, 0, 0xc3}, {0xe8, 1, 0, 0, 0, 0xc3}, {0x75, 1, 0x90, 0x90, 0x90, 0xc3},
+        {0x48, 0xb8, 1, 0, 0, 0, 0xc3}, {0xb8, 1, 0, 0, 0, 0xc2},
+        {0xff, 0x25, 0, 0, 0, 0}
     };
     for (const auto& body : unsupported) {
         hx::PatchAdmissionBoundaries boundaries{{99, 77, 55}};
@@ -301,6 +305,35 @@ void pure_body_tests(const Check& check) {
         const auto status = hx::verify_patch_admission_body(body, boundaries);
         check(!status && status.code == Code::UnsupportedBody && boundaries == original,
               "admission pure: unsupported ISA/control flow/truncation leaves boundaries unchanged");
+    }
+    // Bodies the widened grammar now admits on purpose: any whole-instruction leaf
+    // that ends in ret, has no branch/call and no RIP-relative operand. Replacing
+    // the whole function with a jump is mechanically safe whatever the leaf does,
+    // because undo restores the exact bytes and the thread-RIP check uses the real
+    // decoded boundaries. This is the surface that lets a 14-byte absolute entry
+    // be certified over a longer leaf.
+    const std::vector<std::vector<uint8_t>> supported{
+        {0x90, 0x90, 0x90, 0x90, 0x90, 0xc3},
+        {0xb9, 1, 0, 0, 0, 0xc3},
+        {0xc3, 0x90, 0x90, 0x90, 0x90, 0xc3},
+    };
+    for (const auto& body : supported) {
+        hx::PatchAdmissionBoundaries boundaries;
+        const auto status = hx::verify_patch_admission_body(body, boundaries);
+        check(static_cast<bool>(status) && boundaries.offsets.front() == 0 &&
+                  boundaries.offsets.back() == body.size(),
+              "admission pure: a whole-instruction leaf ending in ret is admitted");
+    }
+    // A 14-byte leaf (mov rax,imm64; ret is 11, so use nop pad + ret) is admitted and
+    // its boundaries are every real instruction start, which is what a 14-byte
+    // absolute entry needs.
+    {
+        std::vector<uint8_t> fourteen(14, 0x90);
+        fourteen[13] = 0xc3;
+        hx::PatchAdmissionBoundaries b;
+        const auto status = hx::verify_patch_admission_body(fourteen, b);
+        check(static_cast<bool>(status) && b.offsets.size() == 15 && b.offsets.back() == 14,
+              "admission pure: a fourteen-byte leaf is admitted with per-instruction boundaries");
     }
 }
 
@@ -338,7 +371,7 @@ void certificate_tests(const Check& check) {
     check(std::equal(old.begin(), old.end(), data.originalBody.begin()) &&
           std::equal(installed.begin(), installed.end(), data.installedBody.begin()) &&
           data.originalBody[5] == 0xc3 && data.installedBody[5] == 0xc3 &&
-          data.originalBoundaries.offsets == std::array<uint32_t, 3>{0, 5, 6} &&
+          data.originalBoundaries.offsets == std::vector<uint32_t>{0, 5, 6} &&
           data.installedBoundaries == data.originalBoundaries,
           "admission image: exact original/installed instructions preserve ret and both boundary sets");
     auto stopped = image->stopped();
@@ -404,10 +437,10 @@ void unsupported_origin_and_patch_tests(const Check& check) {
     expect_refusal(check, "mov cannot carry a stray cave declaration", image,
                    {kBase + kFunction, replacement, image->ownedCave}, Code::InvalidRequest);
     for (const std::array<uint8_t, 6>& body : {
-            std::array<uint8_t, 6>{0x90, 0x90, 0x90, 0x90, 0x90, 0xc3},
             std::array<uint8_t, 6>{0xe9, 0, 0, 0, 0, 0xc3},
             std::array<uint8_t, 6>{0xe8, 0, 0, 0, 0, 0xc3},
-            std::array<uint8_t, 6>{0xb9, 1, 0, 0, 0, 0xc3}}) {
+            std::array<uint8_t, 6>{0x48, 0xb8, 1, 0, 0, 0},
+            std::array<uint8_t, 6>{0x75, 1, 0x90, 0x90, 0x90, 0xc3}}) {
         image = std::make_shared<ReadOnlyImage>();
         image->put_body(body);
         expect_refusal(check, "pdata alone cannot admit an unsupported original body", image,

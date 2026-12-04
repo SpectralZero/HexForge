@@ -1,5 +1,5 @@
 #include "patch_admission.hpp"
-
+#include <Zydis/Zydis.h>
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -367,13 +367,20 @@ PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const Pat
     if (!found)
         return refuse(interior ? PatchAdmissionCode::OriginNotFunctionStart : PatchAdmissionCode::MissingFunction,
                       "origin is not a unique RUNTIME_FUNCTION BeginAddress");
-    if (data.functionIdentity.endRva - data.functionIdentity.beginRva != data.originalBody.size())
-        return refuse(PatchAdmissionCode::UnsupportedBody, "entire RUNTIME_FUNCTION must be the six-byte supported leaf body");
+    // The certified body is the WHOLE function. Its length comes from the
+    // exception directory entry, and is bounded before any read. verify_body below
+    // then proves the bytes are a whole-instruction leaf; nothing requires a fixed
+    // six bytes any more, so a larger leaf function (needed for a 14-byte absolute
+    // entry) can be certified.
+    const uint32_t functionSize = data.functionIdentity.endRva - data.functionIdentity.beginRva;
+    if (!functionSize || functionSize > max_certified_body)
+        return refuse(PatchAdmissionCode::UnsupportedBody, "entire RUNTIME_FUNCTION must be a bounded whole-instruction leaf body");
+    data.originalBody.resize(functionSize);
     status = image_read(source, data, data.functionIdentity.unwindRva, data.leafUnwind.data(), data.leafUnwind.size());
     if (!status) return status;
     if (data.leafUnwind != std::array<uint8_t, 4>{1, 0, 0, 0})
         return refuse(PatchAdmissionCode::UnsupportedUnwind, "only version-1 flag-free zero-prologue zero-code frameless leaf unwind is supported");
-    data.function = {origin, data.originalBody.size()};
+    data.function = {origin, functionSize};
     data.patch = {origin, 5};
     return image_read(source, data, originRva, data.originalBody.data(), data.originalBody.size(), true);
 }
@@ -410,7 +417,7 @@ PatchAdmissionStatus confirm_reads(const PatchAdmissionSource& source, const Pat
     status = image_read(source, data, data.functionIdentity.unwindRva, unwind.data(), unwind.size());
     if (!status) return status;
     if (unwind != data.leafUnwind) return refuse(PatchAdmissionCode::ChangedMetadata, "leaf unwind changed");
-    std::array<uint8_t, 6> body{};
+    std::vector<uint8_t> body(data.originalBody.size());
     status = image_read(source, data, data.functionIdentity.beginRva, body.data(), body.size(), true);
     if (!status) return status;
     if (body != data.originalBody) return refuse(PatchAdmissionCode::ChangedBytes, "complete function bytes changed");
@@ -462,24 +469,61 @@ PatchAdmissionStatus check_cave(const PatchAdmissionSource& source, const PatchA
 PatchAdmissionStatus install_body(const PatchAdmissionRequest& request, PatchAdmissionCertificateData& data) noexcept {
     auto status = verify_patch_admission_body(data.originalBody, data.originalBoundaries);
     if (!status) return status;
-    if (request.replacement.size() != 5)
-        return refuse(PatchAdmissionCode::UnsupportedPatch, "patch must replace exactly the first five-byte instruction");
+    const size_t replacementSize = request.replacement.size();
+    if (replacementSize == 0)
+        return refuse(PatchAdmissionCode::UnsupportedPatch, "empty replacement");
+    if (replacementSize > data.originalBody.size())
+        return refuse(PatchAdmissionCode::UnsupportedPatch,
+                      "replacement is larger than the certified function; widen the certified leaf, do not overwrite past it");
     data.installedBody = data.originalBody;
     std::copy(request.replacement.begin(), request.replacement.end(), data.installedBody.begin());
-    if (data.installedBody[0] == 0xb8) {
+    const uint8_t first = data.installedBody[0];
+
+    if (first == 0xb8) {
+        // In-place constant return. Only meaningful when the whole body is the
+        // 5-byte mov plus the terminal ret, so the untouched tail is still a leaf.
+        if (data.originalBody.size() != 6 || replacementSize != 5)
+            return refuse(PatchAdmissionCode::UnsupportedPatch, "mov-immediate replacement requires a six-byte leaf body");
         if (request.cave.address || request.cave.span)
             return refuse(PatchAdmissionCode::InvalidRequest, "mov replacement does not use a cave");
         data.kind = PatchAdmissionKind::MovEaxImmediate;
         return verify_patch_admission_body(data.installedBody, data.installedBoundaries);
     }
-    if (data.installedBody[0] != 0xe9)
-        return refuse(PatchAdmissionCode::UnsupportedPatch, "only unprefixed mov-eax imm32 or rel32 jmp is supported; NOP/far/inline-pointer patches are refused");
-    uintptr_t destination = 0;
-    if (!jump_target(request.origin, data.installedBody.data(), destination) || destination != request.cave.address)
-        return refuse(PatchAdmissionCode::UnsupportedPatch, "rel32 target does not equal the caller-owned cave entry");
-    data.kind = PatchAdmissionKind::JumpRel32;
+
+    if (first == 0xe9) {
+        if (replacementSize != 5)
+            return refuse(PatchAdmissionCode::UnsupportedPatch, "rel32 jmp must be exactly five bytes");
+        uintptr_t destination = 0;
+        if (!jump_target(request.origin, data.installedBody.data(), destination) || destination != request.cave.address)
+            return refuse(PatchAdmissionCode::UnsupportedPatch, "rel32 target does not equal the caller-owned cave entry");
+        data.kind = PatchAdmissionKind::JumpRel32;
+    } else if (first == 0xff && data.installedBody.size() >= 14 &&
+               data.installedBody[1] == 0x25 && data.installedBody[2] == 0 && data.installedBody[3] == 0 &&
+               data.installedBody[4] == 0 && data.installedBody[5] == 0) {
+        if (replacementSize != 14)
+            return refuse(PatchAdmissionCode::UnsupportedPatch, "absolute jmp must be exactly fourteen bytes");
+        const uint64_t absolute = u64(data.installedBody.data() + 6);
+        if (absolute != static_cast<uint64_t>(request.cave.address))
+            return refuse(PatchAdmissionCode::UnsupportedPatch, "absolute jmp pointer does not equal the caller-owned cave entry");
+        data.kind = PatchAdmissionKind::JumpAbs64;
+    } else {
+        return refuse(PatchAdmissionCode::UnsupportedPatch,
+                      "only mov-eax imm32, rel32 jmp, or 14-byte absolute jmp is supported");
+    }
+
     data.cave = request.cave;
-    data.installedBoundaries.offsets = {0, 5, 6};
+    // Installed boundaries: the jump entry at 0, then every original instruction
+    // start in the untouched tail (>= replacement size), then the end sentinel. A
+    // thread parked inside the replaced prefix is no longer on an installed
+    // boundary and is refused; a thread in the tail still runs its original bytes.
+    data.installedBoundaries.offsets.clear();
+    try {
+        data.installedBoundaries.offsets.push_back(0);
+        for (uint32_t b : data.originalBoundaries.offsets)
+            if (b >= replacementSize) data.installedBoundaries.offsets.push_back(b);
+    } catch (const std::bad_alloc&) {
+        return refuse(PatchAdmissionCode::ResourceFailure, "installed boundary list exhausted resources");
+    }
     return accepted();
 }
 
@@ -522,11 +566,42 @@ PatchAdmissionStatus check_threads(const PatchAdmissionCertificateData& data,
 
 PatchAdmissionStatus verify_patch_admission_body(std::span<const uint8_t> body,
                                                 PatchAdmissionBoundaries& output) noexcept {
-    // Decode the complete supported grammar, including the unchanged terminal
-    // continuation. Immediate bytes are never scanned as opcodes or boundaries.
-    if (body.size() != 6 || body[0] != 0xb8 || body[5] != 0xc3)
-        return refuse(PatchAdmissionCode::UnsupportedBody, "complete unprefixed mov eax, imm32; ret body required");
-    output.offsets = {0, 5, 6};
+    // Decode into a local list and publish only on success: a refusal must leave
+    // the caller's boundaries untouched (the contract the tests assert).
+    std::vector<uint32_t> staged;
+    if (body.empty() || body.size() > max_certified_body)
+        return refuse(PatchAdmissionCode::UnsupportedBody, "body must be a bounded nonempty whole-instruction leaf");
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    try {
+        size_t off = 0;
+        bool endedWithRet = false;
+        while (off < body.size()) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, body.data() + off, body.size() - off, &ins, ops)))
+                return refuse(PatchAdmissionCode::UnsupportedBody, "body does not decode as whole instructions");
+            for (int k = 0; k < ins.operand_count_visible; ++k) {
+                if (ops[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[k].imm.is_relative)
+                    return refuse(PatchAdmissionCode::UnsupportedBody, "body must not contain a relative branch or call");
+                if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[k].mem.base == ZYDIS_REGISTER_RIP)
+                    return refuse(PatchAdmissionCode::UnsupportedBody, "body must not read data by RIP-relative address");
+            }
+            staged.push_back(static_cast<uint32_t>(off));
+            const bool last = off + ins.length >= body.size();
+            const auto mnemonic = static_cast<ZydisMnemonic>(ins.mnemonic);
+            endedWithRet = last && (mnemonic == ZYDIS_MNEMONIC_RET);
+            off += ins.length;
+        }
+        if (off != body.size())
+            return refuse(PatchAdmissionCode::UnsupportedBody, "body instructions do not end on an exact boundary");
+        if (!endedWithRet)
+            return refuse(PatchAdmissionCode::UnsupportedBody, "body must end with a ret");
+        staged.push_back(static_cast<uint32_t>(body.size()));   // exclusive end sentinel
+    } catch (const std::bad_alloc&) {
+        return refuse(PatchAdmissionCode::ResourceFailure, "admission boundary decode exhausted resources");
+    }
+    output.offsets = std::move(staged);
     return accepted();
 }
 
@@ -538,8 +613,8 @@ PatchAdmissionResult admit_patch(const PatchAdmissionSource& source, const Patch
         uintptr_t end = 0;
         if (!range_end(request.origin, 6, end))
             return {refuse(PatchAdmissionCode::InvalidRequest, "patch origin is invalid or wraps"), {}};
-        if (request.replacement.size() != 5)
-            return {refuse(PatchAdmissionCode::UnsupportedPatch, "patch span must be exactly five bytes"), {}};
+        if (request.replacement.empty() || request.replacement.size() > max_certified_body)
+            return {refuse(PatchAdmissionCode::UnsupportedPatch, "replacement must be a bounded nonempty whole-instruction entry"), {}};
         PatchAdmissionSession session;
         auto status = check_session(source, nullptr, session);
         if (!status) return {status, {}};

@@ -403,6 +403,8 @@ add_executable(hexforge_patch_admission_test
     tool/patch_admission.cpp
 )
 target_compile_definitions(hexforge_patch_admission_test PRIVATE HX_PATCH_ADMISSION_TEST_MAIN)
+target_include_directories(hexforge_patch_admission_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(hexforge_patch_admission_test PRIVATE Zydis::Zydis)
 target_sources(hexforge_trainer PRIVATE tool/patch_admission.cpp)
 target_sources(hexforge_data_test PRIVATE tool/patch_admission.cpp)
 target_sources(hexforge_injection_test PRIVATE tool/patch_admission.cpp)

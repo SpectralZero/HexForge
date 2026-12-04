@@ -3129,3 +3129,76 @@ The pure encoder is tested at the exact rel32 boundary (inclusive max stays 5
 bytes, one past switches to 14), and the near detour/replace tests still pass
 (entry is `E9`, revert exact). The nearby `hexforge_code_write_probe` still shows
 detour/replace install and revert OK.
+
+---
+
+## C.52 Design A: variable-length certified bodies + JumpAbs64 + decoded boundaries
+
+### What changed in the certificate
+
+`PatchAdmissionCertificateData`:
+- `originalBody` / `installedBody`: `std::array<uint8_t,6>` -> `std::vector<uint8_t>`,
+  bounded to `max_certified_body = 64` and fixed at admission.
+- `PatchAdmissionBoundaries.offsets`: `std::array<uint32_t,3>` -> `std::vector<uint32_t>`.
+- New `PatchAdmissionKind::JumpAbs64`.
+
+`verify_patch_admission_body` now **decodes** with Zydis instead of matching six
+literal bytes. A certified body is any whole-instruction sequence that
+- decodes completely (no truncation),
+- ends with `ret`,
+- contains no relative branch/call and no RIP-relative operand (position-dependent
+  forms are refused),
+with boundaries = every real instruction start + the exclusive end sentinel. The
+boundary list is built in a local vector and published only on success, so a
+refusal leaves the caller's boundaries untouched (a regression I introduced and
+then fixed: I had been clearing the output before deciding).
+
+`inspect_image` now takes the function length from the RUNTIME_FUNCTION entry,
+bounds it (1..64), sizes `originalBody`, and then reads it. The whole-function
+requirement is preserved: the certified body is still the entire function.
+
+`install_body` accepts a replacement of 5 bytes (`E9 rel32`), 14 bytes
+(`FF 25 00 00 00 00` + imm64, must equal the cave entry), or 5 bytes `B8 imm32`
+(mov, six-byte leaf only). The replacement may not exceed the certified body.
+Installed boundaries are `{0} ∪ {original starts >= replacement size} ∪ {end}`: a
+thread parked inside the replaced prefix is no longer on an installed boundary
+and is refused, while a thread in the untouched tail still runs its original
+bytes.
+
+`admit_patch` accepts a 1..64-byte replacement instead of exactly 5.
+`confirm_reads` reads the variable-length body.
+`autoasm` compares the stolen prefix against the certified body prefix rather than
+assuming 5 bytes, and its undo "already original?" probe reads the full body.
+
+### The grammar widening, stated plainly
+
+The old certified grammar was exactly `B8 imm32 C3`. The new grammar is **any
+whole-instruction leaf ending in `ret` with no branch/call/RIP-relative operand**.
+That means `nop;ret`, `mov ecx,imm;ret`, `ret;...;ret` are now certifiable where
+they were refused. This is intentional and mechanically safe: the certificate
+still proves the whole function, exact original bytes, real instruction
+boundaries (so a mid-region thread RIP is refused), and exact undo. It does *not*
+claim the patch preserves behaviour; it never did. The test suite was updated from
+one "unsupported" list into an explicit `unsupported` list (truncation, no-ret,
+relative branch/call, jcc, RIP-relative) and a `supported` list (the newly valid
+leaves), plus a 14-byte leaf case, so the grammar is now asserted deliberately
+rather than implied by a byte array. Admission suite: **432/0**.
+
+`leaf_cave` was **not** changed: its three exact templates (6/10/25 bytes) still
+require a 6-byte original (`function.size == 6`, `patch.size == 5`), and the
+existing `asm_enable` E9-leaf path is unaffected and still green.
+
+### What Design A does and does not enable
+
+- Enables: a certified **14-byte absolute entry** (`JumpAbs64`) over a
+  variable-length leaf function, with decoded whole-instruction boundaries. This
+  is the certificate side of "far cave without a rel32".
+- Still requires the certified target to be a self-contained leaf function, because
+  that is what the whole-function certificate can prove. It does **not** by itself
+  make an arbitrary game instruction (RE3 `mov [rcx+0x20], eax` inside a large
+  function) certifiable — that is Design B, which is unproven by definition.
+
+### Gates
+
+Admission 432/0; data 2296/0 (x2); engine 631/0; controller 402/0; ui-stack PASS;
+code-write probe PASS; full Debug build clean.
