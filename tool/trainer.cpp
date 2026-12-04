@@ -426,6 +426,32 @@ std::string serialize_trainer(const TrainerDoc& doc) {
     if (!doc.author.empty())    o += "#AUTHOR=" + sanitize(doc.author) + "\n";
     if (!doc.version.empty())   o += "#VERSION=" + sanitize(doc.version) + "\n";
     if (!doc.imageName.empty()) o += "#IMAGE=" + sanitize(doc.imageName) + "\n";
+    // Optional window layout. Omitting it when it is default keeps older files and
+    // the common case unchanged. An empty item list means "document order", which
+    // is also the default, so it is not a difference.
+    {
+        TrainerLayout def = default_layout(doc.cheats.size());
+        bool custom = doc.layout.version != def.version || doc.layout.columns != def.columns ||
+                      doc.layout.buttonWidth != def.buttonWidth ||
+                      doc.layout.buttonHeight != def.buttonHeight ||
+                      doc.layout.spacing != def.spacing || doc.layout.accent != def.accent ||
+                      (!doc.layout.items.empty() && doc.layout.items != def.items);
+        if (custom) {
+            char head[128];
+            snprintf(head, sizeof(head), "#LAYOUT=%u|%d|%d|%d|%d|%08X|",
+                     doc.layout.version, doc.layout.columns, doc.layout.buttonWidth,
+                     doc.layout.buttonHeight, doc.layout.spacing, doc.layout.accent);
+            std::string items;
+            for (const auto& item : doc.layout.items) {
+                if (!items.empty()) items.push_back(',');
+                items += std::to_string(item.cheat) + ":" + std::to_string(item.order) + ":" +
+                         (item.hidden ? "1" : "0");
+            }
+            o += head;
+            o += items;
+            o += '\n';
+        }
+    }
     for (const auto& c : doc.cheats) {
         // Built with std::string, not a fixed buffer: field 12 can hold a
         // multi-kilobyte cave script.
@@ -483,6 +509,47 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 if (dest) {
                     if (value.size() > kMaxTrainerMetadata || value.find('\r') != value.npos) return fail("invalid metadata");
                     dest->assign(value);
+                } else if (key == "LAYOUT") {
+                    // version|cols|bw|bh|spacing|accenthex|cheat:order:hidden,...
+                    std::string s(value);
+                    std::vector<std::string> parts;
+                    size_t start = 0;
+                    for (;;) {
+                        size_t bar = s.find('|', start);
+                        parts.push_back(s.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+                        if (bar == std::string::npos) break;
+                        start = bar + 1;
+                    }
+                    if (parts.size() != 7) return fail("malformed layout");
+                    auto to_int = [](const std::string& t, long long& out) {
+                        try { size_t used = 0; out = std::stoll(t, &used, 10); return used == t.size(); }
+                        catch (...) { return false; }
+                    };
+                    TrainerLayout lay;
+                    long long v = 0, ccols = 0, bw = 0, bh = 0, sp = 0;
+                    if (!to_int(parts[0], v) || !to_int(parts[1], ccols) || !to_int(parts[2], bw) ||
+                        !to_int(parts[3], bh) || !to_int(parts[4], sp))
+                        return fail("malformed layout numbers");
+                    lay.version = (uint32_t)v; lay.columns = (int)ccols; lay.buttonWidth = (int)bw;
+                    lay.buttonHeight = (int)bh; lay.spacing = (int)sp;
+                    lay.accent = (uint32_t)std::strtoul(parts[5].c_str(), nullptr, 16);
+                    if (!parts[6].empty()) {
+                        std::string items = parts[6];
+                        size_t at = 0;
+                        for (;;) {
+                            size_t comma = items.find(',', at);
+                            std::string one = items.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                            size_t c1 = one.find(':'), c2 = one.rfind(':');
+                            if (c1 == std::string::npos || c2 == c1) return fail("malformed layout item");
+                            long long ci = 0, oi = 0;
+                            if (!to_int(one.substr(0, c1), ci) || !to_int(one.substr(c1 + 1, c2 - c1 - 1), oi))
+                                return fail("malformed layout item numbers");
+                            lay.items.push_back({(size_t)ci >= 0 ? (size_t)ci : 0, (int)oi, one.substr(c2 + 1) == "1"});
+                            if (comma == std::string::npos) break;
+                            at = comma + 1;
+                        }
+                    }
+                    parsed.layout = std::move(lay);
                 }
                 continue;
             }

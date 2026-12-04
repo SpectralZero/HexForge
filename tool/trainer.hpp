@@ -6,6 +6,7 @@
 #pragma once
 
 #include "backend.hpp"
+#include "trainer_layout.hpp"
 #include "autoasm.hpp"
 
 #include <cstdint>
@@ -93,6 +94,7 @@ struct TrainerDoc {
     std::string imageName;           // original cover-image filename (info only)
     std::vector<uint8_t> image;      // optional cover image bytes (PNG/JPG), embedded
     std::vector<Cheat> cheats;
+    TrainerLayout layout;            // optional window layout (Phase F)
 };
 
 inline ScanType scan_type_of(int i) {

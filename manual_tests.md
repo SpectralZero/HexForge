@@ -68,6 +68,10 @@ in the middle of a test.
 | 36 | Stick? tells you whether a freeze will work | 8 | 29b |
 | 37 | Diagnose recipe reports a broken saved cheat | 10 | 29a or 35 |
 | 38 | Replace a game instruction with your own code | 12 | 23 |
+| 39 | A big Auto Asm script does not freeze the window | 8 | 23 |
+| 40 | Import a Cheat Engine .CT table | 6 | none |
+| 41 | Lua REPL with history and error line | 8 | none |
+| 42 | Trainer layout reaches the exported .exe | 10 | 25b |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -1824,6 +1828,218 @@ Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
 Step 7 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 39: A big Auto Asm script does not freeze the window
+
+**Purpose:** Proves Check/Enable run the module scan on a background worker, with a
+progress bar and a Cancel button, instead of freezing the UI.
+
+**Prerequisites:**
+- HexForge is attached to the game (a large game is best).
+- You have a real instruction address (test 23 step 9).
+
+**Expected duration:** 8 minutes
+
+**Steps:**
+
+1. Click the **Auto Asm** tab, click **Clear**, and paste this, replacing `ADDRESS`
+   with your instruction address and `MODULE` with the game's module name (for
+   example `re3.exe`):
+
+   ```
+   [ENABLE]
+   aobscanmodule(scan, MODULE, 89 41 20)
+   alloc(newmem, 64, scan)
+   [DISABLE]
+   ```
+
+   Expected: the text is in the box.
+
+2. Click **Check (no writes)**.
+   Expected: a progress bar appears under the buttons, the window still responds
+   (you can move it and click tabs), and finally a status line appears.
+
+3. If the status says "check passed", note it here: __________.
+   Expected: either "check passed" or a clear error naming a line; the window never
+   became unresponsive.
+
+4. Type a second identical script and click **Check** again, then immediately click
+   **Cancel** while the bar is moving.
+   Expected: within a second the status shows "scan cancelled" (or the check ends),
+   and the window stayed responsive.
+
+**PASS if:** the window never froze and the Cancel button stopped the work.
+
+**FAIL if:** the window stops responding (you must force-close it), or Cancel does
+nothing.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 40: Import a Cheat Engine .CT table
+
+**Purpose:** Proves value cheats can be imported from a Cheat Engine table, and
+that entries HexForge cannot represent are reported, not silently dropped.
+
+**Prerequisites:**
+- HexForge is open (a game does not need to be attached for the parse to run).
+- A small .CT file. If you have none, make one: open Notepad, paste the text
+  below, and save it as `demo.CT`.
+
+  ```
+  <?xml version="1.0" encoding="utf-8"?>
+  <CheatTable>
+   <CheatEntries>
+    <CheatEntry>
+     <Description>"Ammo"</Description>
+     <VariableType>4 Bytes</VariableType>
+     <Address>00A1B2C3</Address>
+    </CheatEntry>
+   </CheatEntries>
+  </CheatTable>
+  ```
+
+**Expected duration:** 6 minutes
+
+**Steps:**
+
+1. Click the **Trainer** tab and click **Import .CT**.
+   Expected: a file picker opens.
+
+2. Choose your `demo.CT` and click **Open**.
+   Expected: a status line says "CT import: 1 added", and a new Trainer row named
+   **Ammo** appears.
+
+3. Look at the **Type** column of the new row.
+   Expected: it reads **int32**.
+
+4. Open `demo.CT` in Notepad and add a second entry with
+   `<VariableType>Auto Assembler Script</VariableType>`, save, and import it again.
+   Expected: the status says "1 skipped (see Log)", and the Log shows a line naming
+   the script entry as not imported.
+
+**PASS if:** the value entry imported with the right type, and the script entry was
+reported as skipped.
+
+**FAIL if:** nothing imports, the wrong type is shown, or the skipped entry is
+silently dropped with no log line.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 41: Lua REPL with history and error line
+
+**Purpose:** Proves the one-line Lua prompt evaluates code, keeps history, and
+reports which line failed.
+
+**Prerequisites:**
+- HexForge is attached to the game and the runtime is injected and connected
+  (Targets tab: the game shows **[runtime]**, then Runtime tab **Connect to
+  runtime**).
+
+**Expected duration:** 8 minutes
+
+**Steps:**
+
+1. Click the **Runtime** tab and scroll to the **REPL** box.
+   Expected: a transcript area and a one-line prompt are shown.
+
+2. Click the prompt, type `umf.log("hello")`, and press **Enter**.
+   Expected: the transcript shows `> umf.log("hello")` and a response, and the
+   runtime log shows `hello`.
+
+3. Press the **Up arrow**.
+   Expected: the prompt fills with `umf.log("hello")` again.
+
+4. Clear the prompt, type `local x = 1` then Enter, then type `error("boom")` and
+   Enter.
+   Expected: the transcript shows an error containing `boom`, and the highlighted
+   preview marks the failing line in red and prints "last error was on line N".
+
+**PASS if:** the prompt evaluates, Up recalls history, and the error line is shown.
+
+**FAIL if:** the prompt does nothing, Up does not recall, or no line is reported.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 42: Trainer window layout reaches the exported .exe
+
+**Purpose:** Proves a layout set here — columns, button size, order, hidden rows — is
+saved into the trainer and shown by the exported program.
+
+**Prerequisites:**
+- Test 25b is done, so you can export a Trainer .exe.
+- At least two cheats in the Trainer.
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Click the **Trainer** tab and open **Trainer window layout**.
+   Expected: sliders for columns, width, height and spacing, and a list of cheats.
+
+2. Drag **columns** to **2**.
+   Expected: the slider reads 2 and the line under the list says "layout valid".
+
+3. In the cheat list, click **hidden** next to the second cheat, then click **up**
+   next to the third cheat.
+   Expected: the second cheat shows hidden, and the order of the list changes.
+
+4. Click **Save**, then **Export Trainer (.exe)** and save to your Desktop.
+   Expected: a message shows the saved path.
+
+5. Close HexForge, then double-click the exported .exe.
+   Expected: the trainer opens, and its cheat list shows the cheats in your new
+   order, with the hidden one missing.
+
+**PASS if:** the exported program reflects the order and hidden setting you chose.
+
+**FAIL if:** the exported program ignores the layout, or Save/Export reports an error.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

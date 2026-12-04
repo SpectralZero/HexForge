@@ -2856,3 +2856,66 @@ The user's script patched an 8-byte original with `jmp` + three `nop`. Admission
 requires the origin patch to be exactly 5 bytes and the whole function to be the
 six-byte `B8 imm32 C3` leaf, so that specific script would be **refused** after
 the scan (not a freeze). The freeze was the scan; the refusal is correct.
+
+---
+
+## C.48 Phase F progress: Lua highlighting, trainer layout, REPL; honest remainder
+
+### Lua editor support (tool/lua_text.{hpp,cpp})
+
+Pure tokeniser for Lua 5.4 plus error-line extraction. Handles keywords, identifiers,
+numbers, quoted strings (with escapes), `--` line comments, `--[[ ]]` and nested
+`[==[ ]==]` long comments/strings, and unterminated constructs (they run to end of
+input, which is what an editor shows while typing). `lua_error_line` parses the
+three real message shapes (`[string "x"]:N:`, `chunk:N:`, bare `N:`) and refuses a
+spaced prefix so a number in the message text is not mistaken for a location.
+
+Wired into the Runtime tab as a **Highlighted preview** (colourised, line numbers,
+the failing line tinted) and the REPL/Run paths set `luaErrorLine` from the runtime
+error. 11 unit tests.
+
+### Trainer window layout (tool/trainer_layout.{hpp,cpp})
+
+A validated layout model: columns (1..4), button width/height, spacing, accent
+colour, and per-cheat order/visibility. `validate_layout` refuses an out-of-range
+geometry, an item pointing past the cheat list, a duplicate cheat, or too many
+items. `layout_display_order` returns the draw order, skipping hidden items and
+appending any cheat the layout never mentions (so a newly added cheat still shows).
+
+Serialized into the trainer as an optional `#LAYOUT=` line (omitted when default,
+so existing files are unchanged) and read back by `parse_trainer` with full
+validation. The exported runner now draws cheats in `layout_display_order`, so an
+arrangement made in Studio is what the user sees in the .exe. Studio's Trainer tab
+has a **Trainer window layout** section: sliders, colour picker, per-cheat
+hidden/up/down, live validity check, and Reset.
+
+Unit tests: validation refusals, ordering with hidden and unmentioned cheats,
+save/load round trip preserving the exact layout, and the default being omitted.
+
+One bug the tests caught: the first `layout_display_order` re-added an explicitly
+hidden cheat via the "append unmentioned" fallback. Fixed by tracking `mentioned`
+separately from `placed`.
+
+### Auto Asm UI freeze (C.47, restated for Phase F)
+
+The reported freeze was a synchronous `aobscanmodule` on the UI thread. Fixed with
+a cancellable scan and a worker; tests prove cancellation returns in 0 ms with no
+ownership and that an AOB-resolved script applies and undoes exactly.
+
+### Honest remainder of Phase F
+
+- **umf.scan() with cancellation inside Lua**: the runtime exposes value scans
+  (`umf_scan_first/next/results`) but there is no Lua binding for them, and adding
+  cancellation needs a check inside the synchronous C scan (or a Lua debug hook).
+  Requires a live injected process to verify. **Not implemented, not stubbed.**
+- **True drag-and-drop**: the layout editor uses sliders + up/down buttons. It
+  produces and persists a real layout (verified end to end), but drag-with-mouse
+  reordering is UI polish on top of the same model, not a new data path.
+- **Cover-image rendering in the runner** already exists (embedded image); the
+  layout editor does not yet place the image, only geometry and cheat order.
+
+### Gates
+
+Data 2287/0 (three clean runs), engine 631/0, controller 402/0, code-write probe
+PASS, 32-bit probe PASS, full Debug build clean. Native cycles intermittently hit
+the documented detach flake (exit 0x80000004), unrelated to these changes.

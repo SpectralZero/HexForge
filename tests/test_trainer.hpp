@@ -21,3 +21,9 @@ void test_recipe(const std::function<void(bool, const std::string&)>& check);
 
 // Phase F: Cheat Engine .CT import (tests/test_ct_import.cpp).
 void test_ct_import(const std::function<void(bool, const std::string&)>& check);
+
+// Phase F: Lua editor text analysis (tests/test_lua_text.cpp).
+void test_lua_text(const std::function<void(bool, const std::string&)>& check);
+
+// Phase F: trainer window layout (tests/test_trainer_layout.cpp).
+void test_trainer_layout(const std::function<void(bool, const std::string&)>& check);

@@ -210,6 +210,8 @@ add_executable(hexforge_tool WIN32
     tool/signature.cpp
     tool/recipe.cpp
     tool/ct_import.cpp
+    tool/lua_text.cpp
+    tool/trainer_layout.cpp
     tests/test_trainer.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
@@ -218,6 +220,8 @@ add_executable(hexforge_tool WIN32
     tests/test_xref_index.cpp
     tests/test_signature.cpp
     tests/test_ct_import.cpp
+    tests/test_lua_text.cpp
+    tests/test_trainer_layout.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
     tool/code_effects.cpp
@@ -250,6 +254,8 @@ add_executable(hexforge_trainer WIN32
     tool/signature.cpp
     tool/recipe.cpp
     tool/ct_import.cpp
+    tool/lua_text.cpp
+    tool/trainer_layout.cpp
     tool/autoasm.cpp
     tool/code_effects.cpp
     src/mem/umf_asm.c
@@ -280,12 +286,16 @@ add_executable(hexforge_data_test
     tests/test_xref_index.cpp
     tests/test_signature.cpp
     tests/test_ct_import.cpp
+    tests/test_lua_text.cpp
+    tests/test_trainer_layout.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
     tool/signature.cpp
     tool/recipe.cpp
     tool/ct_import.cpp
+    tool/lua_text.cpp
+    tool/trainer_layout.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp
@@ -374,6 +384,8 @@ add_executable(hexforge_injection_test
     tool/signature.cpp
     tool/recipe.cpp
     tool/ct_import.cpp
+    tool/lua_text.cpp
+    tool/trainer_layout.cpp
     src/mem/umf_asm.c
 )
 target_include_directories(hexforge_injection_test PRIVATE include)

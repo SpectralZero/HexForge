@@ -11,9 +11,11 @@
 #include "autoasm.hpp"
 #include "struct_codegen.hpp"
 #include "xref_index.hpp"
+#include "trainer_layout.hpp"
 #include "signature.hpp"
 #include "recipe.hpp"
 #include "ct_import.hpp"
+#include "lua_text.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -489,7 +491,7 @@ struct App {
     std::atomic<bool> aaCancel{false};
     std::atomic<float> aaProgress{0.0f};
     std::mutex aaMtx;
-    bool aaDone = false;
+    std::atomic<bool> aaDone{false};
     bool aaJobDry = false;
     bool aaJobOk = false;
     int aaJobLine = 0;
@@ -512,6 +514,12 @@ struct App {
     int structEditType = -1;
     uint32_t structEditPid = 0;
     char structEditBuf[128] = "";
+
+    // Trainer window layout editor (Phase F). Column count, button size, accent,
+    // and per-cheat order/visibility for the exported trainer UI.
+    hx::TrainerLayout layout;
+    int layoutCheat = 0;
+    bool layoutDirty = false;
 
     // Replace-instruction editor (Disasm tab). Safe mode analyses flags/stack;
     // advanced bypasses the analysis but still uses thread-stopped writes.
@@ -576,6 +584,7 @@ struct App {
     std::vector<std::string> luaHistory;
     int luaHistoryIndex = -1;
     std::string luaTranscript;
+    int luaErrorLine = 0;
     std::unordered_set<uint32_t> runtimePids;
 
     std::vector<Cheat> cheats;
@@ -4294,12 +4303,58 @@ static void drawRuntime(App& app) {
         snprintf(app.luaCode, sizeof(app.luaCode), "%s", snips[app.luaSnippet].code);
 
     ImGui::InputTextMultiline("##lua", app.luaCode, sizeof(app.luaCode), ImVec2(-1, 200));
+
+    // Highlighted preview: a colourised read-only view of the same text, so a
+    // plain text box still gives readable Lua. Lines are tokenised individually
+    // and concatenated with zero spacing, so spaces inside a line are preserved.
+    if (ImGui::CollapsingHeader("Highlighted preview")) {
+        auto colorFor = [](hx::LuaToken k) -> ImVec4 {
+            switch (k) {
+                case hx::LuaToken::Keyword: return ImVec4(0.55f, 0.72f, 1.0f, 1);
+                case hx::LuaToken::String: return ImVec4(0.85f, 0.68f, 0.45f, 1);
+                case hx::LuaToken::Comment: return ImVec4(0.48f, 0.62f, 0.48f, 1);
+                case hx::LuaToken::Number: return ImVec4(0.75f, 0.55f, 0.95f, 1);
+                case hx::LuaToken::Identifier: return ImVec4(0.90f, 0.90f, 0.90f, 1);
+                default: return ImVec4(0.72f, 0.72f, 0.72f, 1);
+            }
+        };
+        ImGui::BeginChild("luahighlight", ImVec2(0, 140), true);
+        const std::string_view src(app.luaCode);
+        int line = 1;
+        size_t start = 0;
+        while (start <= src.size()) {
+            size_t end = src.find('\n', start);
+            const size_t stop = end == std::string_view::npos ? src.size() : end;
+            const std::string_view text = src.substr(start, stop - start);
+            const bool isErr = (line == app.luaErrorLine);
+            ImGui::PushStyleColor(ImGuiCol_Text, isErr ? ImVec4(1, 0.45f, 0.45f, 1) : ImVec4(0.45f, 0.45f, 0.45f, 1));
+            ImGui::Text("%3d", line);
+            ImGui::PopStyleColor();
+            if (!text.empty()) {
+                for (const auto& span : hx::tokenize_lua(text)) {
+                    ImGui::SameLine(0, 0);
+                    ImGui::PushStyleColor(ImGuiCol_Text, colorFor(span.kind));
+                    ImGui::TextUnformatted(std::string(text.substr(span.begin, span.length)).c_str());
+                    ImGui::PopStyleColor();
+                }
+            }
+            if (end == std::string_view::npos) break;
+            start = end + 1;
+            ++line;
+        }
+        ImGui::EndChild();
+        if (app.luaErrorLine > 0)
+            ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "last error was on line %d", app.luaErrorLine);
+    }
+
     if (!connected) ImGui::BeginDisabled();
     if (ImGui::Button("Run Lua")) {
         std::string params = "{\"code\":\"" + json_escape(app.luaCode) + "\"}";
         std::string err;
         std::string res = app.rt.call("evalLua", params, err);
         app.rtOutput = res.empty() ? ("error: " + err) : res;
+        // Extract the failing line so the preview can point at it.
+        app.luaErrorLine = res.empty() ? hx::lua_error_line(err) : 0;
     }
     if (!connected) ImGui::EndDisabled();
 
@@ -4349,6 +4404,7 @@ static void drawRuntime(App& app) {
         std::string res = app.rt.call("evalLua", "{\"code\":\"" + json_escape(code) + "\"}", err);
         app.luaTranscript += "> " + code + "\n";
         app.luaTranscript += (res.empty() ? ("error: " + err) : res) + "\n\n";
+        app.luaErrorLine = res.empty() ? hx::lua_error_line(err) : 0;
         if (app.luaTranscript.size() > 40000) app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
         app.luaPrompt[0] = '\0';
         ImGui::SetKeyboardFocusHere(-1);
@@ -4418,6 +4474,10 @@ static bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error 
         staged.author.assign(author);
         staged.version.assign(version);
         staged.cheats = app.cheats;
+        // Attach the window layout only if it is valid for this cheat list; an
+        // invalid layout is saved as default rather than baked broken into an .exe.
+        if (hx::validate_layout(app.layout, app.cheats.size()).ok) staged.layout = app.layout;
+        else staged.layout = hx::default_layout(app.cheats.size());
         out = std::move(staged);
         return true;
     } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare the trainer document"); }
@@ -4819,6 +4879,66 @@ static void drawTrainer(App& app) {
     }
     ImGui::SameLine();
     if (ImGui::Button("Clear img")) app.trainerImage[0] = 0;
+
+    // ── Trainer window layout (Phase F) ─────────────────────────────────────
+    if (ImGui::CollapsingHeader("Trainer window layout")) {
+        ImGui::SetNextItemWidth(90);
+        if (ImGui::SliderInt("columns", &app.layout.columns, 1, 4)) app.layoutDirty = true;
+        ImGui::SameLine(); ImGui::SetNextItemWidth(110);
+        if (ImGui::SliderInt("button width", &app.layout.buttonWidth, 80, 600)) app.layoutDirty = true;
+        ImGui::SameLine(); ImGui::SetNextItemWidth(110);
+        if (ImGui::SliderInt("button height", &app.layout.buttonHeight, 20, 120)) app.layoutDirty = true;
+        ImGui::SameLine(); ImGui::SetNextItemWidth(80);
+        if (ImGui::SliderInt("spacing", &app.layout.spacing, 0, 40)) app.layoutDirty = true;
+        float accent[4] = {
+            ((app.layout.accent >> 24) & 0xFF) / 255.0f, ((app.layout.accent >> 16) & 0xFF) / 255.0f,
+            ((app.layout.accent >> 8) & 0xFF) / 255.0f, (app.layout.accent & 0xFF) / 255.0f };
+        if (ImGui::ColorEdit4("accent", accent, ImGuiColorEditFlags_NoInputs)) {
+            app.layout.accent = ((uint32_t)(accent[0] * 255) << 24) | ((uint32_t)(accent[1] * 255) << 16) |
+                                ((uint32_t)(accent[2] * 255) << 8) | (uint32_t)(accent[3] * 255);
+            app.layoutDirty = true;
+        }
+        ImGui::TextDisabled("Cheat order and visibility:");
+
+        // Keep the layout's item list in sync with the cheat list (append new).
+        if (app.layout.items.size() != app.cheats.size()) {
+            auto fresh = hx::default_layout(app.cheats.size());
+            // Preserve user-set order/hidden for cheats that still exist.
+            for (auto& item : fresh.items)
+                for (const auto& old : app.layout.items)
+                    if (old.cheat == item.cheat) { item.order = old.order; item.hidden = old.hidden; }
+            app.layout.items = std::move(fresh.items);
+            app.layoutDirty = true;
+        }
+        for (size_t i = 0; i < app.cheats.size(); ++i) {
+            auto& item = app.layout.items[i];
+            ImGui::PushID((int)i);
+            ImGui::Text("%2zu", i);
+            ImGui::SameLine();
+            bool hidden = item.hidden;
+            if (ImGui::Checkbox("hidden", &hidden)) { item.hidden = hidden; app.layoutDirty = true; }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("up") && i > 0) {
+                std::swap(app.layout.items[i].order, app.layout.items[i - 1].order);
+                app.layoutDirty = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("down") && i + 1 < app.layout.items.size()) {
+                std::swap(app.layout.items[i].order, app.layout.items[i + 1].order);
+                app.layoutDirty = true;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", app.cheats[i].label);
+            ImGui::PopID();
+        }
+        auto check = hx::validate_layout(app.layout, app.cheats.size());
+        if (!check.ok)
+            ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "layout invalid: %s", check.error.c_str());
+        else
+            ImGui::TextDisabled("layout valid; the exported trainer uses it");
+        ImGui::SameLine();
+        if (ImGui::Button("Reset layout")) { app.layout = hx::default_layout(app.cheats.size()); app.layoutDirty = true; }
+    }
     ImGui::SameLine();
     if (app.trainerImage[0]) {
         bool ok = GetFileAttributesW(widen(app.trainerImage).c_str()) != INVALID_FILE_ATTRIBUTES;

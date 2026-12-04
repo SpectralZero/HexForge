@@ -617,7 +617,11 @@ static void draw(Runner& r) {
                 ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 78);
                 ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 96);
                 ImGui::TableHeadersRow();
-                for (size_t i = 0; i < r.doc.cheats.size(); ++i) {
+                // Display order and visibility come from the saved layout, so a
+                // drag-and-drop arrangement made in Studio is what the user sees.
+                const auto display = hx::layout_display_order(r.doc.layout, r.doc.cheats.size());
+                for (size_t di = 0; di < display.size(); ++di) {
+                    const size_t i = display[di];
                     hx::Cheat& c = r.doc.cheats[i];
                     ImGui::TableNextRow();
                     ImGui::PushID((int)i);

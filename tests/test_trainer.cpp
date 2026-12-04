@@ -319,6 +319,8 @@ int main() {
             test_signature(check);
             test_recipe(check);
             test_ct_import(check);
+            test_lua_text(check);
+            test_trainer_layout(check);
             test_backend(check);
             test_debug_controller(check);
             test_debugger_native(check);
