@@ -3791,3 +3791,40 @@ Phase F status at this point:
   native-debugger warm-up because of leftover OWNED handles from concurrent test
   runs — a clean second run is 2363/0), controller 402/0, ui-stack PASS.
 - `umf_runtime.dll` relinked after `re3` exited (LNK1168 previously blocked it).
+
+## C.63 Lua workbench usable for real: scan addresses, per-frame tick, resolve form
+
+Answering "what is the exact Lua API" exposed two gaps between the advertised
+workbench and what a script could actually do:
+
+1. **`umf.scan()` could not return an address.** The handle exposed
+   `scan_count`/`scan_value` but not the result address, so a script could find
+   "30" yet had nothing to write to. Added `umf_scan_addr_at` to the C API
+   (plus `umf.scan_addr(h,i)` and `umf.scan_results(h[,max])` in Lua).
+2. **There was no per-frame scheduling.** The sandbox removes `os` and
+   `coroutine`, so a Lua loop cannot sleep or resume. Added `umf.on_frame(fn)` /
+   `umf.off_frame(id)`, ticked by the same Present hook that draws the overlay
+   (`umf_lua_frame_tick`), independent of the overlay's visual toggle. Only the
+   persistent REPL sandbox may register (so a later-destroyed mod state can
+   never be ticked); callbacks run under the exec lock with a 1M-instruction
+   budget, and a callback that raises is logged once and removed instead of
+   repeating every frame.
+
+Also fixed `umf.resolve`: the C binding read only arg 1, while the Studio
+snippet documents `umf.resolve("kernel32.dll", "GetProcAddress")`. It now
+accepts both that two-argument form and `"dll!func"`.
+
+Verified syntax (REPL lines are separate chunks, so top-level values must be
+globals, not `local`):
+
+    h = umf.scan(2, 30)                 -- 2 = I32 (type enum 0..5)
+    umf.scan_count(h); umf.scan_value(h,i); umf.scan_addr(h,i)
+    umf.scan_next(h, 3, 30)             -- 3 = DECREASED vs the previous value
+    umf.write_i32(addr, 30)             -- returns true/false
+    local hit = umf.aob("29 41 ?? 48 8B" [, "re3.exe"])   -- address or nil
+    fid = umf.on_frame(function() ... end); umf.off_frame(fid)
+
+Tests: Lua hook suite 16/0 (adds refusal on a non-REPL sandbox, two host ticks,
+removal stops ticking), scan suite 20/0 (adds address lookup + out-of-range
+refusal), full `umf_test` 647/0. Admission 432/0, data 2363/0, controller
+402/0, ui-stack PASS. `umf_runtime.dll` and `hexforge_tool.exe` relinked.

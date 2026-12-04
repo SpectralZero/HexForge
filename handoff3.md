@@ -1531,14 +1531,23 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   - **Cancellable, exact-typed `umf.scan()`.** The runtime scanner gained a cancel
     contract (`volatile LONG cancelled`, `umf_scan_cancel`,
     `umf_scan_is_cancelled`), and the Lua handle exposes
-    `umf.scan`/`scan_next`/`scan_count`/`scan_value`/`scan_cancel`/`scan_free`
-    with a `__gc` finaliser. The scan core gained `ScanNumber` / `read_number` /
-    `number_matches` and an exact API (`UmfScanValueEx`, `umf_scan_first_ex` /
-    `_next_ex` / `_value_at_ex`); the double entry points are now thin wrappers
-    over it. This fixes a real defect: `case UMF_SCAN_I64: *out = (double)v;`
-    rounded values above 2^53, so two distinct i64s could compare equal. The `_ex`
-    tests prove `0x0020000000000001` (2^53 + 1) is found and read back exactly, and
-    document that the legacy double path collapses it.
+    `umf.scan`/`scan_next`/`scan_count`/`scan_value`/`scan_addr`/
+    `scan_results`/`scan_cancel`/`scan_free` with a `__gc` finaliser.
+    `umf.scan_addr` (backed by `umf_scan_addr_at`) is what makes a scan usable:
+    without it a script could find a value but had nothing to write to. The scan
+    core gained `ScanNumber` / `read_number` / `number_matches` and an exact API
+    (`UmfScanValueEx`, `umf_scan_first_ex` / `_next_ex` / `_value_at_ex`); the
+    double entry points are now thin wrappers over it. This fixes a real defect:
+    `case UMF_SCAN_I64: *out = (double)v;` rounded values above 2^53, so two
+    distinct i64s could compare equal. The `_ex` tests prove
+    `0x0020000000000001` (2^53 + 1) is found and read back exactly, and document
+    that the legacy double path collapses it.
+  - **Per-frame Lua tick.** `umf.on_frame(fn)` / `umf.off_frame(id)` run from the
+    same Present hook that draws the overlay, so a script can re-assert a value
+    (a floor freeze) without a code detour. Only the persistent REPL sandbox may
+    register; callbacks run under the exec lock with a 1M-instruction budget, and
+    one that raises is logged once and removed. `umf.resolve` also accepts the
+    documented two-argument `("dll","func")` form.
 - **Deliberately not done (and not stubbed).**
   - **Visual hook argument inspection.** The Lua hook dispatch stub already spills
     and forwards up to four integer register arguments (RCX/RDX/R8/R9) and returns

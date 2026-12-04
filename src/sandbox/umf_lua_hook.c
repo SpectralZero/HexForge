@@ -39,6 +39,14 @@ static int       g_lua_hook_count = 0;
 static SRWLOCK   g_lua_lock = SRWLOCK_INIT;
 static __declspec(thread) int t_current_hook = -1;
 
+/* Per-frame callbacks registered by Lua `umf.on_frame(fn)`. Only the persistent
+ * eval sandbox may register one, so a mod state that is later destroyed can
+ * never be ticked. Registration and ticking both happen under the exec lock. */
+#define UMF_MAX_FRAME_CALLBACKS 8
+typedef struct { bool used; int ref; } LuaFrameCallback;
+static LuaFrameCallback g_frame_cbs[UMF_MAX_FRAME_CALLBACKS];
+static volatile LONG    g_frame_count = 0;
+
 /* Persistent eval sandbox + a recursive lock serializing all Lua execution
  * (interactive eval on the pipe thread vs. hook callbacks on game threads). */
 static lua_State*       g_eval_L = NULL;
@@ -251,7 +259,12 @@ static int l_umf_log(lua_State* L) {
 
 static int l_umf_resolve(lua_State* L) {
     const char* name = luaL_checkstring(L, 1);
-    void* addr = resolve_target(name);
+    /* Accept both "dll!func" and ("dll", "func"); the Studio snippet uses the
+     * two-argument form, so silently ignoring arg 2 would resolve the wrong
+     * module. */
+    void* addr = lua_isstring(L, 2)
+                     ? umf_resolve_function(name, lua_tostring(L, 2))
+                     : resolve_target(name);
     lua_pushlightuserdata(L, addr);
     return 1;
 }
@@ -548,6 +561,108 @@ static int l_scan_cancel(lua_State* L) {
     return 0;
 }
 
+/* umf.scan_addr(h, i) -> address or nil. Without this a script can find a value
+ * but never learn where it lives, so it cannot write to it. */
+static int l_scan_addr(lua_State* L) {
+    UmfScanSession* s = scan_arg(L, 1);
+    int i = (int)luaL_optinteger(L, 2, 0);
+    void* a = NULL;
+    if (s && umf_scan_addr_at(s, i, &a) && a)
+        lua_pushinteger(L, (lua_Integer)(uintptr_t)a);
+    else
+        lua_pushnil(L);
+    return 1;
+}
+
+/* umf.scan_results(h [, max]) -> array of result addresses (1-based). */
+static int l_scan_results(lua_State* L) {
+    UmfScanSession* s = scan_arg(L, 1);
+    int max = (int)luaL_optinteger(L, 2, 64);
+    if (max < 0) max = 0;
+    if (max > 4096) max = 4096;
+    int n = s ? umf_scan_count(s) : 0;
+    if (n < max) max = n;
+    lua_createtable(L, max, 0);
+    int placed = 0;
+    for (int i = 0; i < max; i++) {
+        void* a = NULL;
+        if (!umf_scan_addr_at(s, i, &a) || !a) break;
+        lua_pushinteger(L, (lua_Integer)(uintptr_t)a);
+        lua_rawseti(L, -2, ++placed);
+    }
+    return 1;
+}
+
+/* ── per-frame callbacks ────────────────────────────────────────────────────
+ * umf.on_frame(fn) -> id, umf.off_frame(id) -> bool. The host ticks them once
+ * per rendered frame (the Present hook), which is the only scheduling a
+ * sandbox without os/coroutine can offer. A callback that raises is removed and
+ * logged once instead of repeating every frame. */
+
+static void clear_frame_slot(lua_State* L, int slot) {
+    if (!g_frame_cbs[slot].used) return;
+    luaL_unref(L, LUA_REGISTRYINDEX, g_frame_cbs[slot].ref);
+    g_frame_cbs[slot].used = false;
+    g_frame_cbs[slot].ref = 0;
+    InterlockedDecrement(&g_frame_count);
+}
+
+static int l_on_frame(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    if (L != g_eval_L)
+        return luaL_error(L,
+            "umf.on_frame: only the interactive REPL sandbox can register a "
+            "frame callback");
+    int slot = -1;
+    for (int i = 0; i < UMF_MAX_FRAME_CALLBACKS; i++)
+        if (!g_frame_cbs[i].used) { slot = i; break; }
+    if (slot < 0) return luaL_error(L, "umf.on_frame: too many frame callbacks");
+    lua_pushvalue(L, 1);
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    g_frame_cbs[slot].used = true;
+    g_frame_cbs[slot].ref = ref;
+    InterlockedIncrement(&g_frame_count);
+    lua_pushinteger(L, slot + 1);
+    return 1;
+}
+
+static int l_off_frame(lua_State* L) {
+    if (L != g_eval_L) return luaL_error(L, "umf.off_frame: wrong sandbox");
+    int slot = (int)luaL_checkinteger(L, 1) - 1;
+    if (slot < 0 || slot >= UMF_MAX_FRAME_CALLBACKS || !g_frame_cbs[slot].used) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    clear_frame_slot(L, slot);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+void umf_lua_frame_tick(void) {
+    if (InterlockedCompareExchange(&g_frame_count, 0, 0) <= 0) return;
+    lua_State* L = g_eval_L;
+    if (!L) return;
+    umf_lua_exec_lock();
+    for (int i = 0; i < UMF_MAX_FRAME_CALLBACKS; i++) {
+        if (!g_frame_cbs[i].used) continue;
+        lua_rawgeti(L, LUA_REGISTRYINDEX, g_frame_cbs[i].ref);
+        if (!lua_isfunction(L, -1)) {
+            lua_pop(L, 1);
+            clear_frame_slot(L, i);
+            continue;
+        }
+        int rc = umf_lua_sandboxed_pcall_budget(L, 0, 0, 0, 1);
+        if (rc != LUA_OK) {
+            const char* e = lua_tostring(L, -1);
+            UMF_ERROR("Lua on_frame callback %d failed and was removed: %s",
+                      i + 1, e ? e : "?");
+            lua_pop(L, 1);
+            clear_frame_slot(L, i);
+        }
+    }
+    umf_lua_exec_unlock();
+}
+
 static int l_scan_gc(lua_State* L) {
     LuaScanHandle* h = (LuaScanHandle*)luaL_checkudata(L, 1, "umf.scan");
     if (h && h->session) { umf_scan_free(h->session); h->session = NULL; }
@@ -596,12 +711,18 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_pushcfunction(L, l_protect);    lua_setfield(L, -2, "protect");
 
     /* value scanning with a cancellable handle */
-    lua_pushcfunction(L, l_scan);        lua_setfield(L, -2, "scan");
-    lua_pushcfunction(L, l_scan_next);   lua_setfield(L, -2, "scan_next");
-    lua_pushcfunction(L, l_scan_count);  lua_setfield(L, -2, "scan_count");
-    lua_pushcfunction(L, l_scan_value);  lua_setfield(L, -2, "scan_value");
-    lua_pushcfunction(L, l_scan_cancel); lua_setfield(L, -2, "scan_cancel");
-    lua_pushcfunction(L, l_scan_free);   lua_setfield(L, -2, "scan_free");
+    lua_pushcfunction(L, l_scan);         lua_setfield(L, -2, "scan");
+    lua_pushcfunction(L, l_scan_next);    lua_setfield(L, -2, "scan_next");
+    lua_pushcfunction(L, l_scan_count);   lua_setfield(L, -2, "scan_count");
+    lua_pushcfunction(L, l_scan_value);   lua_setfield(L, -2, "scan_value");
+    lua_pushcfunction(L, l_scan_addr);    lua_setfield(L, -2, "scan_addr");
+    lua_pushcfunction(L, l_scan_results); lua_setfield(L, -2, "scan_results");
+    lua_pushcfunction(L, l_scan_cancel);  lua_setfield(L, -2, "scan_cancel");
+    lua_pushcfunction(L, l_scan_free);    lua_setfield(L, -2, "scan_free");
+
+    /* per-frame callbacks (ticked by the host's Present hook) */
+    lua_pushcfunction(L, l_on_frame);     lua_setfield(L, -2, "on_frame");
+    lua_pushcfunction(L, l_off_frame);    lua_setfield(L, -2, "off_frame");
 
     /* metatable with a finalizer so a dropped handle frees its session */
     luaL_newmetatable(L, "umf.scan");

@@ -114,6 +114,12 @@ void run_scan_tests(void) {
             for (int i = 0; i < rn; i++) if (r[i] == (void*)&big) idx = i;
             CHECK(idx >= 0 && umf_scan_value_at_ex(se, idx, &got) && got.i64 == want.i64,
                   "i64 exact: value_at_ex returns the exact 64-bit value");
+
+            void* addr = NULL;
+            CHECK(idx >= 0 && umf_scan_addr_at(se, idx, &addr) && addr == (void*)&big,
+                  "scan_addr_at returns the matching address (a script can write to it)");
+            CHECK(!umf_scan_addr_at(se, -1, &addr) && !umf_scan_addr_at(se, 999999, &addr),
+                  "scan_addr_at refuses an out-of-range index");
             umf_scan_free(se);
         }
 

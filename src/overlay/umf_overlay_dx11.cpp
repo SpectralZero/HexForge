@@ -153,6 +153,10 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
         g_in_frame = false;
     }
 
+    /* Per-frame Lua callbacks run even while the visual overlay is disabled, so
+     * a script's tick does not depend on the overlay toggle. */
+    umf_lua_frame_tick();
+
     if (g_active && g_ready && g_context) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();

@@ -4398,6 +4398,24 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
           "\n"
           "umf.log(string.format(\"cave %X at %X (%d bytes)\", cave, site, len))\n"
           "-- undo:  umf.write_bytes(site, orig); umf.free(cave)\n" },
+        { "Ammo floor freeze (scan + per-frame)",
+          "-- 1) Scan for the current ammo value. Type 2 = I32.\n"
+          "h = umf.scan(2, 30)\n"
+          "umf.log(\"candidates: \" .. umf.scan_count(h))\n"
+          "for i = 0, math.min(umf.scan_count(h), 8) - 1 do\n"
+          "  umf.log(string.format(\"  [%d] 0x%X = %d\", i,\n"
+          "           umf.scan_addr(h, i), umf.scan_value(h, i)))\n"
+          "end\n"
+          "-- 2) Fire one shot, then narrow (3 = DECREASED, 0 = EXACT):\n"
+          "--    umf.scan_next(h, 3, 30)\n"
+          "--    umf.scan_next(h, 0, 29)\n"
+          "-- 3) Freeze at 30 by re-writing it every frame (no code detour):\n"
+          "--    ammo = umf.scan_addr(h, 0)\n"
+          "--    umf.on_frame(function()\n"
+          "--      if umf.read_i32(ammo) < 30 then umf.write_i32(ammo, 30) end\n"
+          "--    end)\n"
+          "-- NOTE: use globals (no `local`) so values survive between REPL lines.\n"
+          "umf.scan_free(h)\n" },
     };
     ImGui::SetNextItemWidth(300);
     if (ImGui::BeginCombo("snippet", snips[app.luaSnippet].name)) {
@@ -4522,7 +4540,8 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
     ImGui::TextDisabled("API: read/write_*, read/write_bytes, aob, nop, module_base, resolve, hook,\n"
-                        "call_original, log, and alloc/free/assemble/detour/protect (code caves).");
+                        "call_original, log, alloc/free/assemble/detour/protect, scan/scan_next/\n"
+                        "scan_addr/scan_value/scan_cancel, and on_frame/off_frame (per-frame tick).");
 
     ImGui::TextUnformatted("Response:");
     ImGui::BeginChild("rtresp", ImVec2(0, 110), true);

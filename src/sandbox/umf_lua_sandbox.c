@@ -217,8 +217,16 @@ void umf_lua_destroy_sandbox(lua_State* L) {
 }
 
 int umf_lua_sandboxed_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
+    return umf_lua_sandboxed_pcall_budget(L, nargs, nresults, errfunc, 100);
+}
+
+int umf_lua_sandboxed_pcall_budget(lua_State* L, int nargs, int nresults,
+                                   int errfunc, int millions) {
+    if (millions < 1) millions = 1;
+    if (millions > 100) millions = 100;
+
     /* Reset instruction budget */
-    t_instruction_budget = 100;  /* 100 * 1M = 100M instructions */
+    t_instruction_budget = millions;  /* millions * 1M instructions */
     lua_sethook(L, instruction_limit_hook, LUA_MASKCOUNT, 1000000);
 
     int rc = lua_pcall(L, nargs, nresults, errfunc);

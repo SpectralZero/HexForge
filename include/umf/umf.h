@@ -756,6 +756,10 @@ UMF_API int  umf_scan_count(UmfScanSession* s);
 
 /* Read the current value at result index `i` (false if unreadable). */
 UMF_API bool umf_scan_value_at(UmfScanSession* s, int i, double* out);
+
+/* Get the address of result index `i` (false if out of range). Scanning is
+ * pointless for a script that cannot turn a result into an address to write. */
+UMF_API bool umf_scan_addr_at(UmfScanSession* s, int i, void** out);
 /* Request cancellation of an in-progress first/next scan from another thread.
  * The scan stops at the next checkpoint and keeps the results gathered so far;
  * umf_scan_is_cancelled reports whether it was cancelled. */
@@ -1141,6 +1145,11 @@ UMF_API void              umf_lua_destroy_sandbox(struct lua_State* L);
 UMF_API int               umf_lua_sandboxed_pcall(struct lua_State* L,
                                                    int nargs, int nresults,
                                                    int errfunc);
+/* Same, with an explicit instruction budget in millions (1..100). Used by the
+ * per-frame tick so a bad callback cannot stall a render frame for long. */
+UMF_API int               umf_lua_sandboxed_pcall_budget(struct lua_State* L,
+                                                          int nargs, int nresults,
+                                                          int errfunc, int millions);
 
 /* Install the `umf` Lua module (umf.hook / umf.log / umf.call_original /
  * umf.resolve) bound to `mod` (for capability checks; NULL = trusted). */
@@ -1156,6 +1165,13 @@ UMF_API bool umf_lua_run_string(struct lua_State* L, const char* chunk);
 UMF_API struct lua_State* umf_lua_eval_state(void);
 UMF_API void umf_lua_exec_lock(void);
 UMF_API void umf_lua_exec_unlock(void);
+
+/* Run the callbacks registered with Lua `umf.on_frame(fn)` once. The host calls
+ * this from a per-frame tick (the Present hook). Callbacks run under the exec
+ * lock with a small instruction budget; a callback that errors is removed and
+ * logged rather than retried every frame. Only the persistent eval sandbox can
+ * register a frame callback, so a destroyed mod state can never be ticked. */
+UMF_API void umf_lua_frame_tick(void);
 
 /* ════════════════════════════════════════════════════════════════
  * §LUARELOAD — Lua script hot-reload

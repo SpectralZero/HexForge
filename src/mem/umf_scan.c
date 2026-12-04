@@ -227,6 +227,12 @@ bool umf_scan_value_at(UmfScanSession* s, int i, double* out) {
     return read_value(s->type, s->addrs[i], out);
 }
 
+bool umf_scan_addr_at(UmfScanSession* s, int i, void** out) {
+    if (!s || !out || i < 0 || i >= s->count) return false;
+    *out = s->addrs[i];
+    return true;
+}
+
 bool umf_scan_value_at_ex(UmfScanSession* s, int i, UmfScanValueEx* out) {
     if (!s || !out || i < 0 || i >= s->count) return false;
     ScanNumber n;

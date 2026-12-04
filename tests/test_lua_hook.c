@@ -76,6 +76,33 @@ void run_lua_hook_tests(void) {
         CHECK((int)call(2, 3) == 5, "target restored after unhook");
     }
 
+    /* ── per-frame callbacks ────────────────────────────────────────────────
+     * Only the persistent eval sandbox may register one; the host ticks it. */
+    CHECK(!umf_lua_run_string(L, "umf.on_frame(function() end)"),
+          "on_frame refuses a non-REPL sandbox");
+
+    static volatile int32_t frame_hits = 0;
+    frame_hits = 0;
+    lua_State* E = umf_lua_eval_state();
+    CHECK(E != NULL, "on_frame: eval sandbox available");
+    if (E) {
+        char script[512];
+        snprintf(script, sizeof(script),
+                 "on_frame_id = umf.on_frame(function()\n"
+                 "  umf.write_i32(0x%llX, umf.read_i32(0x%llX) + 1)\n"
+                 "end)\n",
+                 (unsigned long long)(uintptr_t)&frame_hits,
+                 (unsigned long long)(uintptr_t)&frame_hits);
+        CHECK(umf_lua_run_string(E, script), "on_frame: callback registers");
+        umf_lua_frame_tick();
+        umf_lua_frame_tick();
+        CHECK(frame_hits == 2, "on_frame: the host tick ran the callback twice");
+        CHECK(umf_lua_run_string(E, "assert(umf.off_frame(on_frame_id))"),
+              "on_frame: off_frame removes the callback");
+        umf_lua_frame_tick();
+        CHECK(frame_hits == 2, "on_frame: no callback runs after removal");
+    }
+
     umf_lua_destroy_sandbox(L);
     umf_shutdown();
     CHECK(1, "umf_shutdown after Lua hook tests");
