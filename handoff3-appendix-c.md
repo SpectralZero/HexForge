@@ -3063,3 +3063,69 @@ about the incomplete image).
 `hexforge_tool.exe` could not be relinked because a running instance (PID 31828)
 held the output file. The changed translation unit builds and links into
 `hexforge_data_test`; closing the running tool and rebuilding produces the new exe.
+
+---
+
+## C.51 Far-cave detours: 14-byte absolute jump + multi-instruction stealing
+
+### The limit
+
+The detour/replace engine emitted a **5-byte `E9 rel32`** unconditionally and
+stole only enough whole instructions to cover 5 bytes. In a fragmented address
+space (RE Engine) the nearest cave can be more than ±2 GB from the code, and a
+`rel32` jump cannot reach it. `alloc_exec` already hunts for a near hole and falls
+back to a far allocation; when it falls back, the 5-byte jump is unreachable.
+
+### The change (`tool/autoasm.cpp`)
+
+`encode_jump(at, to)` now picks the form by distance:
+
+- reachable → 5-byte `E9 rel32` (unchanged);
+- out of range → 14-byte `FF 25 00 00 00 00` + `imm64` (`jmp qword ptr [rip+0]`,
+  pointer immediately after the instruction).
+
+`install_detour` and `replace_instructions` were reordered so the entry length is
+known before stealing:
+
+1. read the site window,
+2. allocate the cave (reserve `maxBytes + 14` so a far back-jump fits),
+3. `encode_jump(site, cave)` → entry is 5 or 14 bytes,
+4. steal **whole instructions until `off >= entry length`** (so 14 when far),
+5. pad the stolen region with `90` NOPs,
+6. jump back with `encode_jump(cave+bodyLen, site+off)` (also 5 or 14),
+7. write the cave, then the entry via `write_code` (threads stopped).
+
+This is exactly the "steal enough whole instructions, pad with NOPs, support a
+14-byte absolute jump" the request described. The window cap went from 32 to 64
+bytes so a far entry plus padding always fits.
+
+### What is NOT changed (and why)
+
+The **certified script publisher** (`asm_enable` → `patch_admission` /
+`leaf_cave`) still requires a 5-byte `E9` to a leaf cave, because its certificate
+is built around a fixed six-byte `B8 imm32 C3` function body
+(`std::array<uint8_t,6> originalBody`, `verify_patch_admission_body`). Supporting
+14-byte absolute entry patches there is a redesign of the admission certificate
+(variable-length body, new `JumpAbs64` kind, variable instruction boundaries), not
+a constant change. It was deliberately left for a separate, tested change rather
+than rushed, because that is the safety core.
+
+So: **far-cave patches work through "Install detour" and "Replace with code"**
+(the thread-stopped, exact-undo engine). A `jmpabs` script through Auto Asm's
+apply path still needs the larger admission change; the practical patch path is
+the supported route for a far cave today.
+
+### Tests (data suite 2291 -> 2296)
+
+```
+jump: a reachable target produces a 5-byte E9 rel32
+jump: the rel32 displacement points at the target
+jump: a far target produces the 14-byte absolute jmp
+jump: the 14-byte form embeds the exact absolute target
+jump: the rel32 limit is inclusive and one past it switches to absolute
+```
+
+The pure encoder is tested at the exact rel32 boundary (inclusive max stays 5
+bytes, one past switches to 14), and the near detour/replace tests still pass
+(entry is `E9`, revert exact). The nearby `hexforge_code_write_probe` still shows
+detour/replace install and revert OK.

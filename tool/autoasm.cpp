@@ -1963,22 +1963,35 @@ static bool code_write(Target& t, uintptr_t addr, const uint8_t* data, size_t n,
 
 namespace {
 
-bool detour_encode_jmp(uintptr_t fromIpAfter, uintptr_t to, uint8_t out[5]) {
-    const int64_t rel = (int64_t)to - (int64_t)fromIpAfter;
-    if (rel < INT32_MIN || rel > INT32_MAX) return false;
-    out[0] = 0xE9;
-    const int32_t r = (int32_t)rel;
-    std::memcpy(out + 1, &r, 4);
-    return true;
-}
-
 } // namespace
+
+std::vector<uint8_t> encode_jump(uintptr_t at, uintptr_t to) {
+    // Prefer the 5-byte rel32 form; use the 14-byte absolute form only when the
+    // target is out of range. A far cave (fragmented address space, RE Engine) is
+    // the case that made rel32 fail.
+    const int64_t rel = (int64_t)to - (int64_t)(at + 5);
+    if (rel >= INT32_MIN && rel <= INT32_MAX) {
+        std::vector<uint8_t> out(5);
+        out[0] = 0xE9;
+        const int32_t r = (int32_t)rel;
+        std::memcpy(out.data() + 1, &r, 4);
+        return out;
+    }
+    std::vector<uint8_t> out(14, 0);
+    out[0] = 0xFF;   // jmp qword ptr [rip+disp32]
+    out[1] = 0x25;
+    // disp32 stays zero: the pointer sits immediately after the instruction, so
+    // RIP+0 at `at+6` addresses those 8 bytes.
+    const uint64_t absolute = (uint64_t)to;
+    std::memcpy(out.data() + 6, &absolute, 8);
+    return out;
+}
 
 DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes) {
     DetourResult result;
     result.site = site;
     if (!site) { result.error = "no site address"; return result; }
-    if (maxBytes < 5) maxBytes = 5;
+    if (maxBytes < 14) maxBytes = 14;   // a far entry jump needs 14 bytes
     if (maxBytes > 64) maxBytes = 64;
 
     std::vector<uint8_t> code(maxBytes);
@@ -1986,6 +1999,15 @@ DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes) {
         result.error = "could not read the code at the site";
         return result;
     }
+
+    // Allocate first: the entry jump's length (5 or 14) depends on where the cave
+    // landed, and how many whole instructions must be stolen depends on that length.
+    const size_t caveReserve = maxBytes + 14;
+    const uintptr_t cave = t.alloc_exec(site, caveReserve);
+    if (!cave) { result.error = "could not allocate a code cave"; return result; }
+
+    const std::vector<uint8_t> entryProbe = encode_jump(site, cave);
+    const size_t needStolen = entryProbe.size();
 
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
@@ -1996,50 +2018,42 @@ DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes) {
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data() + off, code.size() - off, &ins, ops))) {
             result.error = "an instruction at the site could not be decoded";
+            t.release_exec(cave);
             return result;
         }
         for (int k = 0; k < ins.operand_count_visible; ++k) {
             if (ops[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[k].imm.is_relative) {
                 result.error = "the site contains a branch or call; moving it would change its target";
+                t.release_exec(cave);
                 return result;
             }
             if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[k].mem.base == ZYDIS_REGISTER_RIP) {
                 result.error = "the site reads data by RIP-relative address; moving it would change its data";
+                t.release_exec(cave);
                 return result;
             }
         }
         boundaries.push_back((uint32_t)off);
         off += ins.length;
-        if (off >= 5) break;
+        if (off >= needStolen) break;
     }
-    if (off < 5) { result.error = "fewer than 5 bytes of whole instructions at the site"; return result; }
+    if (off < needStolen) {
+        result.error = "fewer than " + std::to_string(needStolen) + " bytes of whole instructions at the site";
+        t.release_exec(cave);
+        return result;
+    }
 
     result.total = off;
     result.boundaries = boundaries;
     result.original.assign(code.begin(), code.begin() + off);
 
-    const size_t caveSize = off + 5;
-    const uintptr_t cave = t.alloc_exec(site, caveSize);
-    if (!cave) { result.error = "could not allocate a cave near the site"; return result; }
+    std::vector<uint8_t> entryBytes = entryProbe;
+    entryBytes.resize(off, 0x90);   // pad the rest of the stolen region with nops
 
+    const std::vector<uint8_t> back = encode_jump(cave + off, site + off);
     std::vector<uint8_t> caveBytes(result.original);
-    caveBytes.resize(caveSize, 0x90);
-    uint8_t back[5];
-    if (!detour_encode_jmp(cave + off + 5, site + off, back)) {
-        result.error = "the cave is too far for a 5-byte jump back";
-        t.release_exec(cave);
-        return result;
-    }
-    std::memcpy(caveBytes.data() + off, back, 5);
-
-    uint8_t entry[5];
-    if (!detour_encode_jmp(site + 5, cave, entry)) {
-        result.error = "the cave is too far for a 5-byte jump";
-        t.release_exec(cave);
-        return result;
-    }
-    std::vector<uint8_t> entryBytes(entry, entry + 5);
-    entryBytes.resize(off, 0x90);   // pad the rest of the stolen region
+    caveBytes.insert(caveBytes.end(), back.begin(), back.end());
+    caveBytes.resize(caveReserve, 0x90);
 
     if (!t.write(cave, caveBytes.data(), caveBytes.size())) {
         result.error = "could not write the cave";
@@ -2074,16 +2088,16 @@ bool revert_detour(Target& t, const DetourResult& detour, std::string* error) {
 
 namespace {
 
-// Decode whole instructions at `site` until at least 5 bytes are covered. Unlike
-// the detour, these are NOT relocated (they are skipped), so position-independence
-// does not matter here.
-bool plan_replaced_region(const uint8_t* code, size_t have, size_t& total,
+// Decode whole instructions at `site` until at least `minLen` bytes are covered.
+// Unlike the detour, these are NOT relocated (they are skipped), so
+// position-independence does not matter here.
+bool plan_replaced_region(const uint8_t* code, size_t have, size_t minLen, size_t& total,
                           std::vector<uint32_t>& boundaries, std::string& detail) {
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     size_t off = 0;
     boundaries.clear();
-    while (off < have && off < 32) {
+    while (off < have && off < 64) {
         ZydisDecodedInstruction ins;
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, code + off, have - off, &ins))) {
             detail = "an instruction at the site could not be decoded";
@@ -2091,9 +2105,12 @@ bool plan_replaced_region(const uint8_t* code, size_t have, size_t& total,
         }
         boundaries.push_back((uint32_t)off);
         off += ins.length;
-        if (off >= 5) break;
+        if (off >= minLen) break;
     }
-    if (off < 5) { detail = "fewer than 5 bytes of whole instructions at the site"; return false; }
+    if (off < minLen) {
+        detail = "fewer than " + std::to_string(minLen) + " bytes of whole instructions at the site";
+        return false;
+    }
     total = off;
     return true;
 }
@@ -2105,20 +2122,14 @@ ReplaceResult replace_instructions(Target& t, uintptr_t site, const std::string&
     ReplaceResult result;
     result.site = site;
     if (!site || asmText.empty()) { result.error = "no site or no code"; return result; }
-    if (maxBytes < 8) maxBytes = 8;
-    if (maxBytes > 32) maxBytes = 32;
+    if (maxBytes < 14) maxBytes = 14;   // a far entry jump needs 14 bytes
+    if (maxBytes > 64) maxBytes = 64;
 
     std::vector<uint8_t> window(maxBytes);
     if (!t.read(site, window.data(), window.size())) {
         result.error = "could not read the code at the site";
         return result;
     }
-    std::string why;
-    if (!plan_replaced_region(window.data(), window.size(), result.total, result.boundaries, why)) {
-        result.error = why;
-        return result;
-    }
-    result.original.assign(window.begin(), window.begin() + result.total);
 
     // Assemble the user's code. asm_block takes newline-separated instructions.
     std::vector<uint8_t> userCode;
@@ -2128,54 +2139,60 @@ ReplaceResult replace_instructions(Target& t, uintptr_t site, const std::string&
         return result;
     }
 
-    // Safety analysis.
+    // Build the cave body first: optional flag save/restore around the user code,
+    // plus room for the jump back (5 or 14 bytes; decided once the cave address is
+    // known).
+    std::vector<uint8_t> body;
+
+    // Allocate the cave before deciding the entry length (which depends on range).
+    const size_t caveReserve = userCode.size() + 2 /*pushfq/popfq*/ + 14 + 16;
+    const uintptr_t cave = t.alloc_exec(site, caveReserve);
+    if (!cave) { result.error = "could not allocate a code cave"; return result; }
+
+    const std::vector<uint8_t> entryProbe = encode_jump(site, cave);
+    const size_t needStolen = entryProbe.size();
+
+    std::string why;
+    if (!plan_replaced_region(window.data(), window.size(), needStolen, result.total,
+                              result.boundaries, why)) {
+        result.error = why;
+        t.release_exec(cave);
+        return result;
+    }
+    result.original.assign(window.begin(), window.begin() + result.total);
+
+    // Safety analysis over the actually-replaced bytes and the user's code.
     const CodeEffects original = analyze_code(window.data(), result.total);
     const CodeEffects user = analyze_code(userCode.data(), userCode.size());
     if (!advanced) {
-        if (!original.decoded) { result.error = "the replaced instructions could not be analysed"; return result; }
+        if (!original.decoded) { result.error = "the replaced instructions could not be analysed"; t.release_exec(cave); return result; }
         if (original.writesFlags) {
             result.error = "the replaced instruction changes CPU flags, so a replacement cannot reproduce "
                            "them; enable Advanced (unsafe) if you accept that";
+            t.release_exec(cave);
             return result;
         }
-        if (!user.decoded) { result.error = "the replacement code could not be analysed"; return result; }
+        if (!user.decoded) { result.error = "the replacement code could not be analysed"; t.release_exec(cave); return result; }
         if (!user.stackBalanced) {
             result.error = "the replacement code unbalances the stack (" + user.detail +
                            "); enable Advanced (unsafe) if you accept that";
+            t.release_exec(cave);
             return result;
         }
     }
 
-    // Build the cave body: optional flag save/restore around the user code, then a
-    // jump back to the first instruction after the replaced region.
-    std::vector<uint8_t> body;
     result.wrappedFlags = !advanced && user.writesFlags;
     if (result.wrappedFlags) body.push_back(0x9C);           // pushfq
     body.insert(body.end(), userCode.begin(), userCode.end());
     if (result.wrappedFlags) body.push_back(0x9D);           // popfq
 
-    const size_t caveSize = body.size() + 5;
-    const uintptr_t cave = t.alloc_exec(site, caveSize);
-    if (!cave) { result.error = "could not allocate a code cave"; return result; }
-
+    const std::vector<uint8_t> back = encode_jump(cave + body.size(), site + result.total);
     std::vector<uint8_t> caveBytes(body);
-    caveBytes.resize(caveSize, 0x90);
-    uint8_t back[5];
-    if (!detour_encode_jmp(cave + body.size() + 5, site + result.total, back)) {
-        result.error = "the cave is too far for a 5-byte jump back";
-        t.release_exec(cave);
-        return result;
-    }
-    std::memcpy(caveBytes.data() + body.size(), back, 5);
+    caveBytes.insert(caveBytes.end(), back.begin(), back.end());
+    caveBytes.resize(caveReserve, 0x90);
 
-    uint8_t entry[5];
-    if (!detour_encode_jmp(site + 5, cave, entry)) {
-        result.error = "the cave is too far for a 5-byte jump";
-        t.release_exec(cave);
-        return result;
-    }
-    std::vector<uint8_t> entryBytes(entry, entry + 5);
-    entryBytes.resize(result.total, 0x90);
+    std::vector<uint8_t> entryBytes = entryProbe;
+    entryBytes.resize(result.total, 0x90);   // pad the stolen region with nops
 
     if (!t.write(cave, caveBytes.data(), caveBytes.size())) {
         result.error = "could not write the cave";

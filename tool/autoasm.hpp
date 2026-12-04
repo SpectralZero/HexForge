@@ -165,4 +165,11 @@ ReplaceResult replace_instructions(Target& t, uintptr_t site, const std::string&
 
 bool revert_replacement(Target& t, const ReplaceResult& result, std::string* error = nullptr);
 
+// Encode a jump placed at `at` that reaches `to`. Returns a 5-byte `E9 rel32`
+// when the target is within range, otherwise a 14-byte absolute
+// `FF 25 00 00 00 00` + imm64 (`jmp qword ptr [rip+0]`, pointer follows the
+// instruction). Pure, so the choice between them is unit-testable and cannot
+// silently emit an unreachable rel32.
+std::vector<uint8_t> encode_jump(uintptr_t at, uintptr_t to);
+
 } // namespace hx

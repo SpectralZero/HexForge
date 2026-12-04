@@ -109,7 +109,6 @@ public:
     std::wstring moduleName = L"fake.exe";
     // Sealed-image mode: one synthetic PE image at kBase with a real export-less
     // .text/.rdata and a second ntdll.dll image that exposes the debugger
-    // bootstrap exports the controller independently resolves.
     bool sealedImage = false;
     std::wstring dllName;
     uintptr_t dllBase = 0;
@@ -3118,6 +3117,45 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
         check(res.error.find("unreadable committed range") == std::string::npos &&
               res.error.find("mapping refreshed") == std::string::npos,
               "aob unreadable page: an unreadable page is skipped, not fatal: " + res.error);
+    }
+    // Jump encoding: rel32 when reachable, 14-byte absolute otherwise. This is the
+    // decision that was hardcoded to 5 bytes before; prove both branches and the
+    // exact bytes of each.
+    {
+        // Near: 5-byte E9 with a correct displacement.
+        {
+            const uintptr_t at = 0x140001000ull;
+            const uintptr_t to = 0x140002000ull;
+            auto j = hx::encode_jump(at, to);
+            check(j.size() == 5 && j[0] == 0xE9,
+                  "jump: a reachable target produces a 5-byte E9 rel32");
+            int32_t rel = 0;
+            std::memcpy(&rel, j.data() + 1, 4);
+            check(at + 5 + (uintptr_t)(int64_t)rel == to,
+                  "jump: the rel32 displacement points at the target");
+        }
+        // Far: 14-byte FF 25 [rip+0] + imm64.
+        {
+            const uintptr_t at = 0x140001000ull;
+            const uintptr_t to = 0x7FF800000000ull;   // > 2 GB away
+            auto j = hx::encode_jump(at, to);
+            check(j.size() == 14 && j[0] == 0xFF && j[1] == 0x25 &&
+                      j[2] == 0 && j[3] == 0 && j[4] == 0 && j[5] == 0,
+                  "jump: a far target produces the 14-byte absolute jmp");
+            uint64_t absolute = 0;
+            std::memcpy(&absolute, j.data() + 6, 8);
+            check(absolute == to,
+                  "jump: the 14-byte form embeds the exact absolute target");
+        }
+        // Boundary: exactly rel32 max and max+1 from `at+5`.
+        {
+            const uintptr_t at = 0x140001000ull;
+            const uintptr_t maxTo = at + 5 + 0x7FFFFFFFull;
+            auto inRange = hx::encode_jump(at, maxTo);
+            auto justOut = hx::encode_jump(at, maxTo + 1);
+            check(inRange.size() == 5 && justOut.size() == 14,
+                  "jump: the rel32 limit is inclusive and one past it switches to absolute");
+        }
     }
     // Code effect analysis and the replace-instruction safety policy.
     {
