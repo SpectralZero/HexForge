@@ -3532,3 +3532,46 @@ two-allocation end-to-end belongs on the native fixture (Live Injection Session)
 
 Admission 432/0, data 2360/0 (one run hit the documented native detach flake,
 unrelated), engine 631/0, controller 402/0, ui-stack PASS, full Debug build clean.
+
+---
+
+## C.58 UI wiring bug: dynamic Value/Apply never rendered on the Trainer row
+
+### The bug
+
+`Cheat::rtVars` is populated inside `apply_patch_cheat` (the variable is only
+`alloc_exec`'d when the detour is applied), and both the Value column and the Apply
+button keyed off `rtVars`. So on a freshly added raw-detour row — and even before
+the user ticked Freeze to enable it — the Value column rendered a fixed
+"author code" and there was no Apply button. The extraction parser was never run
+from the UI, so a declared `alloc(myAmmo, 4)` produced no editor.
+
+### Fix (`tool/app.cpp`)
+
+- `cheat_declares_dynamic_var(c)` runs the pure `parse_dynamic_allocs` on the row's
+  script text with no target, so the UI knows a variable is declared from the script
+  alone.
+- Value column: for kind 4, show the editable Value box when the script declares a
+  variable; otherwise "author code".
+- Apply button: rendered as soon as a variable is declared, **disabled until the
+  detour is applied** (that is when the variable address exists), with a tooltip
+  explaining why. Clicking while applied writes the typed int32 to `rtVars[0]`; a
+  missing allocation or non-number is reported in the log.
+
+### Tests (data suite 2360 -> 2363)
+
+```
+dynamic value: a script with alloc(NAME,4) declares a variable for the UI
+dynamic value: a script with no alloc declares no variable
+dynamic value: a three-arg cave is not a UI variable
+```
+
+These mirror the UI predicate exactly, so the "editor appears" decision is tested
+without a running target.
+
+### Gates
+
+Admission 432/0, data 2363/0 (three clean runs; the intermittent native detach
+flake aborted two runs at ~1553/4 and ~1834/4, unrelated), engine 631/0,
+controller 402/0, ui-stack PASS, full Debug build clean. The tool relinked after the
+running instance was closed.

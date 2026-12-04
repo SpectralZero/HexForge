@@ -4925,6 +4925,16 @@ static void import_ct_table(App& app) {
     app.toast(summary);
 }
 
+// True when a raw-detour script declares a dynamic variable with alloc(NAME,SIZE),
+// i.e. a Value/Apply should be shown for it. Pure parse; no target needed, so the
+// row can render the editable box before the detour is applied.
+static bool cheat_declares_dynamic_var(const Cheat& c) {
+    if (c.kind != 4 || c.script.empty()) return false;
+    std::vector<hx::DynamicVarSpec> vars;
+    std::string code, error;
+    return hx::parse_dynamic_allocs(c.script, vars, code, error) && !vars.empty();
+}
+
 static void drawTrainer(App& app) {
     bool attached = app.target.attached();
     ImGui::SetNextItemWidth(170);
@@ -5148,7 +5158,7 @@ static void drawTrainer(App& app) {
             ImGui::TableSetColumnIndex(4);
             ImGui::SetNextItemWidth(-1);
             if (c.kind == 2) ImGui::TextDisabled("script");
-            else if (c.kind == 4) ImGui::TextDisabled("author code");
+            else if (c.kind == 4 && !cheat_declares_dynamic_var(c)) ImGui::TextDisabled("author code");
             else ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
             ImGui::TableSetColumnIndex(5);
             if (hx::is_code_cheat(c)) {
@@ -5214,12 +5224,17 @@ static void drawTrainer(App& app) {
                 ImGui::SameLine();
             }
             // Kind 4 dynamic value: apply the typed number to the script's variable.
-            if (c.kind == 4 && !c.rtVars.empty()) {
+            // Shown as soon as the script declares alloc(NAME,SIZE); enabled once the
+            // detour is applied (that is when the variable address exists).
+            if (c.kind == 4 && cheat_declares_dynamic_var(c)) {
+                if (!c.rtApplied) ImGui::BeginDisabled();
                 if (ImGui::SmallButton("Apply##dyn")) {
                     int32_t typed = 0;
                     std::string perr;
                     if (!c.rtApplied) {
                         app.addlog("apply: enable the detour first so its variable exists");
+                    } else if (c.rtVars.empty()) {
+                        app.addlog("apply: this detour has no allocated variable yet; re-enable it");
                     } else if (!hx::parse_typed_value(hx::ScanType::I32, c.value, &typed, &perr)) {
                         app.addlog("apply refused: '" + std::string(c.value) + "' is not a 32-bit number");
                     } else if (!app.target.write(c.rtVars[0].addr, &typed, sizeof(typed))) {
@@ -5229,9 +5244,11 @@ static void drawTrainer(App& app) {
                                    " (variable " + c.rtVars[0].name + ")");
                     }
                 }
+                if (!c.rtApplied) ImGui::EndDisabled();
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Write this number to the script's '%s' variable in the target.",
-                                      c.rtVars[0].name);
+                    ImGui::SetTooltip(c.rtApplied
+                        ? "Write this number to the script's variable in the target."
+                        : "Enable the detour (Freeze) first; the variable is allocated when it applies.");
                 ImGui::SameLine();
             }
             // Note editor: "i" (filled if a note exists) opens a small popup.

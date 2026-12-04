@@ -3363,6 +3363,19 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
         check(sub.find("myValue2") != std::string::npos,
               "dynamic value: a name that merely starts with the variable is not replaced");
     }
+    // The Trainer row must decide "show Value/Apply" from the script alone, before
+    // the detour is applied (the routed bug: rtVars was only filled on apply, so
+    // the row never showed the editor). This mirrors cheat_declares_dynamic_var.
+    {
+        auto declares = [](const std::string& script) {
+            std::vector<hx::DynamicVarSpec> v;
+            std::string code, error;
+            return hx::parse_dynamic_allocs(script, v, code, error) && !v.empty();
+        };
+        check(declares("alloc(myAmmo, 4)\nmov r11, myAmmo\n"), "dynamic value: a script with alloc(NAME,4) declares a variable for the UI");
+        check(!declares("mov eax, 1\n"), "dynamic value: a script with no alloc declares no variable");
+        check(!declares("alloc(cave, 16, 0x1000)\n"), "dynamic value: a three-arg cave is not a UI variable");
+    }
     // Code effect analysis and the replace-instruction safety policy.
     {
         using hx::analyze_code;
