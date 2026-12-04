@@ -18,6 +18,7 @@ struct UmfScanSession {
     void**      addrs;
     int         count;
     int         capacity;
+    volatile LONG cancelled;   /* set by umf_scan_cancel from another thread */
 };
 
 static size_t type_width(UmfScanType t) {
@@ -88,6 +89,7 @@ UmfScanSession* umf_scan_first(UmfScanType type, double value) {
     uintptr_t limit = (uintptr_t)si.lpMaximumApplicationAddress;
 
     while (addr < limit && s->count < UMF_SCAN_MAX_RESULTS) {
+        if (InterlockedCompareExchange(&s->cancelled, 0, 0)) break;
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery((void*)addr, &mbi, sizeof(mbi)) == 0) break;
 
@@ -96,8 +98,13 @@ UmfScanSession* umf_scan_first(UmfScanType type, double value) {
         if (mbi.State == MEM_COMMIT && region_scan_ok(mbi.Protect) &&
             mbi.RegionSize <= (64ULL << 20)) {   /* skip giant regions */
             uint8_t* base = (uint8_t*)mbi.BaseAddress;
+            bool regionCancelled = false;
             for (size_t off = 0; off + s->width <= mbi.RegionSize;
                  off += s->width) {
+                if ((off & 0xFFFFF) == 0 && InterlockedCompareExchange(&s->cancelled, 0, 0)) {
+                    regionCancelled = true;
+                    break;
+                }
                 void* p = base + off;
                 /* Align to the value width within the region. */
                 if (((uintptr_t)p % s->width) != 0) continue;
@@ -107,6 +114,7 @@ UmfScanSession* umf_scan_first(UmfScanType type, double value) {
                 if (cur == value) session_push(s, p);
                 if (s->count >= UMF_SCAN_MAX_RESULTS) break;
             }
+            if (regionCancelled) break;
         }
 
         if (region_end <= addr) break;
@@ -122,6 +130,12 @@ int umf_scan_next(UmfScanSession* s, UmfScanCompare compare, double value) {
 
     int kept = 0;
     for (int i = 0; i < s->count; i++) {
+        if ((i & 0x3FFF) == 0 && InterlockedCompareExchange(&s->cancelled, 0, 0)) {
+            /* Cancelled: publish the prefix examined so far, never lose results. */
+            s->count = kept;
+            UMF_INFO("Scan next: cancelled after %d result(s)", kept);
+            return kept;
+        }
         double cur;
         if (!read_value(s->type, s->addrs[i], &cur)) continue;   /* unreadable → drop */
         if (value_matches(compare, cur, value))
@@ -130,6 +144,14 @@ int umf_scan_next(UmfScanSession* s, UmfScanCompare compare, double value) {
     s->count = kept;
     UMF_INFO("Scan next: %d result(s) remain", kept);
     return kept;
+}
+
+void umf_scan_cancel(UmfScanSession* s) {
+    if (s) InterlockedExchange(&s->cancelled, 1);
+}
+
+bool umf_scan_is_cancelled(UmfScanSession* s) {
+    return s && InterlockedCompareExchange(&s->cancelled, 0, 0) != 0;
 }
 
 int umf_scan_results(UmfScanSession* s, void** out, int max) {

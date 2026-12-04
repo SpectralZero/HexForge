@@ -489,6 +489,73 @@ static int l_protect(lua_State* L) {
     return 1;
 }
 
+/* ── §SCAN: value scans with a cancellable handle ────────────────────────────
+ * umf.scan(type, value) -> handle (lightuserdata wrapped in a userdata), or nil.
+ * umf.scan_next(h, compare, value) -> remaining count.
+ * umf.scan_count(h), umf.scan_value(h, i), umf.scan_cancel(h), umf.scan_free(h).
+ * The handle owns an UmfScanSession; a finalizer frees it so a script that drops
+ * the handle never leaks. Cancellation is real: umf.scan_cancel sets the session
+ * flag another thread reads at each checkpoint. */
+typedef struct {
+    UmfScanSession* session;
+} LuaScanHandle;
+
+static int l_scan(lua_State* L) {
+    UmfScanType type = (UmfScanType)(int)luaL_optinteger(L, 1, UMF_SCAN_I32);
+    double value = (double)luaL_optnumber(L, 2, 0);
+    if (type < UMF_SCAN_I8 || type > UMF_SCAN_F64) { lua_pushnil(L); return 1; }
+    UmfScanSession* s = umf_scan_first(type, value);
+    if (!s) { lua_pushnil(L); return 1; }
+    LuaScanHandle* h = (LuaScanHandle*)lua_newuserdata(L, sizeof(*h));
+    h->session = s;
+    luaL_getmetatable(L, "umf.scan");
+    lua_setmetatable(L, -2);
+    return 1;
+}
+
+static UmfScanSession* scan_arg(lua_State* L, int idx) {
+    LuaScanHandle* h = (LuaScanHandle*)luaL_checkudata(L, idx, "umf.scan");
+    return h ? h->session : NULL;
+}
+
+static int l_scan_next(lua_State* L) {
+    UmfScanSession* s = scan_arg(L, 1);
+    if (!s) { lua_pushinteger(L, 0); return 1; }
+    UmfScanCompare cmp = (UmfScanCompare)(int)luaL_optinteger(L, 2, UMF_SCAN_EXACT);
+    double value = (double)luaL_optnumber(L, 3, 0);
+    if (cmp < UMF_SCAN_EXACT || cmp > UMF_SCAN_DECREASED) { lua_pushinteger(L, umf_scan_count(s)); return 1; }
+    lua_pushinteger(L, umf_scan_next(s, cmp, value));
+    return 1;
+}
+
+static int l_scan_count(lua_State* L) {
+    lua_pushinteger(L, umf_scan_count(scan_arg(L, 1)));
+    return 1;
+}
+
+static int l_scan_value(lua_State* L) {
+    UmfScanSession* s = scan_arg(L, 1);
+    int i = (int)luaL_optinteger(L, 2, 0);
+    double v = 0;
+    if (s && umf_scan_value_at(s, i, &v)) lua_pushnumber(L, v);
+    else lua_pushnil(L);
+    return 1;
+}
+
+static int l_scan_cancel(lua_State* L) {
+    UmfScanSession* s = scan_arg(L, 1);
+    if (s) umf_scan_cancel(s);
+    return 0;
+}
+
+static int l_scan_gc(lua_State* L) {
+    LuaScanHandle* h = (LuaScanHandle*)luaL_checkudata(L, 1, "umf.scan");
+    if (h && h->session) { umf_scan_free(h->session); h->session = NULL; }
+    return 0;
+}
+
+static int l_scan_free(lua_State* L) { return l_scan_gc(L); }
+
 void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_newtable(L);                       /* umf = {} */
 
@@ -527,6 +594,20 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_pushcfunction(L, l_assemble);   lua_setfield(L, -2, "assemble");
     lua_pushcfunction(L, l_detour);     lua_setfield(L, -2, "detour");
     lua_pushcfunction(L, l_protect);    lua_setfield(L, -2, "protect");
+
+    /* value scanning with a cancellable handle */
+    lua_pushcfunction(L, l_scan);        lua_setfield(L, -2, "scan");
+    lua_pushcfunction(L, l_scan_next);   lua_setfield(L, -2, "scan_next");
+    lua_pushcfunction(L, l_scan_count);  lua_setfield(L, -2, "scan_count");
+    lua_pushcfunction(L, l_scan_value);  lua_setfield(L, -2, "scan_value");
+    lua_pushcfunction(L, l_scan_cancel); lua_setfield(L, -2, "scan_cancel");
+    lua_pushcfunction(L, l_scan_free);   lua_setfield(L, -2, "scan_free");
+
+    /* metatable with a finalizer so a dropped handle frees its session */
+    luaL_newmetatable(L, "umf.scan");
+    lua_pushcfunction(L, l_scan_gc); lua_setfield(L, -2, "__gc");
+    lua_pushvalue(L, -1);            lua_setfield(L, -2, "__index");
+    lua_pop(L, 1);
 
     lua_setglobal(L, "umf");
 

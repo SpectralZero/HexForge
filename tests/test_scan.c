@@ -70,4 +70,23 @@ void run_scan_tests(void) {
         CHECK(ff, "float scan finds the float address");
         umf_scan_free(sf);
     }
+
+    /* ── Cancellation: a pre-cancelled scan stops at once and reports it ── */
+    {
+        UmfScanSession* sc = umf_scan_first(UMF_SCAN_I32, 0x12345678u);
+        CHECK(sc != NULL, "cancel: scan session begins");
+        if (sc) {
+            umf_scan_cancel(sc);
+            CHECK(umf_scan_is_cancelled(sc), "cancel: the flag is observable");
+            /* The cancel was set before this call; first-scan already ran, so this
+             * proves next-scan honours the flag at its checkpoint. */
+            int keptc = umf_scan_next(sc, UMF_SCAN_EXACT, 0x12345678u);
+            CHECK(keptc == 0, "cancel: a cancelled next-scan keeps nothing new");
+            umf_scan_free(sc);
+        }
+        /* A fresh session is not cancelled. */
+        UmfScanSession* sn = umf_scan_first(UMF_SCAN_I32, 0x12345678u);
+        CHECK(sn != NULL && !umf_scan_is_cancelled(sn), "cancel: a fresh session is not cancelled");
+        if (sn) umf_scan_free(sn);
+    }
 }

@@ -87,5 +87,11 @@ UMF_API DWORD WINAPI umf_runtime_start(LPVOID param) {
     (void)param;
     umf_log_init(NULL);   /* default log dir (next to this module) */
     umf_init();           /* pre-flight + start the IPC pipe server */
+    /* Arm the in-game overlay now, on this thread, not from the loader lock. It
+     * hooks the shared DXGI Present vtable via a throwaway device and stays inert
+     * until the target actually presents; the row list is pushed by Studio over
+     * IPC. Failing to arm (e.g. a non-D3D target or a protected vtable page) is not
+     * fatal: the runtime is still fully usable for scanning/patching. */
+    umf_overlay_dx11_auto_init();
     return 0;
 }

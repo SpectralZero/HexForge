@@ -744,6 +744,11 @@ UMF_API int  umf_scan_count(UmfScanSession* s);
 
 /* Read the current value at result index `i` (false if unreadable). */
 UMF_API bool umf_scan_value_at(UmfScanSession* s, int i, double* out);
+/* Request cancellation of an in-progress first/next scan from another thread.
+ * The scan stops at the next checkpoint and keeps the results gathered so far;
+ * umf_scan_is_cancelled reports whether it was cancelled. */
+UMF_API void umf_scan_cancel(UmfScanSession* s);
+UMF_API bool umf_scan_is_cancelled(UmfScanSession* s);
 
 UMF_API void umf_scan_free(UmfScanSession* s);
 

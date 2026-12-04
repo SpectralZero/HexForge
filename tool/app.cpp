@@ -1055,7 +1055,7 @@ static void autotrack_start(App& app) {
             if (!m.name.empty() && m.base) { lo = m.base; hi = m.base + m.size; break; }
         if (!hi) {
             app.addlog("auto-track refused: could not identify the main module; "
-                       "untick 'search inside the game module only' to scan the whole process");
+                       "untick 'search inside the target module only' to scan the whole process");
             return;
         }
     }
@@ -1359,11 +1359,11 @@ static void drawScanner(App& app) {
         ImGui::Spacing();
         if (!attached) ImGui::BeginDisabled();
         if (!app.autoTrackArmed) {
-            ImGui::Checkbox("search inside the game module only", &app.autoTrackMainModule);
+            ImGui::Checkbox("search inside the target module only", &app.autoTrackMainModule);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Leave unticked for almost all games: ammo and health are kept\n"
+                ImGui::SetTooltip("Leave unticked for almost all targets: values are kept\n"
                                   "in heap memory, which is outside the module. Ticking it limits\n"
-                                  "the search to the game's .exe module, for values stored there.");
+                                  "the search to the target's .exe module, for values stored there.");
             ImGui::SameLine();
             if (ImGui::Button("Start Auto-Track (unknown value)")) autotrack_start(app);
         } else {
@@ -1380,7 +1380,7 @@ static void drawScanner(App& app) {
         if (!attached) ImGui::EndDisabled();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Find a value without knowing its type: start, then press the\n"
-                              "matching button (or hotkey) after each change in the game.\n"
+                              "matching button (or hotkey) after each change in the target.\n"
                               "Finish by clicking a result -> Add to Trainer, so you confirm it.");
         if (app.autoTrackArmed)
             ImGui::TextDisabled("Auto-Track: play, then Ctrl+F5 when it drops, Ctrl+F6 when it rises, "
@@ -2119,7 +2119,7 @@ static void drawPointerScan(App& app) {
     if (ImGui::Button("Revalidate")) start_ptr_revalidate(app);
     if (!attached || scanning || revalidating || app.ptrChains.empty()) ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Re-resolve every path now. Do this after a game restart:\n"
+        ImGui::SetTooltip("Re-resolve every path now. Do this after a target restart:\n"
                           "paths that still go green are the stable ones worth keeping.");
     ImGui::SameLine();
     if (app.ptrChains.empty() || scanning) ImGui::BeginDisabled();
@@ -2139,7 +2139,7 @@ static void drawPointerScan(App& app) {
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Pointer maps are the cross-session workflow:\n"
-                          "scan -> Save map -> restart the game -> Load map -> Revalidate.\n"
+                          "scan -> Save map -> restart the target -> Load map -> Revalidate.\n"
                           "Whatever still resolves is a genuinely static path.");
     ImGui::SameLine();
     ImGui::Checkbox("only working", &app.ptrOnlyWorking);
@@ -3042,9 +3042,9 @@ static void drawAutoAsm(App& app) {
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Turns this script into a trainer cheat (hotkey + Export Trainer).\n"
-                          "It re-applies itself every session, so it survives game restarts.");
+                          "It re-applies itself every session, so it survives target restarts.");
     ImGui::SameLine();
-    ImGui::TextDisabled("Check validates caves/labels/encodings without touching the game.");
+    ImGui::TextDisabled("Check validates caves/labels/encodings without touching the target.");
 
     if (!app.aaStatus.empty()) {
         ImGui::TextColored(app.aaErr ? ImVec4(1.0f, 0.42f, 0.42f, 1) : ImVec4(0.35f, 0.9f, 0.55f, 1),
@@ -3169,7 +3169,7 @@ static void drawAutoAsm(App& app) {
     }
 
     if (!app.aaActive.empty())
-        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the game (like Cheat Engine). "
+        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the target (like Cheat Engine). "
                             "Disable them first to restore the original code.");
 }
 
@@ -3349,7 +3349,7 @@ static void drawFindWrites(App& app) {
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Find what writes/reads an address");
     ImGui::TextWrapped("Arms a CPU hardware breakpoint and records the exact instructions that touch this address. "
                        "This is how you discover shared code (e.g. the ammo-decrement that hits every weapon). "
-                       "The tool becomes the game's debugger while running; click Stop to detach cleanly.");
+                       "The tool becomes the target's debugger while running; click Stop to detach cleanly.");
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.71f, 0.33f, 1.0f));
     ImGui::TextWrapped("KNOWN LIMITATION: Find Writes is the only feature that uses Windows hardware breakpoints. "
@@ -4985,7 +4985,7 @@ static void drawTrainer(App& app) {
     }
     if (!attached) ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Check every AOB and pointer cheat against the attached game.\n"
+        ImGui::SetTooltip("Check every AOB and pointer cheat against the attached target.\n"
                           "Shows which ones broke and why. Script cheats need a live apply to check.");
     ImGui::SameLine(); if (ImGui::Button("All OFF")) { for (auto& c : app.cheats) c.freeze = false; }
     ImGui::SameLine();
@@ -5219,7 +5219,7 @@ static void drawTrainer(App& app) {
                 }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Writes your Value once and reads it back after a moment.\n"
-                                      "If the game restores its own number, freezing will not work -\n"
+                                      "If the target restores its own number, freezing will not work -\n"
                                       "use Find Writes and a code patch instead.");
                 ImGui::SameLine();
             }
@@ -5361,7 +5361,7 @@ static void drawHelp(App& app) {
     item("Pointer Scan", "Search for module+offset paths to an address using the background scan, progress and Cancel. Save map, restart the game, Load map, then Revalidate. Green means the path currently reaches readable memory, not proof it is the right object; compare it to the value you found again. Choose a cheat type and click Add to Trainer to save a resolving path as a restart-tolerant value cheat.");
     item("Find Writes", "Becomes the game's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly. KNOWN LIMITATION: this is the only feature that uses Windows hardware breakpoints; in the debug-detach window under heavy thread churn Windows can deliver a breakpoint exception after detach and terminate the target (STATUS_SINGLE_STEP). Documented Windows debug-API limitation (LLVM PR #115712, GDB windows-nat.c), not a HexForge defect; HexForge fails closed but the target can die. Measured 1/40 idle, 5/40 under contention. Opt-in only.");
     item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch who writes, or 'Create code cave here' to build an Auto Asm script for that instruction.");
-    item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the game (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the game's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it through a stopped/debugger barrier with entry and cave readback; 'Disable' restores original bytes and retains published caves until target exit. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
+    item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the target (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the target's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it through a stopped/debugger barrier with entry and cave readback; 'Disable' restores original bytes and retains published caves until target exit. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
     item("Hex", "Raw bytes at an address. Pick a view size (256 B..4 KB), page with the arrows or mouse wheel. Tick 'Live' to re-read every frame - changed bytes flash red; the Data Inspector shows int/float/double. Click a byte to edit it. Unmapped rows show ??.");
     item("Struct", "A ReClass-style object dissector. Enter a base address (from a Pointer Scan result or Hex) and click Analyze: it guesses the field layout (pointers, floats, ints) and reads the RTTI class name if the object has a vtable. Then NAME the fields you work out, change a field's Type, double-click a value to edit it live, and click Follow on a pointer to walk into the next object ('< Back' returns). Save layout / Load layout store the naming per class, so next session you load it onto any object of that type. Right-click a field for Add to Trainer / Watch who writes / Copy offset.");
     item("Watch", "Pin addresses to see their values live and freeze them, without building a trainer. Right-click a Scanner result -> Add to Watch.");
@@ -5469,7 +5469,7 @@ static void drawSettings(App& app) {
 
     ImGui::Separator();
     if (ImGui::Checkbox("Default scans to writable memory only", &app.writableOnly)) save_settings(app);
-    ImGui::TextDisabled("Writable-only is faster and finds game values; untick to also scan read-only/code.");
+    ImGui::TextDisabled("Writable-only is faster and finds values; untick to also scan read-only/code.");
 
     ImGui::Separator();
     ImGui::TextUnformatted("Rights");
@@ -5557,9 +5557,16 @@ static void drawUI(App& app) {
         for (auto& w : app.watches)
             if (w.freeze) apply_freeze(app, w);
     }
-    // Overlay sync: apply in-game toggles here, and re-push rows when the tool's
-    // cheat list changes (or periodically so the overlay never drifts).
-    if (app.overlayArmed && app.rt.connected()) {
+    // Overlay sync: the injected runtime auto-arms the overlay, so as soon as we
+    // are connected to it we push rows without requiring the operator to press a
+    // button. Apply in-game toggles here, and re-push periodically so the overlay
+    // never drifts from the roster.
+    if (app.rt.connected()) {
+        if (!app.overlayArmed) {
+            app.overlayArmed = true;
+            app.overlayNextSync = 0.0;
+            app.addlog("overlay: connected to the injected runtime; cheating rows will appear over the target");
+        }
         overlay_poll_toggles(app);
         const double now = (double)GetTickCount64() / 1000.0;
         if (now >= app.overlayNextSync) {

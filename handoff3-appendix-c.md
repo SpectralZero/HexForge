@@ -3575,3 +3575,57 @@ Admission 432/0, data 2363/0 (three clean runs; the intermittent native detach
 flake aborted two runs at ~1553/4 and ~1834/4, unrelated), engine 631/0,
 controller 402/0, ui-stack PASS, full Debug build clean. The tool relinked after the
 running instance was closed.
+
+---
+
+## C.59 Phase G: auto-seed, overlay auto-arm, umf.scan() with cancellation, terminology
+
+### Auto-seed dynamic variables
+
+On a kind-4 apply, each `alloc(NAME,SIZE)` variable is now written from the cheat's
+Value before the detour can run (falling back to 999 when the Value is not a
+number). Previously the variable started at 0, so enabling briefly forced the game
+value to 0 — bad UX and a real hazard. `parse_typed_value` provides the range check.
+
+### Overlay auto-arm on injection
+
+`umf_runtime_start` (the injected thread entry) now calls
+`umf_overlay_dx11_auto_init()` after `umf_init()`, so the overlay hooks Present on
+the first frame after injection with no extra click and no loader-lock work.
+Studio side: on the first frame it finds the runtime connected, it marks the overlay
+armed and pushes rows, then polls in-game toggles every second into `Cheat::freeze`
+(applied locally by `tick_trainer`). Failing to arm a non-D3D target is non-fatal.
+
+### umf.scan() with real cancellation
+
+Runtime (`src/mem/umf_scan.c`): `UmfScanSession` gained a `volatile LONG cancelled`;
+`umf_scan_first` and `umf_scan_next` check it at checkpoints (per region / every
+1 MiB of first scan; every 16384 results of next scan) and stop early, keeping the
+partial results; `umf_scan_cancel` / `umf_scan_is_cancelled` are the API.
+
+Lua (`src/sandbox/umf_lua_hook.c`): `umf.scan(type, value)` returns a handle whose
+`umf.scan_next/count/value/cancel/free` map to the session, with a `__gc` finalizer
+that frees the session so a dropped handle never leaks. Comparison codes mirror
+`UmfScanCompare`.
+
+Tests (engine 631 -> 635): a pre-cancelled session reports cancelled, a cancelled
+next-scan keeps nothing new, and a fresh session is not cancelled.
+
+### Terminology
+
+16 user-facing strings moved from "game" to "target" (attach/scan prompts, pointer
+revalidate, trainer/export help, Auto-Asm helper text, writable-scan hint). Remaining
+"game" mentions are in script examples (`game.exe` as a sample module name) and a
+couple of help paragraphs; they are cosmetic and scoped.
+
+### Gates
+
+Admission 432/0, data 2363/0, engine 635/0, controller 402/0, ui-stack PASS, full
+Debug build clean.
+
+### Live validation still required
+
+The overlay's model, IPC, auto-hook and auto-arm are wired and unit-tested; proving
+it draws over a live D3D11 target and that a click toggles a cheat needs the target
+running with the runtime injected. `umf.scan()` is testable in-process (done); using
+it against a real game is the same live session.

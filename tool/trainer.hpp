@@ -450,6 +450,17 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
             if (!rep.ok) { if (err) *err = rep.error; return false; }
             c.rtReplace = std::move(rep);
             c.rtVars = std::move(vars);
+            // Seed each variable from the cheat's Value before the detour can run,
+            // so enabling never briefly forces the value to 0. A non-numeric Value
+            // falls back to 999; a value that does not fit the variable is clamped by
+            // parse_typed_value's own range check and replaced by 999.
+            for (auto& v : c.rtVars) {
+                if (v.size < 4) continue;
+                int32_t seed = 999;
+                int32_t parsed = 0;
+                if (parse_typed_value(ScanType::I32, c.value, &parsed, nullptr)) seed = parsed;
+                t.write(v.addr, &seed, sizeof(seed));
+            }
             c.rtAddr = site;
             c.rtApplied = true;
             c.rtRecoveryPending = false;
