@@ -4845,6 +4845,21 @@ static void drawTrainer(App& app) {
 
     if (ImGui::Button("Add blank")) { app.cheats.push_back(Cheat{}); app.hotkeysDirty = true; }
     ImGui::SameLine();
+    if (ImGui::Button("Add raw detour")) {
+        // Unproven injection: defaults to NOT acknowledged, so Enable refuses until
+        // the operator ticks the box in the cheat's editor.
+        Cheat c;
+        c.kind = 4;
+        c.advanced = false;
+        strcpy_s(c.label, "raw detour");
+        app.cheats.push_back(c);
+        app.hotkeysDirty = true;
+        app.addlog("raw detour added: fill in location pattern + code, then tick the acknowledgement");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Inject your own code at a pattern-resolved site. Unproven; requires\n"
+                          "an explicit acknowledgement and is labelled as the author's responsibility.");
+    ImGui::SameLine();
     if (!attached) ImGui::BeginDisabled();
     if (ImGui::Button("Diagnose recipe")) {
         // Report which saved anchors no longer resolve, so a patched game shows
@@ -5000,6 +5015,12 @@ static void drawTrainer(App& app) {
                 ImGui::TextUnformatted(c.rtApplied ? ab : "AOB");
             } else if (c.kind == 2) {
                 ImGui::TextDisabled("script");
+            } else if (c.kind == 4) {
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1),
+                                   c.advanced ? "raw detour" : "raw (unacknowledged)");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Unproven author code injected at an AOB-resolved site.\n"
+                                      "Not certified. Enable requires the acknowledgement in the 'i' popup.");
             } else if (c.kind == 3 && !valueAddr) {
                 ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "unresolved");
             } else if (ImGui::Selectable(ab)) {
@@ -5029,6 +5050,7 @@ static void drawTrainer(App& app) {
             ImGui::TableSetColumnIndex(4);
             ImGui::SetNextItemWidth(-1);
             if (c.kind == 2) ImGui::TextDisabled("script");
+            else if (c.kind == 4) ImGui::TextDisabled("author code");
             else ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
             ImGui::TableSetColumnIndex(5);
             if (hx::is_code_cheat(c)) {
@@ -5095,6 +5117,31 @@ static void drawTrainer(App& app) {
                             app.toast("script updated from the Auto Asm tab");
                         }
                     }
+                } else if (c.kind == 4) {
+                    // Raw detour: author code + AOB location + acknowledgement.
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.3f, 1));
+                    ImGui::TextWrapped("Unproven / author's responsibility. This injects your own logic "
+                                       "at a pattern-resolved site. It cannot be mathematically certified; "
+                                       "a mistake can corrupt the target.");
+                    ImGui::PopStyleColor();
+                    ImGui::SetNextItemWidth(340);
+                    ImGui::InputTextWithHint("##raob", "location pattern, e.g. 89 41 20 48 8B 7C 24 40",
+                                             c.aob, sizeof(c.aob));
+                    ImGui::SetNextItemWidth(340);
+                    ImGui::InputTextWithHint("##rmod", "module to scan (empty = whole process)", c.module,
+                                             sizeof(c.module));
+                    static char rawBuf[hx::kMaxAsmSource];
+                    snprintf(rawBuf, sizeof(rawBuf), "%s", c.script.c_str());
+                    if (ImGui::InputTextMultiline("##rcode2", rawBuf, sizeof(rawBuf), ImVec2(340, 60))) {
+                        c.script.assign(rawBuf);
+                    }
+                    ImGui::TextDisabled("Your code replaces the instruction(s) at the match, then jumps back.");
+                    bool ack = c.advanced;
+                    if (ImGui::Checkbox("I understand this injects custom logic and cannot be certified", &ack))
+                        c.advanced = ack;
+                    if (!c.advanced)
+                        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1),
+                                           "Enable is refused until this box is ticked.");
                 } else if (c.kind == 1) {
                     ImGui::TextDisabled("Code SIGNATURE - hex bytes + ?? wildcards, not an address.");
                     ImGui::SetNextItemWidth(340);

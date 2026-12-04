@@ -409,14 +409,17 @@ std::string serialize_trainer(const TrainerDoc& doc) {
     for (const auto& c : doc.cheats) {
         if (!memchr(c.label, 0, sizeof(c.label)) || !memchr(c.value, 0, sizeof(c.value)) ||
             !memchr(c.note, 0, sizeof(c.note)) || !memchr(c.aob, 0, sizeof(c.aob)) ||
-            c.type < 0 || c.type > 5 || c.kind < 0 || c.kind > 3 || c.mode < 0 || c.mode > 1 ||
-            c.freezeMode < 0 || c.freezeMode > 2 || c.hotkey < 0 || c.hotkey > 255 ||
+            !memchr(c.module, 0, sizeof(c.module)) ||
+            c.type < 0 || c.type > 5 || c.kind < 0 || c.kind > 4 || c.mode < 0 || c.mode > 1 ||
             !valid_text(c.script, kMaxAsmSource)) return {};
         if (c.kind == 3) {
             std::string name = module_utf8(c.pointer.module);
             if (name.empty() || !valid_text(name, kMaxTrainerMetadata) || name.find_first_of("\r\n") != name.npos ||
                 c.pointer.offsets.empty() || c.pointer.offsets.size() > 16) return {};
         }
+        if (c.kind == 4 &&
+            (c.script.empty() || c.aob[0] == '\0' || std::string_view(c.aob).find_first_of("\r\n") != std::string_view::npos))
+            return {};   // a raw detour must carry both code and a location pattern
     }
     std::string o = "HEXFORGE1\n";
     o += "#TITLE=" + sanitize(doc.title) + "\n";
@@ -467,6 +470,11 @@ std::string serialize_trainer(const TrainerDoc& doc) {
             char root[32];
             snprintf(root, sizeof(root), "%llX", (unsigned long long)c.pointer.module_offset);
             o += '|' + esc_script(module_utf8(c.pointer.module)) + '|' + root + '|' + pointer_offsets(c.pointer);
+        } else if (c.kind == 4) {
+            // Field 12 = advanced flag (1/0), field 13 = module name (may be empty).
+            o += '|';
+            o += c.advanced ? '1' : '0';
+            o += '|' + esc_script(std::string(c.module));
         }
         o += '\n';
         if (o.size() > kMaxTrainerText) return {};
@@ -586,7 +594,7 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 !parse_uint64(f[1], 16, address) || address > UINTPTR_MAX ||
                 !number(2, 0, 5, c.type) || !number(4, 0, 1, freeze) || !number(5, 0, 255, c.hotkey) ||
                 !number(6, 0, 1, c.mode, true) || !number(8, 0, 2, c.freezeMode, true) ||
-                !number(9, 0, 3, c.kind, true)) return fail("invalid, overflowing or overlong field");
+                !number(9, 0, 4, c.kind, true)) return fail("invalid, overflowing or overlong field");
             c.addr = (uintptr_t)address;
             c.freeze = freeze != 0;
             if (nf >= 12) c.script = unesc_script(std::string(f[11]));
@@ -596,6 +604,15 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 if (nf != 15 || !parse_pointer(std::string(f[12]), std::string(f[13]), std::string(f[14]), c.pointer))
                     return fail("invalid pointer path");
                 c.addr = 0;
+            } else if (c.kind == 4) {
+                // field 12 = advanced flag, field 13 = module. A missing flag means
+                // "not acknowledged", which is the safe default.
+                if (nf < 13) return fail("raw detour is missing its acknowledgement flag");
+                int adv = 0;
+                if (!f[12].empty() && !number(12, 0, 1, adv)) return fail("invalid raw detour acknowledgement");
+                c.advanced = adv != 0;
+                if (nf >= 14 && !copy(c.module, 13)) return fail("invalid raw detour module");
+                c.freeze = false;
             } else {
                 for (size_t i = 12; i < nf; ++i) if (!f[i].empty()) return fail("pointer fields on a non-pointer cheat");
             }

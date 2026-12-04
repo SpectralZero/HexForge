@@ -3202,3 +3202,87 @@ existing `asm_enable` E9-leaf path is unaffected and still green.
 
 Admission 432/0; data 2296/0 (x2); engine 631/0; controller 402/0; ui-stack PASS;
 code-write probe PASS; full Debug build clean.
+
+---
+
+## C.53 Design B: Advanced trust-the-author raw detour (kind 4)
+
+This is the second, explicitly **unproven** path. Design A stays the certified core;
+Design B is what makes a real trainer on non-leaf game code possible, and it is
+labelled as such everywhere.
+
+### Model (`tool/trainer.hpp`)
+
+`Cheat` gains:
+- `kind == 4` ("raw detour").
+- `char module[64]` — module to scan for the location pattern (empty = whole
+  process, executable only).
+- `bool advanced` — the author's explicit acknowledgement. Never inferred.
+
+`apply_patch_cheat(kind 4, enable=true)`:
+1. refuses unless `advanced` is set ("raw detour requires the explicit
+   advanced/unproven acknowledgement");
+2. refuses if undo is pending or the target is not attached;
+3. requires both a location pattern and code;
+4. parses the pattern, optionally restricts the scan to `module`'s range, and
+   resolves it with the new `Target::pattern_find` (unique match required — an
+   ambiguous pattern is refused, never guessed);
+5. calls `replace_instructions(..., advanced=true)`: whole-instruction Zydis
+   boundaries, thread-stopped write (`write_code`), read-back, exact byte undo;
+6. stores the `ReplaceResult` in `rtReplace` for `Disable`, which calls
+   `revert_replacement`.
+
+`kind == 1` (AOB NOP) is unchanged — still refused.
+
+### Persistence (`tool/trainer.cpp`)
+
+Kind 4 serialises as the normal 12 fields plus two extra: field 13 = advanced flag
+(`1`/`0`), field 14 = module. A row that is missing the flag reloads as
+**unacknowledged** (safe default). Serialisation refuses a kind-4 row with no code,
+no pattern, or a pattern containing a newline. `parse_trainer` accepts kind 4 and
+`is_code_cheat` includes it, so the whole "code cheat" machinery (RESERVED checks,
+`code_cheat_owns_memory`, recovery-pending handling, `armed_code_patches`) applies.
+
+### Runner (`tool/trainer_runner.cpp`)
+
+The existing `is_code_cheat` loop calls `apply_patch_cheat`, so an exported trainer
+resolves the AOB with `pattern_find` on the fresh process and applies the raw
+detour through the same engine; a refused cheat un-ticks itself. The value column
+shows "author code" for kind 4.
+
+### UI (`tool/app.cpp`)
+
+- Trainer toolbar: **Add raw detour** (defaults to NOT acknowledged).
+- The cheat editor's `i` popup, for kind 4, shows a red "Unproven / author's
+  responsibility" banner, the location-pattern and module fields, a code box, and
+  the acknowledgement checkbox. Enable is refused until it is ticked.
+
+### Boundary kept
+
+- Certified operations still go through Design A / the leaf grammar.
+- Kind 4 never claims certification; it requires an explicit checkbox and is
+  labelled unproven in the trainer, the editor, and appendix.
+
+### Tests (data suite 2296 -> 2310)
+
+Serialisation:
+```
+data: a raw detour serialises and reloads with code, pattern, module and acknowledgement
+data: an unacknowledged raw detour reloads as unacknowledged
+data: a raw detour with no code cannot be serialised
+data: a raw detour with no location pattern cannot be serialised
+```
+Engine (sealed fixture):
+```
+raw detour: resolves the AOB to the site and records exact undo
+raw detour: the site now holds a detour jump
+raw detour: Disable reverts the replacement and clears ownership
+raw detour: Disable restores the exact original bytes
+raw detour: without the acknowledgement it refuses to inject
+raw detour: an ambiguous pattern is refused
+```
+
+### Gates
+
+Admission 432/0; data 2310/0 (x2); engine 631/0; controller 402/0; ui-stack PASS;
+code-write probe PASS; full Debug build clean.

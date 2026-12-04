@@ -660,6 +660,7 @@ static void draw(Runner& r) {
                     ImGui::TableSetColumnIndex(3);
                     ImGui::SetNextItemWidth(-1);
                     if (c.kind == 2) ImGui::TextDisabled("script");
+                    else if (c.kind == 4) ImGui::TextDisabled("author code");
                     else ImGui::InputText("##v", c.value, sizeof(c.value));
 
                     ImGui::TableSetColumnIndex(4);

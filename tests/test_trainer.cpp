@@ -171,6 +171,43 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
     check(hx::serialize_trainer(roundtrip).empty(), "data: oversized script cannot be serialized as a shorter prefix");
     roundtrip.cheats[0].script = "valid";
 
+    // Kind 4 (raw detour): code + location pattern + acknowledgement + module
+    // survive a save/load round trip, and a row missing its acknowledgement flag
+    // defaults to NOT acknowledged.
+    {
+        hx::TrainerDoc raw;
+        raw.title = "raw"; raw.target = "re3.exe";
+        hx::Cheat detour;
+        detour.kind = 4;
+        detour.advanced = true;
+        strcpy_s(detour.label, "infinite ammo");
+        strcpy_s(detour.aob, "89 41 20 48 8B 7C 24 40");
+        strcpy_s(detour.module, "re3.exe");
+        detour.script = "mov dword ptr [rcx+0x20], 999";
+        raw.cheats.push_back(detour);
+        auto rawText = hx::serialize_trainer(raw);
+        check(!rawText.empty() && hx::parse_trainer(rawText, parsed) && parsed.cheats.size() == 1 &&
+              parsed.cheats[0].kind == 4 && parsed.cheats[0].advanced &&
+              std::string(parsed.cheats[0].aob) == "89 41 20 48 8B 7C 24 40" &&
+              std::string(parsed.cheats[0].module) == "re3.exe" &&
+              parsed.cheats[0].script == "mov dword ptr [rcx+0x20], 999" && !parsed.cheats[0].freeze,
+              "data: a raw detour serialises and reloads with code, pattern, module and acknowledgement");
+
+        // Without the acknowledgement the row must reload as unacknowledged.
+        raw.cheats[0].advanced = false;
+        auto unackText = hx::serialize_trainer(raw);
+        check(hx::parse_trainer(unackText, parsed) && parsed.cheats.size() == 1 && !parsed.cheats[0].advanced,
+              "data: an unacknowledged raw detour reloads as unacknowledged");
+
+        // A raw detour with no code or no pattern is refused outright.
+        raw.cheats[0].advanced = true;
+        raw.cheats[0].script.clear();
+        check(hx::serialize_trainer(raw).empty(), "data: a raw detour with no code cannot be serialised");
+        raw.cheats[0].script = "mov eax, 1";
+        raw.cheats[0].aob[0] = '\0';
+        check(hx::serialize_trainer(raw).empty(), "data: a raw detour with no location pattern cannot be serialised");
+    }
+
     hx::TrainerDoc wideRow;
     hx::Cheat pointer;
     pointer.kind = 3;

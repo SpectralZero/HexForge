@@ -355,6 +355,17 @@ public:
                                const std::vector<bool>& mask,
                                size_t cap = 2, bool executable_only = true,
                                std::atomic<bool>* cancel = nullptr) const;
+
+    // Find a single pattern match, optionally restricted to [lo, hi) (a module
+    // range; 0,0 = whole address space). Returns the unique match address, or 0.
+    // `countOut` receives up to `cap` matches so a caller can distinguish "none"
+    // from "ambiguous" instead of guessing. Read-only; never reserves a debugger.
+    uintptr_t pattern_find(const std::vector<uint8_t>& pattern,
+                           const std::vector<bool>& mask,
+                           uintptr_t lo = 0, uintptr_t hi = 0,
+                           size_t cap = 2, bool executable_only = true,
+                           size_t* countOut = nullptr,
+                           std::atomic<bool>* cancel = nullptr) const;
     // Text search: find occurrences of an ASCII or UTF-16LE string.
     size_t string_scan(const std::string& needle, bool utf16, bool writable_only,
                        std::atomic<bool>* cancel = nullptr,

@@ -3157,6 +3157,64 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   "jump: the rel32 limit is inclusive and one past it switches to absolute");
         }
     }
+    // Kind 4 raw detour end to end on the sealed fixture: resolve the site by AOB,
+    // apply the author's code through the thread-stopped replace engine, undo it.
+    {
+        Fixture f(true);
+        check(f.attach(error), "raw detour: sealed fixture attaches");
+        hx::Cheat cheat;
+        cheat.kind = 4;
+        cheat.advanced = true;
+        strcpy_s(cheat.label, "raw");
+        // The sealed leaf is B8 01 00 00 00 C3, uniquely inside executable memory.
+        strcpy_s(cheat.aob, "B8 01 00 00 00 C3");
+        strcpy_s(cheat.module, "sealed.exe");
+        cheat.script = "mov eax, 9";
+        const bool applied = hx::apply_patch_cheat(f.target, cheat, true, &error);
+        check(applied, "raw detour: acknowledges and applies: " + error);
+        check(cheat.rtApplied && cheat.rtReplace.ok && cheat.rtAddr == kBase + kSealedFunction,
+              "raw detour: resolves the AOB to the site and records exact undo: " + error);
+        if (cheat.rtApplied) {
+            std::array<uint8_t, 6> entry{};
+            check(f.target.read(kBase + kSealedFunction, entry.data(), entry.size()) && entry[0] == 0xE9,
+                  "raw detour: the site now holds a detour jump");
+            check(hx::apply_patch_cheat(f.target, cheat, false, &error) && !cheat.rtApplied &&
+                      !hx::code_cheat_owns_memory(cheat),
+                  "raw detour: Disable reverts the replacement and clears ownership: " + error);
+            std::array<uint8_t, 6> back{};
+            check(f.target.read(kBase + kSealedFunction, back.data(), back.size()) &&
+                      back == std::array<uint8_t, 6>{0xB8, 1, 0, 0, 0, 0xC3},
+                  "raw detour: Disable restores the exact original bytes");
+        }
+
+        // The acknowledgement is mandatory: no apply without it.
+        hx::Cheat unack;
+        unack.kind = 4;
+        unack.advanced = false;
+        strcpy_s(unack.aob, "B8 01 00 00 00 C3");
+        unack.script = "mov eax, 9";
+        check(!hx::apply_patch_cheat(f.target, unack, true, &error) && !unack.rtApplied &&
+                  error.find("advanced") != std::string::npos,
+              "raw detour: without the acknowledgement it refuses to inject: " + error);
+    }
+    {
+        // A pattern that is not unique must be refused, not applied to a guess.
+        Fixture f(true);
+        check(f.attach(error), "raw detour ambiguous: fixture attaches");
+        error.clear();
+        // Plant a second identical leaf so the pattern genuinely matches twice.
+        const uint8_t leaf[6] = {0xB8, 1, 0, 0, 0, 0xC3};
+        check(f.fake->put(kBase + 0x1030, leaf, sizeof(leaf), 0),
+              "raw detour ambiguous: planted a duplicate leaf");
+        hx::Cheat cheat;
+        cheat.kind = 4;
+        cheat.advanced = true;
+        strcpy_s(cheat.aob, "B8 01 00 00 00 C3");
+        cheat.script = "mov eax, 9";
+        check(!hx::apply_patch_cheat(f.target, cheat, true, &error) && !cheat.rtApplied &&
+                  error.find("not unique") != std::string::npos,
+              "raw detour: an ambiguous pattern is refused: " + error);
+    }
     // Code effect analysis and the replace-instruction safety policy.
     {
         using hx::analyze_code;

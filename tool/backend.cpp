@@ -3029,6 +3029,61 @@ size_t Target::pattern_match_count(const std::vector<uint8_t>& pattern,
     return found < cap ? found : cap;
 }
 
+uintptr_t Target::pattern_find(const std::vector<uint8_t>& pattern,
+                               const std::vector<bool>& mask,
+                               uintptr_t lo, uintptr_t hi,
+                               size_t cap, bool executable_only,
+                               size_t* countOut, std::atomic<bool>* cancel) const {
+    if (countOut) *countOut = 0;
+    auto s = session_lease();
+    if (!s || pattern.empty() || pattern.size() != mask.size() || cap == 0) return 0;
+
+    auto all = regions_unlocked(*s);
+    std::vector<RegionEntry> regs;
+    regs.reserve(all.size());
+    for (const auto& r : all) {
+        if (!is_readable(r.protect)) continue;
+        if (executable_only && !is_executable(r.protect)) continue;
+        if (hi > lo && (r.base >= hi || (r.size && lo >= r.base + r.size))) continue;
+        regs.push_back(r);
+    }
+    if (regs.empty()) return 0;
+
+    std::vector<uintptr_t> hits;
+    std::vector<ScanValue> dummy;
+    const size_t plen = pattern.size();
+    std::atomic<size_t> total{0};
+    (void)run_parallel(*s, regs, /*writable_only=*/false, plen - 1, cap, cancel, nullptr,
+        [&pattern, &mask, plen, cap, &total](const uint8_t* buf, size_t len, uintptr_t base, LocalOut& out) {
+            if (len < plen) return;
+            size_t firstFixed = plen;
+            for (size_t k = 0; k < plen; ++k) if (mask[k]) { firstFixed = k; break; }
+            auto at = [&](size_t s0) {
+                for (size_t k = 0; k < plen; ++k)
+                    if (mask[k] && buf[s0 + k] != pattern[k]) return false;
+                return true;
+            };
+            if (firstFixed == plen) return;   // all-wildcard cannot identify an address
+            const uint8_t needle = pattern[firstFixed];
+            size_t from = firstFixed;
+            while (from < len && total.load() < cap) {
+                const uint8_t* f = (const uint8_t*)std::memchr(buf + from, needle, len - from);
+                if (!f) break;
+                size_t j = (size_t)(f - buf);
+                size_t start = j - firstFixed;
+                if (j >= firstFixed && start + plen <= len && at(start)) {
+                    out.a.push_back(base + start);
+                    out.v.push_back(ScanValue{});
+                    total.fetch_add(1);
+                }
+                from = j + 1;
+            }
+        }, hits, dummy);
+
+    if (countOut) *countOut = total.load();
+    return hits.empty() ? 0 : hits.front();
+}
+
 std::vector<Target::ExportEntry> Target::module_exports(uintptr_t base) const {
     auto s = session_lease();
     std::vector<ExportEntry> out;

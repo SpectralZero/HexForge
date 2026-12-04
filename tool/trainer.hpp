@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,12 +51,14 @@ struct Cheat {
     int hotkey = 0;          // VK code (0 = none)
     int mode = 0;            // 0 = toggle freeze, 1 = set once
     int freezeMode = 0;      // 0 = locked, 1 = no less than (floor), 2 = no more than (cap)
-    int kind = 0;            // 0 = value, 1 = AOB NOP, 2 = script, 3 = pointer-chain value
+    int kind = 0;            // 0 = value, 1 = AOB NOP, 2 = script, 3 = pointer-chain value, 4 = raw detour
     char label[48] = "value";
     char value[32] = "0";    // kind 0: value; kind 1: number of bytes to NOP
     char note[128] = "";     // optional "!" tip shown in the trainer (e.g. game caps)
-    char aob[192] = "";      // kind 1: byte pattern to locate the instruction
-    std::string script;      // kind 2: the [ENABLE] auto-assembler script
+    char aob[192] = "";      // kind 1: byte pattern to locate the instruction; kind 4: pattern for the site
+    char module[64] = "";    // kind 4: module to scan for `aob` (empty = whole process, executable only)
+    std::string script;      // kind 2: the [ENABLE] auto-assembler script; kind 4: raw assembly body
+    bool advanced = false;   // kind 4: the author explicitly accepted unproven injection
     PtrChain pointer;        // kind 3: module-relative root and signed dereference offsets
 
     // transient runtime state for code patches (never serialized)
@@ -67,14 +70,16 @@ struct Cheat {
     uint8_t rtOrig[16] = {};
     int rtOrigLen = 0;
     ActiveScript rtScript;   // kind 2: what to undo
+    ReplaceResult rtReplace; // kind 4: what to undo (thread-stopped detour)
     std::string rtError;     // transient resolution/write failure, never serialized
 };
 
-inline bool is_code_cheat(const Cheat& c) { return c.kind == 1 || c.kind == 2; }
+inline bool is_code_cheat(const Cheat& c) { return c.kind == 1 || c.kind == 2 || c.kind == 4; }
 inline bool is_value_cheat(const Cheat& c) { return c.kind == 0 || c.kind == 3; }
 inline bool code_cheat_owns_memory(const Cheat& c) {
     return is_code_cheat(c) && (c.rtApplied || c.rtRecoveryPending ||
-           (c.kind == 2 && (!c.rtScript.restore.empty() || !c.rtScript.allocs.empty())));
+           (c.kind == 2 && (!c.rtScript.restore.empty() || !c.rtScript.allocs.empty())) ||
+           (c.kind == 4 && c.rtReplace.ok));
 }
 
 std::string format_pointer_chain(const PtrChain& chain);
@@ -236,6 +241,67 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
                 return false;
             }
             c.rtScript = ActiveScript{};
+            c.rtApplied = false;
+            c.rtRecoveryPending = false;
+        }
+        return true;
+    }
+
+    // ── kind 4: raw detour (unproven injection, author's responsibility) ──
+    // Resolves the AOB to a unique site, then replaces the whole instructions at
+    // that site with the user's assembly through the thread-stopped replace_engine
+    // (Zydis boundaries, read-back, exact byte undo). The leaf-function admission
+    // does NOT apply here by definition: the author accepted that the injected
+    // logic cannot be proven safe. `advanced` must be set to enable.
+    if (c.kind == 4) {
+        if (enable) {
+            if (!c.advanced) return fail("raw detour requires the explicit advanced/unproven acknowledgement");
+            if (c.rtRecoveryPending) return fail("raw detour undo is pending; Disable it before enabling again");
+            if (c.rtReplace.ok) return true;   // already applied
+            if (!t.attached()) return fail("attach to the target before enabling a raw detour");
+            if (c.script.empty()) return fail("this raw detour has no code");
+            if (c.aob[0] == '\0') return fail("this raw detour has no location pattern");
+
+            std::vector<uint8_t> pattern;
+            std::vector<bool> mask;
+            if (!parse_aob(c.aob, pattern, mask))
+                return fail("the location pattern is not valid hex with optional ?? wildcards");
+
+            uintptr_t lo = 0, hi = 0;
+            if (c.module[0] != '\0') {
+                std::wstring want;
+                for (const char* p = c.module; *p; ++p) want.push_back((wchar_t)(unsigned char)*p);
+                for (wchar_t& ch : want) ch = (wchar_t)towlower(ch);
+                const auto modules = t.modules();
+                for (const auto& m : modules) {
+                    std::wstring name = m.name;
+                    for (wchar_t& ch : name) ch = (wchar_t)towlower(ch);
+                    if (name == want) { lo = m.base; hi = m.base + m.size; break; }
+                }
+                if (!hi) return fail("the module named for this detour is not loaded");
+            }
+            size_t matches = 0;
+            const uintptr_t site = t.pattern_find(pattern, mask, lo, hi, 2, true, &matches);
+            if (matches == 0) return fail("the location pattern was not found (retry after the game is fully loaded)");
+            if (matches > 1 || !site) return fail("the location pattern is not unique; add more bytes to it");
+
+            ReplaceResult rep = replace_instructions(t, site, c.script, /*advanced=*/true);
+            if (!rep.ok) { if (err) *err = rep.error; return false; }
+            c.rtReplace = std::move(rep);
+            c.rtAddr = site;
+            c.rtApplied = true;
+            c.rtRecoveryPending = false;
+            return true;
+        }
+        if (c.rtReplace.ok) {
+            std::string why;
+            if (!revert_replacement(t, c.rtReplace, &why)) {
+                c.rtRecoveryPending = true;
+                c.rtApplied = false;
+                if (err) *err = why;
+                return false;
+            }
+            c.rtReplace = ReplaceResult{};
             c.rtApplied = false;
             c.rtRecoveryPending = false;
         }
