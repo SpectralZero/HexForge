@@ -419,9 +419,27 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
                 if (!hi) return fail("the module named for this detour is not loaded");
             }
             size_t matches = 0;
-            const uintptr_t site = t.pattern_find(pattern, mask, lo, hi, 2, true, &matches);
-            if (matches == 0) return fail("the location pattern was not found (retry after the game is fully loaded)");
-            if (matches > 1 || !site) return fail("the location pattern is not unique; add more bytes to it");
+            uintptr_t site = 0;
+            // Cache: the runner re-evaluates a not-yet-applied cheat every tick, and
+            // a full AOB scan each time is what made the trainer window hitch. If we
+            // already resolved this site in THIS session and the bytes are still
+            // there, reuse it and skip the scan. A mismatch falls through to a fresh
+            // scan (the game may have reloaded), so this never uses a stale address.
+            const uint64_t liveSession = t.pin_session().identity();
+            if (c.rtAddr && c.rtSessionID == liveSession) {
+                std::vector<uint8_t> have(pattern.size());
+                if (t.read(c.rtAddr, have.data(), have.size())) {
+                    bool same = true;
+                    for (size_t k = 0; k < pattern.size(); ++k)
+                        if (mask[k] && have[k] != pattern[k]) { same = false; break; }
+                    if (same) site = c.rtAddr;
+                }
+            }
+            if (!site) {
+                site = t.pattern_find(pattern, mask, lo, hi, 2, true, &matches);
+                if (matches == 0) return fail("the location pattern was not found (retry after the game is fully loaded)");
+                if (matches > 1 || !site) return fail("the location pattern is not unique; add more bytes to it");
+            }
 
             // Dynamic values: `alloc(NAME, SIZE)` declares a variable the trainer's
             // Value/Apply writes. Allocate each in the target, substitute its address
@@ -462,6 +480,8 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
                 t.write(v.addr, &seed, sizeof(seed));
             }
             c.rtAddr = site;
+            c.rtSessionID = liveSession;   // cache key for skipping the rescan
+            c.rtPid = t.pin_session().pid();
             c.rtApplied = true;
             c.rtRecoveryPending = false;
             return true;

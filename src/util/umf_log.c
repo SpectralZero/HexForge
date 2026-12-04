@@ -144,13 +144,29 @@ void umf_log_init(const wchar_t* log_dir) {
     QueryPerformanceFrequency(&g_log_freq);
     QueryPerformanceCounter(&g_log_start_time);
 
-    /* Build log file path: <log_dir>\umf.log */
+    /* Build log file path: <log_dir>\umf.log, or next to THIS module when no
+     * directory is given. The old default was the literal relative "umf.log",
+     * which resolves to the host process's current working directory — for an
+     * injected runtime that is the game's install/launch directory, so the log
+     * appeared nowhere the operator expected. Resolving against the DLL's own
+     * directory makes it findable next to umf_runtime.dll. */
     wchar_t path[MAX_PATH];
     if (log_dir) {
         CreateDirectoryW(log_dir, NULL);
         _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\umf.log", log_dir);
     } else {
-        _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"umf.log");
+        wchar_t module[MAX_PATH] = L"";
+        HMODULE self = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)&umf_log_init, &self) &&
+            self && GetModuleFileNameW(self, module, MAX_PATH)) {
+            wchar_t* slash = wcsrchr(module, L'\\');
+            if (slash) *slash = L'\0';
+            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\umf.log", module);
+        } else {
+            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"umf.log");
+        }
     }
     _snwprintf_s(g_log_path, _countof(g_log_path), _TRUNCATE, L"%s", path);
 

@@ -3629,3 +3629,70 @@ The overlay's model, IPC, auto-hook and auto-arm are wired and unit-tested; prov
 it draws over a live D3D11 target and that a click toggles a cheat needs the target
 running with the runtime injected. `umf.scan()` is testable in-process (done); using
 it against a real game is the same live session.
+
+---
+
+## C.60 Overlay diagnostics: log path bug, probe-window bug, first-Present logging
+
+### Why you could not find umf.log
+
+`umf_log_init(NULL)` used the literal relative path `"umf.log"`, which resolves to
+the **host process's current working directory**. For an injected runtime that is
+the game's install/launch directory, not the DLL's folder, so the log landed
+somewhere unexpected. Fixed: with no explicit directory, the path is now resolved
+against the directory of the module that called `umf_log_init` (i.e. next to
+`umf_runtime.dll`). With an explicit directory it is unchanged.
+
+**Where to look:** next to `umf_runtime.dll`, in the same folder as the injected
+copy. Studio injects from the build output, so on this machine that is
+`build\Debug\umf.log`.
+
+### Why the overlay likely never armed
+
+The throwaway probe device used `GetDesktopWindow()` as the swapchain output.
+DXGI commonly rejects the desktop window as a swapchain target
+(`DXGI_ERROR_INVALID_CALL`), which made `D3D11CreateDeviceAndSwapChain` fail, so
+`umf_overlay_dx11_auto_init` returned false and the overlay was never armed — while
+Studio still logged "overlay: connected" (that message is Studio's IPC connection,
+not the runtime's hook). Fixed: a small hidden window of our own is created and
+used as the probe output. The probe failure log now includes the HRESULT.
+
+### Does it need a hotkey?
+
+No. The overlay draws every frame once (a) it is armed and (b) the row list is
+enabled with rows. Studio arms/pushes automatically on connect, so it should appear
+with no keypress. The only gating is `umf_overlay_model_enabled()` being true
+(set by `overlayEnd`, which Studio calls on every push).
+
+### New diagnostics in the log
+
+- `Overlay: first Present reached the hook` — proves the vtable hook fired at all.
+- `Overlay: D3D11 swapchain captured; drawing enabled` — init succeeded.
+- `Overlay: Present hook fired but the swapchain is not D3D11 (likely a DirectX 12
+  target)` — the important one for RE3.
+
+### About DX12 (the honest answer)
+
+`IDXGISwapChain::Present` is method **index 8** in the vtable for every
+`IDXGISwapChain` version (1/2/3/4 append methods after it), and a DX12 swapchain is
+still a DXGI swapchain in `dxgi.dll` with that same vtable. So the existing index-8
+hook *does* intercept a DX12 Present. What differs is that the swapchain's device is
+**D3D12, not D3D11**, so `GetDevice(ID3D11Device)` fails and the new log line above
+will say so. A true DX12 overlay therefore needs a D3D12 command-list/backbuffer
+render path, not a different hook index. That is a real, separate implementation; the
+diagnostic line is what will confirm whether this is the RE3 situation before writing
+it.
+
+### Polish
+
+- **pattern_find caching:** a not-yet-applied raw detour now caches its resolved site
+  per session (`rtAddr` + `rtSessionID`); the runner verifies the cached bytes and
+  skips the full scan, so a failing/retrying cheat no longer re-scans the module every
+  tick. A byte mismatch falls back to a fresh scan, so it never trusts a stale address.
+- **Terminology:** all remaining display-only "game" strings in help/tooltips moved to
+  "target" (only sample module names like `game.exe` remain, which are intentional).
+
+### Gates
+
+Admission 432/0, data 2363/0, engine 635/0, controller 402/0, ui-stack PASS, full
+Debug build clean.

@@ -83,10 +83,16 @@ static LRESULT CALLBACK hk_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 /* ── Present hook ── */
 static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
                                             UINT flags) {
+    static LONG presentCount = 0;
+    if (InterlockedIncrement(&presentCount) == 1)
+        UMF_INFO("Overlay: first Present reached the hook");
     if (!g_ready && !g_in_frame) {
         g_in_frame = true;   /* guard against re-entrancy during init */
         g_swapchain = sc;
 
+        /* Capture the real swapchain's device. If this fails the swapchain is not
+         * D3D11 (e.g. a D3D12 game); the hook stays armed so a D3D11 swapchain in
+         * the same process could still be caught, but nothing draws here. */
         if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&g_device))
             && g_device) {
             g_device->GetImmediateContext(&g_context);
@@ -110,6 +116,10 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
             }
             ImGui_ImplDX11_Init(g_device, g_context);
             g_ready = true;
+            UMF_INFO("Overlay: D3D11 swapchain captured; drawing enabled");
+        } else {
+            UMF_WARN("Overlay: Present hook fired but the swapchain is not D3D11 "
+                     "(likely a DirectX 12 target); overlay cannot draw here");
         }
         g_in_frame = false;
     }
@@ -231,11 +241,31 @@ static void draw_overlay_model() {
 bool umf_overlay_dx11_auto_init() {
     if (g_active) return true;
 
+    /* A real (but hidden) window, not GetDesktopWindow(). DXGI commonly rejects
+     * the desktop window as a swapchain output with DXGI_ERROR_INVALID_CALL, which
+     * made the probe device fail and the overlay never arm. A tiny hidden window
+     * of our own is the reliable target for the throwaway swapchain. */
+    static HWND probe = nullptr;
+    if (!probe) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"UmfOverlayProbe";
+        RegisterClassExW(&wc);   // idempotent enough; ignore ERROR_CLASS_ALREADY_EXISTS
+        probe = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+    }
+    if (!probe) {
+        UMF_ERROR("Overlay: could not create the probe window (%lu)", GetLastError());
+        return false;
+    }
+
     DXGI_SWAP_CHAIN_DESC desc{};
     desc.BufferCount = 1;
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.OutputWindow = GetDesktopWindow();   /* never presented to */
+    desc.OutputWindow = probe;
     desc.SampleDesc.Count = 1;
     desc.Windowed = TRUE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
@@ -254,7 +284,7 @@ bool umf_overlay_dx11_auto_init() {
         if (SUCCEEDED(hr)) break;
     }
     if (FAILED(hr) || !swap) {
-        UMF_ERROR("Overlay: could not create the probe device for the Present vtable");
+        UMF_ERROR("Overlay: could not create the probe device for the Present vtable (hr=0x%08lX)", (unsigned long)hr);
         return false;
     }
 

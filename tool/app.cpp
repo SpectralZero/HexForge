@@ -1302,7 +1302,7 @@ static void drawScanner(App& app) {
         app.scanStatus = std::to_string(app.scanResultCount.load()) +
                          (app.scanResultCancelled.load() ? " matches (cancelled)" : " matches");
         if (app.target.scan_truncated())
-            app.scanStatus += " (CAPPED: this game is too large for a complete unknown scan - "
+            app.scanStatus += " (CAPPED: this target is too large for a complete unknown scan - "
                               "use a typed value scan instead)";
     }
 
@@ -1312,7 +1312,7 @@ static void drawScanner(App& app) {
             "were never recorded. Narrowing it can miss the real value. Reset and use a typed "
             "(exact) First Scan, or attach to a smaller target.");
 
-    ImGui::TextDisabled("1) type + number -> First Scan.  2) change it in-game -> pick increased/decreased -> Next Scan.  3) repeat. Right-click a result for options.");
+    ImGui::TextDisabled("1) type + number -> First Scan.  2) change it in the target -> pick increased/decreased -> Next Scan.  3) repeat. Right-click a result for options.");
     ImGui::Separator();
 
     const char* kinds[] = { "Value", "AOB pattern", "Text string" };
@@ -1395,7 +1395,7 @@ static void drawScanner(App& app) {
         ImGui::SameLine();
         if (ImGui::Button("Reset##aob")) { app.target.clear_scan(); app.scanStatus = "cleared"; }
         if (!attached || scanning) ImGui::EndDisabled();
-        ImGui::TextDisabled("Finds a byte signature. Survives game restarts/updates better than a raw address; great for Lua AOB cheats.");
+        ImGui::TextDisabled("Finds a byte signature. Survives target restarts/updates better than a raw address; great for Lua AOB cheats.");
     } else {
         // ── text / string scan ──
         ImGui::SetNextItemWidth(-200);
@@ -1441,7 +1441,7 @@ static void drawScanner(App& app) {
                        std::to_string(failures) + " failed" + (failures ? " - " + error : ""));
     }
     if (!attached || noResults) ImGui::EndDisabled();
-    ImGui::TextDisabled("Writes go straight into the game (no trainer needed): a row's [Set] pokes the 'new value' into that one address; right-click -> Edit value to type a value; [Apply to all] writes every result.");
+    ImGui::TextDisabled("Writes go straight into the target (no trainer needed): a row's [Set] pokes the 'new value' into that one address; right-click -> Edit value to type a value; [Apply to all] writes every result.");
 
     ImGui::BeginChild("results", ImVec2(0, 0), true);
     // Paging: a scan can return millions of hits. Showing only the first 500
@@ -2863,7 +2863,7 @@ static void drawAutoAsm(App& app) {
     const ImVec4 accent = accent_color(app.accent);
 
     ImGui::TextWrapped(
-        "Allocate a code cave, redirect game code into it, run your own instructions, then jump "
+        "Allocate a code cave, redirect target code into it, run your own instructions, then jump "
         "back. This is how real trainers make \"all weapons\" / \"unlimited\" cheats: they change "
         "the code, not one value. Disable restores the original bytes and frees the cave.");
     if (!attached)
@@ -3155,7 +3155,7 @@ static void drawAutoAsm(App& app) {
             "pushad / popad   save and restore everything a cave can clobber (rax, rcx, rdx,\n"
             "                 r8-r11, flags, xmm0-5). Wrap your cave logic in them whenever it\n"
             "                 does more than one simple store - otherwise you may corrupt a\n"
-            "                 register the game still needs.\n"
+            "                 register the target still needs.\n"
             "\n"
             "Instructions: mov, lea, add, sub, and, or, xor, cmp, test, inc, dec, neg, not,\n"
             "shl/shr/sar/rol/ror (by imm or cl), imul (1/2/3 operand), mul, div, idiv, cmovcc,\n"
@@ -4345,7 +4345,7 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
           "umf.write_i32(addr, 999)\n"
           "umf.log(\"wrote 999, now = \" .. tostring(umf.read_i32(addr)))\n" },
         { "AOB scan -> patch (all-weapon ammo)",
-          "-- Get a REAL pattern first: Find Writes -> fire in game -> 'Make AOB'\n"
+          "-- Get a REAL pattern first: Find Writes -> fire in the target -> 'Make AOB'\n"
           "-- (that fills this in automatically). The pattern below is only a demo.\n"
           "local hit = umf.aob(\"29 41 ?? 48 8B\")   -- replace with your signature\n"
           "if hit then umf.nop(hit, 3); umf.log(string.format('patched @ %X', hit))\n"
@@ -4373,7 +4373,7 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
           "\n"
           "-- len MUST cover WHOLE instructions and be >= 5 (the jmp needs 5 bytes).\n"
           "-- Read the real length off the Disasm tab. Too small and you split an\n"
-          "-- instruction - the game will crash. (The Auto Asm tab does this for you.)\n"
+          "-- instruction - the target will crash. (The Auto Asm tab does this for you.)\n"
           "local len = 8\n"
           "\n"
           "local orig = umf.read_bytes(site, len)   -- the REAL bytes, no retyping\n"
@@ -4777,7 +4777,7 @@ static void drawWizard(App& app) {
     if (app.wizStep >= 1) {
         ImGui::Separator();
         ImGui::Text("Step 2  -  Find the starting value");
-        ImGui::TextWrapped("Look at your %s in the game. Type that number below and click 'Find it'. "
+        ImGui::TextWrapped("Look at your %s in the target. Type that number below and click 'Find it'. "
                            "If it has no visible number, click \"I don't know\".", app.wizName);
         ImGui::SetNextItemWidth(160);
         ImGui::InputText("current value", app.wizValue, sizeof(app.wizValue));
@@ -4802,7 +4802,7 @@ static void drawWizard(App& app) {
     if (app.wizStep >= 2) {
         ImGui::Separator();
         ImGui::Text("Step 3  -  Narrow it down");
-        ImGui::TextWrapped("Change your %s in the game (take damage, spend money, fire a shot), then tell me what happened. "
+        ImGui::TextWrapped("Change your %s in the target (take damage, spend money, fire a shot), then tell me what happened. "
                            "Repeat until only a few addresses remain.", app.wizName);
         if (scanning) ImGui::BeginDisabled();
         if (ImGui::Button("It went DOWN")) start_next_scan(app, 4);
@@ -4837,7 +4837,7 @@ static void drawWizard(App& app) {
         if (count == 0) {
             ImGui::TextDisabled("No matches. Start over above (pick a type, maybe float vs int32).");
         } else if (count > 40) {
-            ImGui::TextDisabled("%zu matches - change the value in-game again and press a button above to narrow.", count);
+            ImGui::TextDisabled("%zu matches - change the value in the target again and press a button above to narrow.", count);
         } else {
             ImGui::Separator();
             ImGui::Text("Step 4  -  Pick the right address and make the cheat");
@@ -5255,7 +5255,7 @@ static void drawTrainer(App& app) {
             if (ImGui::SmallButton(c.note[0] ? "i*" : "i")) ImGui::OpenPopup("note");
             if (ImGui::IsItemHovered() && c.note[0]) ImGui::SetTooltip("%s", c.note);
             if (ImGui::BeginPopup("note")) {
-                ImGui::TextDisabled("Tip shown in the trainer (e.g. game caps this at 60):");
+                ImGui::TextDisabled("Tip shown in the trainer (e.g. the target caps this at 60):");
                 ImGui::SetNextItemWidth(340);
                 ImGui::InputText("##note", c.note, sizeof(c.note));
                 if (c.kind == 2) {
@@ -5355,11 +5355,11 @@ static void drawHelp(App& app) {
     };
     ImGui::BeginChild("helpc", ImVec2(0, 0), true);
     item("TARGETS (left)", "Pick a process (search by name or PID). Attach = read/write its memory. Inject runtime = load the engine for hooks/overlay (not needed for scanning). Green [runtime] = already injected.");
-    item("Wizard", "Start here. A guided 4-step flow: choose Health/Money/Ammo/Speed/Other, enter the in-game number, change it and say up/down/same, then click 'Make cheat' to drop it straight into the Trainer. No scanner knowledge needed.");
+    item("Wizard", "Start here. A guided 4-step flow: choose Health/Money/Ammo/Speed/Other, enter the in-target number, change it and say up/down/same, then click 'Make cheat' to drop it straight into the Trainer. No scanner knowledge needed.");
     item("Scanner", "Find a value. Set type (int32 first; HP is often float; money often double), type the number, First Scan. Change it in-game, pick increased/decreased, Next Scan. Repeat to a few results. int32 and float scans use an AVX2 fast path when your CPU has it. Results are paged (500 per page) - use the page buttons to see them all. Right-click a result -> Add to Trainer / Watch / Hex / Disasm. 'First Scan (unknown)' when you don't know the number. Switch 'search' to AOB pattern (byte signature, survives updates) or Text string.");
     item("Trainer", "Saved value, AOB NOP, cave-script and pointer-chain cheats. Pointer cheats re-resolve the path before each write; if the path is broken, writes pause rather than reuse an old address. Toggle mode flips Freeze; Set once writes on the hotkey. Locked/floor/cap freezes and F1-F12 hotkeys work in-game. Save/Load preserves paths in .hexforge, and Export Trainer embeds them in a shareable executable that waits for the game.");
     item("Pointer Scan", "Search for module+offset paths to an address using the background scan, progress and Cancel. Save map, restart the game, Load map, then Revalidate. Green means the path currently reaches readable memory, not proof it is the right object; compare it to the value you found again. Choose a cheat type and click Add to Trainer to save a resolving path as a restart-tolerant value cheat.");
-    item("Find Writes", "Becomes the game's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly. KNOWN LIMITATION: this is the only feature that uses Windows hardware breakpoints; in the debug-detach window under heavy thread churn Windows can deliver a breakpoint exception after detach and terminate the target (STATUS_SINGLE_STEP). Documented Windows debug-API limitation (LLVM PR #115712, GDB windows-nat.c), not a HexForge defect; HexForge fails closed but the target can die. Measured 1/40 idle, 5/40 under contention. Opt-in only.");
+    item("Find Writes", "Becomes the target's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly. KNOWN LIMITATION: this is the only feature that uses Windows hardware breakpoints; in the debug-detach window under heavy thread churn Windows can deliver a breakpoint exception after detach and terminate the target (STATUS_SINGLE_STEP). Documented Windows debug-API limitation (LLVM PR #115712, GDB windows-nat.c), not a HexForge defect; HexForge fails closed but the target can die. Measured 1/40 idle, 5/40 under contention. Opt-in only.");
     item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch who writes, or 'Create code cave here' to build an Auto Asm script for that instruction.");
     item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the target (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the target's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it through a stopped/debugger barrier with entry and cave readback; 'Disable' restores original bytes and retains published caves until target exit. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
     item("Hex", "Raw bytes at an address. Pick a view size (256 B..4 KB), page with the arrows or mouse wheel. Tick 'Live' to re-read every frame - changed bytes flash red; the Data Inspector shows int/float/double. Click a byte to edit it. Unmapped rows show ??.");
@@ -5474,7 +5474,7 @@ static void drawSettings(App& app) {
     ImGui::Separator();
     ImGui::TextUnformatted("Rights");
     ImGui::TextColored(hx::is_elevated() ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1, 0.71f, 0.33f, 1),
-                       hx::is_elevated() ? "Running elevated (full access)" : "Not elevated - some games need admin");
+                       hx::is_elevated() ? "Running elevated (full access)" : "Not elevated - some targets need admin");
 
     ImGui::Separator();
     ImGui::TextUnformatted("About");
