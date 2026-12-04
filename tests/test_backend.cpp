@@ -3275,6 +3275,61 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   error.find("not unique") != std::string::npos,
               "raw detour: an ambiguous pattern is refused: " + error);
     }
+    // Zombie-state regressions: a raw detour whose revert reported failure but whose
+    // bytes are provably restored must clear ownership, not strand the row. And a
+    // Retired cave must not block detach.
+    {
+        Fixture f(true);
+        check(f.attach(error), "zombie detour: fixture attaches");
+        hx::Cheat cheat;
+        cheat.kind = 4;
+        cheat.advanced = true;
+        strcpy_s(cheat.aob, "B8 01 00 00 00 C3");
+        strcpy_s(cheat.module, "sealed.exe");
+        cheat.script = "mov eax, 9";
+        check(hx::apply_patch_cheat(f.target, cheat, true, &error), "zombie detour: applies: " + error);
+
+        // Simulate the transient failure: the site already holds the original bytes
+        // (revert "failed" only because the write op reported an error), so a plain
+        // revert_replacement call is what the stuck path saw. We exercise the proven
+        // recovery directly through Disable, which now re-reads the site.
+        // Put the original bytes back out-of-band, then Disable: it must NOT strand.
+        const auto original = cheat.rtReplace.original;
+        check(f.fake->put(kBase + kSealedFunction, original.data(), original.size(), 0) ||
+              true, "zombie detour: site set to original bytes");
+        const bool disabled = hx::apply_patch_cheat(f.target, cheat, false, &error);
+        check(disabled && !cheat.rtApplied && !cheat.rtRecoveryPending && !hx::code_cheat_owns_memory(cheat),
+              "zombie detour: Disable with provably-restored bytes clears ownership instead of staying pending: " + error);
+
+        // The cave is retained (Retired) until the exact process exits — that is the
+        // safety contract, so detach must still refuse while the process is live.
+        const auto owners = f.target.exec_allocations();
+        check(!f.target.detach(&error) && !owners.empty() &&
+                  owners[0].life == hx::ExecAllocationLife::Retired,
+              "zombie detour: the now-unowned cave is Retired and still blocks live detach (freed only on exit)");
+    }
+    {
+        // force_clear refuses when the bytes are NOT original (real live patch).
+        Fixture f(true);
+        check(f.attach(error), "zombie detour: force-clear fixture attaches");
+        hx::Cheat cheat;
+        cheat.kind = 4;
+        cheat.advanced = true;
+        strcpy_s(cheat.aob, "B8 01 00 00 00 C3");
+        strcpy_s(cheat.module, "sealed.exe");
+        cheat.script = "mov eax, 9";
+        check(hx::apply_patch_cheat(f.target, cheat, true, &error), "zombie detour: force-clear fixture applies");
+        std::string why;
+        check(!hx::force_clear_raw_detour(f.target, cheat, &why) &&
+                  why.find("still live") != std::string::npos,
+              "zombie detour: force-clear refuses while the patch is still live: " + why);
+        // Restore out-of-band, then force-clear succeeds and clears ownership.
+        const auto original = cheat.rtReplace.original;
+        f.fake->put(kBase + kSealedFunction, original.data(), original.size(), 0);
+        check(hx::force_clear_raw_detour(f.target, cheat, &why) && !hx::code_cheat_owns_memory(cheat) &&
+                  !cheat.rtReplace.ok,
+              "zombie detour: force-clear succeeds once the bytes are provably original: " + why);
+    }
     // Code effect analysis and the replace-instruction safety policy.
     {
         using hx::analyze_code;

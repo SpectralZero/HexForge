@@ -62,6 +62,7 @@ add_library(umf_runtime SHARED
 
     # Overlay (GDI layered-window fallback)
     src/overlay/umf_overlay_gdi.c
+    src/overlay/umf_overlay_model.c
 
     # Memory tools
     src/mem/umf_aob.c
@@ -212,6 +213,7 @@ add_executable(hexforge_tool WIN32
     tool/ct_import.cpp
     tool/lua_text.cpp
     tool/trainer_layout.cpp
+    src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
@@ -222,6 +224,7 @@ add_executable(hexforge_tool WIN32
     tests/test_ct_import.cpp
     tests/test_lua_text.cpp
     tests/test_trainer_layout.cpp
+    tests/test_overlay_model.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
     tool/code_effects.cpp
@@ -288,6 +291,7 @@ add_executable(hexforge_data_test
     tests/test_ct_import.cpp
     tests/test_lua_text.cpp
     tests/test_trainer_layout.cpp
+    tests/test_overlay_model.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
@@ -296,6 +300,7 @@ add_executable(hexforge_data_test
     tool/ct_import.cpp
     tool/lua_text.cpp
     tool/trainer_layout.cpp
+    src/overlay/umf_overlay_model.c
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/autoasm.cpp

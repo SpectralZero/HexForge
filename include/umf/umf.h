@@ -960,6 +960,11 @@ UMF_API int  umf_proxy_generate_pragma(const UmfExportTable* tbl,
 typedef void (*UmfOverlayFrameFn)(void);
 
 UMF_API bool umf_overlay_dx11_init(void* swapchain, void* hwnd);
+/* Universal entry: reach the shared DXGI Present vtable with a throwaway device,
+ * hook it, and let the game's first Present capture its real swapchain. Use this
+ * when the target creation path (and thus the swapchain) is not known ahead of
+ * time. Fail-closed if the vtable page cannot be written. */
+UMF_API bool umf_overlay_dx11_auto_init(void);
 UMF_API void umf_overlay_dx11_shutdown(void);
 UMF_API void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn);
 UMF_API void umf_overlay_block_input(bool block);   /* 1 = ImGui captures input */

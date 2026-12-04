@@ -147,6 +147,40 @@ bool write_typed(const Target& t, uintptr_t addr, ScanType type, std::string_vie
 // so the cheats must re-arm from scratch instead of trying to undo addresses
 // that belong to a process that no longer exists. `freeze` is deliberately left
 // alone, so a ticked cheat re-applies itself when the game comes back.
+// Clear a stuck (undo-pending) raw detour ONLY when this is provable: the site
+// still holds the exact original bytes and no permission/cache debt remains. It
+// retires the inert cave and clears the record so the row can be deleted and the
+// target detached. Returns false with a reason when it cannot prove that, so a
+// real outstanding obligation is never dropped silently.
+inline bool force_clear_raw_detour(Target& t, Cheat& c, std::string* error) {
+    if (c.kind != 4 || !c.rtReplace.ok) {
+        if (error) *error = "not a raw detour with retained undo";
+        return false;
+    }
+    std::vector<uint8_t> current(c.rtReplace.original.size());
+    const bool restored = !c.rtReplace.original.empty() &&
+        t.read(c.rtReplace.site, current.data(), current.size()) && current == c.rtReplace.original;
+    if (!restored) {
+        if (error) *error = "the site does not hold the original bytes; the patch is still live";
+        return false;
+    }
+    if (t.write_cleanup_status().pending()) {
+        std::string ignored;
+        t.retry_write_cleanup(&ignored);
+    }
+    if (t.write_cleanup_status().pending()) {
+        if (error) *error = "permission/cache cleanup is still pending; retry it first";
+        return false;
+    }
+    if (c.rtReplace.cave) t.release_exec(c.rtReplace.cave);   // retire the inert cave
+    c.rtReplace = ReplaceResult{};
+    c.rtApplied = false;
+    c.rtRecoveryPending = false;
+    c.freeze = false;
+    if (error) error->clear();
+    return true;
+}
+
 inline void reset_code_cheat_state(std::vector<Cheat>& cheats) {
     for (auto& c : cheats) {
         if (!is_code_cheat(c) && c.kind != 3) continue;
@@ -316,9 +350,34 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
         if (c.rtReplace.ok) {
             std::string why;
             if (!revert_replacement(t, c.rtReplace, &why)) {
+                // Fail-closed, but do not strand the row. The write can report a
+                // failure after the original bytes are already back (the journaled
+                // write rolls back). If the site provably holds the original bytes
+                // and no permission/cache debt remains, the cave is inert: retire it,
+                // clear the record, and report the cheat as off. This is a proof, not
+                // a guess: we re-read the exact original byte range.
+                std::vector<uint8_t> current(c.rtReplace.original.size());
+                const bool restored = !c.rtReplace.original.empty() &&
+                    t.read(c.rtReplace.site, current.data(), current.size()) &&
+                    current == c.rtReplace.original;
+                if (restored && t.write_cleanup_status().pending()) {
+                    std::string ignored;
+                    t.retry_write_cleanup(&ignored);
+                }
+                const bool clean = !t.write_cleanup_status().pending();
+                if (restored && clean) {
+                    if (c.rtReplace.cave) t.release_exec(c.rtReplace.cave);   // retire
+                    c.rtReplace = ReplaceResult{};
+                    c.rtApplied = false;
+                    c.rtRecoveryPending = false;
+                    c.freeze = false;
+                    if (err) *err = "revert reported a failure but the original bytes are restored; "
+                                    "ownership cleared";
+                    return true;
+                }
                 c.rtRecoveryPending = true;
                 c.rtApplied = false;
-                if (err) *err = why;
+                if (err) *err = why.empty() ? "the entry could not be restored" : why;
                 return false;
             }
             c.rtReplace = ReplaceResult{};

@@ -3396,3 +3396,73 @@ failures — the documented native detach flake (`STATUS_SINGLE_STEP`) aborting 
 native cycle mid-suite, unrelated to these changes; the next two runs were 2327/0.
 `hexforge_tool.exe` was **not** rebuilt (a running instance was under test); these
 edits compile into the data test and will reach the tool on the next build.
+
+---
+
+## C.56 Zombie raw-detour state fixed; overlay (Phase G) wired; subscribe regression caught
+
+### The bug the tester hit
+
+Applied a raw detour, then All OFF. The restore write reported failure while the
+journaled write had already put the original bytes back. The tool then:
+
+- set `rtRecoveryPending = true` and kept `rtReplace.ok`, so the row was stuck
+  "undo pending" (not toggleable, not deletable);
+- because the entry publication had made the cave **Published**, reverting only
+  **Retires** it, and a Retired cave legitimately blocks live detach — so closing
+  also refused with error 170 (`ERROR_BUSY`).
+
+The tester could not exit. Force-killing the tool is safe in that specific case
+(bytes restored; only an unreferenced cave is left, freed when the target exits).
+
+### Fixes
+
+1. **Proven revert recovery** (`apply_patch_cheat`, kind 4). If
+   `revert_replacement` reports failure, re-read the exact original byte range:
+   if it is byte-identical and no permission/cache debt remains, retire the cave,
+   clear `rtReplace`, and report the cheat **off** ("revert reported a failure but
+   the original bytes are restored; ownership cleared"). If the bytes are *not*
+   provably original it stays fail-closed with `rtRecoveryPending`.
+2. **`hx::force_clear_raw_detour`** — the same proof behind a helper a UI button can
+   call for a manually stuck row.
+3. **Honest close escape.** I first tried "Retired caves do not block detach" — that
+   is **wrong**, and 31 existing tests correctly caught it: a Retired cave is
+   retained until the exact target exits precisely so stale threads can never run
+   into reused memory. Reverted. Instead, `prepare_app_close` now, when the *only*
+   remaining debt is Retired caves, closes the app (letting the `Target` destructor
+   orphan the record) and logs that the cave memory stays in the target until it
+   exits. Nothing is freed; the retention lifetime is unchanged. `Target::detach`
+   still refuses, so the safety contract and its tests are untouched.
+
+Tests: apply -> restore-out-of-band -> Disable clears ownership; the Retired cave
+still blocks live detach (freed only on exit); `force_clear` refuses while the
+patch is live and succeeds once the bytes are original.
+
+### Phase G overlay — wired end to end
+
+- `src/overlay/umf_overlay_model.{h,c}`: thread-safe cheat-row snapshot + a
+  pending-toggle ring the Present thread pushes and the IPC thread drains.
+- IPC: `overlayBegin`/`overlayRow`/`overlayEnd`/`overlayDisable`/`overlayPoll`/
+  `overlaySetOn`/`overlayArm`.
+- `umf_overlay_dx11_auto_init()`: creates a throwaway device to reach the shared
+  DXGI Present vtable, hooks Present/ResizeBuffers, releases the dummy; the game's
+  first Present captures its real swapchain. Default frame callback draws the
+  pushed rows with checkboxes; a click queues the toggle.
+- Studio Runtime tab: "Show in-game overlay" arms it and pushes rows; a 1 s timer
+  re-pushes and polls in-game toggles into `Cheat::freeze`, which `tick_trainer`
+  then applies/reverts locally.
+
+This is verifiable to the model/IPC boundary; the actual on-screen draw needs a
+live D3D11 target, which is the Live Injection Session.
+
+### Regression I caused and fixed
+
+My IPC splice left an empty `strcmp(method,"subscribe")` branch that swallowed
+subscribe, breaking 2 `test_ipc` checks deterministically. Removed the empty
+branch (the real body follows). Engine 631/0 again.
+
+### Gates
+
+Admission 432/0, data 2352/0 (x2), engine 631/0, controller 402/0, ui-stack PASS,
+full Debug build clean. `hexforge_tool.exe` was rebuilt after the stuck instance
+was closed.

@@ -14,8 +14,9 @@
  */
 
 #include "umf/umf.h"
-#include <stdio.h>
-
+#include "../overlay/umf_overlay_model.h"
+#include <stdlib.h>
+#include <wchar.h>
 #define UMF_IPC_BUF      8192
 #define UMF_IPC_MAX_RESP 65536
 #define UMF_IPC_PIPE_PREFIX L"\\\\.\\pipe\\umf-studio-"
@@ -228,6 +229,55 @@ static void handle_request(const char* line) {
         bool ok = umf_lua_run_string(L, code);
         umf_lua_exec_unlock();
         send_result(id, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+
+    } else if (strcmp(method, "overlayBegin") == 0) {
+        umf_overlay_model_clear();
+        send_result(id, "{\"ok\":true}");
+
+    } else if (strcmp(method, "overlayRow") == 0) {
+        char label[UMF_OVERLAY_LABEL];
+        if (!json_get_string(line, "label", label, sizeof(label))) {
+            send_error(id, -32602, "missing 'label'");
+            return;
+        }
+        char hot[32];
+        int hotkey = 0;
+        if (json_get_string(line, "hotkey", hot, sizeof(hot))) hotkey = atoi(hot);
+        char ons[16];
+        int on = 0;
+        if (json_get_string(line, "on", ons, sizeof(ons))) on = atoi(ons);
+        bool added = umf_overlay_model_add(label, hotkey, on);
+        send_result(id, added ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"row cap\"}");
+
+    } else if (strcmp(method, "overlayArm") == 0) {
+        bool ok = umf_overlay_dx11_auto_init();
+        send_result(id, ok ? "{\"armed\":true}" : "{\"armed\":false}");
+
+    } else if (strcmp(method, "overlayEnd") == 0) {
+        umf_overlay_model_set_enabled(true);
+        send_result(id, "{\"enabled\":true}");
+
+    } else if (strcmp(method, "overlayDisable") == 0) {
+        umf_overlay_model_set_enabled(false);
+        umf_overlay_model_clear();
+        send_result(id, "{\"enabled\":false}");
+
+    } else if (strcmp(method, "overlayPoll") == 0) {
+        int idx = umf_overlay_model_poll_toggled();
+        int on = 0;
+        UmfOverlayRow row;
+        if (idx >= 0 && umf_overlay_model_get(idx, &row)) on = row.on;
+        char res[96];
+        snprintf(res, sizeof(res), "{\"index\":%d,\"on\":%d}", idx, on);
+        send_result(id, res);
+
+    } else if (strcmp(method, "overlaySetOn") == 0) {
+        char is[16], ons[16];
+        int index = -1, on = 0;
+        if (json_get_string(line, "index", is, sizeof(is))) index = atoi(is);
+        if (json_get_string(line, "on", ons, sizeof(ons))) on = atoi(ons);
+        umf_overlay_model_set_on(index, on);
+        send_result(id, "{\"ok\":true}");
 
     } else if (strcmp(method, "subscribe") == 0) {
         AcquireSRWLockExclusive(&g_sub_lock);

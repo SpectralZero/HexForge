@@ -20,7 +20,7 @@
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
-
+#include "umf_overlay_model.h"
 /* Declared (not included) to avoid pulling the dxgi1_*.h chain. */
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -198,6 +198,92 @@ void umf_overlay_dx11_shutdown(void) {
 void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn) { g_frame_cb = fn; }
 void umf_overlay_block_input(bool block) { g_block_input = block; }
 bool umf_overlay_is_active(void) { return g_active; }
+
+/* Default frame callback: draw the cheat list the tool pushed, with a checkbox
+ * per row. Clicking a checkbox flips the model and queues the index, which the
+ * tool polls over IPC and then applies in its own process (where the Target and
+ * the patch engine live). The overlay never patches anything itself. */
+static void draw_overlay_model() {
+    if (!umf_overlay_model_enabled()) return;
+    const int count = umf_overlay_model_count();
+    if (count <= 0) return;
+
+    ImGui::SetNextWindowSize(ImVec2(320, 0), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(40, 80), ImGuiCond_FirstUseEver);
+    ImGui::Begin("HexForge", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    for (int i = 0; i < count; ++i) {
+        UmfOverlayRow row{};
+        if (!umf_overlay_model_get(i, &row)) continue;
+        bool on = row.on != 0;
+        ImGui::PushID(i);
+        if (ImGui::Checkbox(row.label, &on)) umf_overlay_model_toggle(i);
+        ImGui::PopID();
+    }
+    ImGui::End();
+}
+
+/* Universal auto-hook: create a throwaway device+swapchain only to reach the
+ * shared DXGI Present vtable, hook it, then release the dummy. Every swapchain
+ * of the same DXGI version shares that vtable in dxgi.dll, so the game's own
+ * Present will call hk_present, which captures its real swapchain and finishes
+ * init. Nothing is drawn until a swapchain actually presents. Fail-closed: if any
+ * step fails, nothing is hooked and false is returned. */
+bool umf_overlay_dx11_auto_init() {
+    if (g_active) return true;
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+    desc.BufferCount = 1;
+    desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.OutputWindow = GetDesktopWindow();   /* never presented to */
+    desc.SampleDesc.Count = 1;
+    desc.Windowed = TRUE;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    IDXGISwapChain* swap = nullptr;
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+    D3D_FEATURE_LEVEL got{};
+    const D3D_DRIVER_TYPE types[] = {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+    HRESULT hr = E_FAIL;
+    for (D3D_DRIVER_TYPE type : types) {
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, type, nullptr, 0, levels,
+                                           (UINT)(sizeof(levels) / sizeof(levels[0])),
+                                           D3D11_SDK_VERSION, &desc, &swap, &device, &got, &context);
+        if (SUCCEEDED(hr)) break;
+    }
+    if (FAILED(hr) || !swap) {
+        UMF_ERROR("Overlay: could not create the probe device for the Present vtable");
+        return false;
+    }
+
+    /* get_orig_present was already used for the explicit init; use separate
+     * storage so both entry points stay independent. */
+    if (!umf_hook_vtable(*(void***)swap, 8, (void*)&hk_present,
+                         (void**)&g_orig_present, &g_loc_present)) {
+        UMF_ERROR("Overlay: vtable Present hook failed (protected page / HVCI)");
+        swap->Release(); context->Release(); device->Release();
+        return false;
+    }
+    if (!umf_hook_vtable(*(void***)swap, 13, (void*)&hk_resize,
+                         (void**)&g_orig_resize, &g_loc_resize)) {
+        umf_unhook_vtable(&g_loc_present);
+        swap->Release(); context->Release(); device->Release();
+        UMF_ERROR("Overlay: vtable ResizeBuffers hook failed");
+        return false;
+    }
+
+    /* The dummy is only a handle on the vtable; the hook lives in dxgi.dll. */
+    swap->Release();
+    context->Release();
+    device->Release();
+
+    if (!g_frame_cb) g_frame_cb = draw_overlay_model;
+    g_active = true;
+    UMF_INFO("DX11 overlay armed (Present vtable hooked; waiting for a present)");
+    return true;
+}
 
 /* Draw helpers — every ImGui call stays inside the module that owns the
  * ImGui context (the runtime), so hosts linked against a second static

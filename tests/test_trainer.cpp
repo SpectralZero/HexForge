@@ -387,6 +387,7 @@ int main() {
             test_ct_import(check);
             test_lua_text(check);
             test_trainer_layout(check);
+            test_overlay_model(check);
             test_backend(check);
             test_debug_controller(check);
             test_debugger_native(check);

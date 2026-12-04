@@ -586,6 +586,10 @@ struct App {
     int luaHistoryIndex = -1;
     std::string luaTranscript;
     int luaErrorLine = 0;
+    // In-game overlay: rows are pushed to the runtime, which draws them over the
+    // target; in-game toggles are polled back and applied here.
+    bool overlayArmed = false;
+    double overlayNextSync = 0.0;
     std::unordered_set<uint32_t> runtimePids;
 
     std::vector<Cheat> cheats;
@@ -877,6 +881,27 @@ static bool prepare_app_close() noexcept {
         return false;
     }
     if (!app.target.detach(&error)) {
+        // A Retired cave (bytes restored, code cave memory retained) cannot be
+        // discarded on a live detach by design: its memory is freed only when the
+        // exact target exits. Rather than block the operator forever, allow the app
+        // to close. The Target destructor orphans the retained record, and the cave
+        // memory stays allocated inside the target until that target exits — the
+        // same lifetime the retention rule exists to preserve. Nothing is silently
+        // freed; we only stop tracking it because this process is ending.
+        const auto owners = app.target.exec_allocations();
+        const bool only_retired = !owners.empty() &&
+            std::all_of(owners.begin(), owners.end(), [](const hx::ExecAllocationStatus& c) {
+                return c.life == hx::ExecAllocationLife::Retired;
+            });
+        if (only_retired) {
+            app.addlog("closing with " + std::to_string(owners.size()) +
+                       " retained executable cave(s): their memory stays in the target until it exits, "
+                       "and is not freed here");
+            app.toast("closing; retained cave memory frees on target exit");
+            cancel_scalar_edit(app);
+            cancel_struct_edit(app);
+            return true;
+        }
         app.addlog("close delayed: target cleanup or executable lifetime remains owned - " + error);
         app.toast("close delayed - inspect retained cleanup in Log");
         return false;
@@ -4167,8 +4192,46 @@ static void drawStruct(App& app) {
 }
 
 
-static void drawRuntime(App& app) {
-    if (ImGui::Button("Refresh runtimes")) app.refreshProcs();
+// Push the cheat list to the runtime overlay: one row per cheat with its label,
+// hotkey and current on/off. Called when the overlay is enabled and periodically
+// so the overlay reflects changes made in the tool.
+static void overlay_push_rows(App& app) {
+    if (!app.rt.connected()) return;
+    std::string err;
+    app.rt.call("overlayBegin", "null", err);
+    for (const auto& c : app.cheats) {
+        std::string label(c.label);
+        std::string params = "{\"label\":\"" + json_escape(label) + "\",\"hotkey\":\"" +
+                             std::to_string(c.hotkey) + "\",\"on\":\"" +
+                             (c.freeze || c.rtApplied ? "1" : "0") + "\"}";
+        app.rt.call("overlayRow", params, err);
+    }
+    app.rt.call("overlayEnd", "null", err);
+}
+
+// Read back toggles the user clicked in-game and reflect them on the matching
+// cheat. tick_trainer then applies/reverts the actual patch in this process.
+static void overlay_poll_toggles(App& app) {
+    if (!app.rt.connected()) return;
+    for (int guard = 0; guard < 64; ++guard) {
+        std::string err;
+        std::string res = app.rt.call("overlayPoll", "null", err);
+        if (res.empty()) return;
+        int index = -1, on = 0;
+        size_t ip = res.find("\"index\":");
+        size_t op = res.find("\"on\":");
+        if (ip != std::string::npos) index = atoi(res.c_str() + ip + 8);
+        if (op != std::string::npos) on = atoi(res.c_str() + op + 5);
+        if (index < 0) return;
+        if ((size_t)index < app.cheats.size()) {
+            app.cheats[(size_t)index].freeze = on != 0;
+            app.addlog(std::string("overlay toggled '") + app.cheats[(size_t)index].label + "' " +
+                       (on ? "ON" : "off"));
+        }
+    }
+}
+
+static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) app.refreshProcs();
     ImGui::SameLine();
     ImGui::TextDisabled("%zu runtime%s detected", app.runtimePids.size(),
                         app.runtimePids.size() == 1 ? "" : "s");
@@ -4199,6 +4262,40 @@ static void drawRuntime(App& app) {
         ImGui::SameLine();
         if (ImGui::Button("Process info")) app.rtOutput = app.rt.call("getProcessInfo", "null", err);
     }
+
+    // ── In-game overlay ──────────────────────────────────────────────────────
+    ImGui::Separator();
+    ImGui::TextUnformatted("In-game overlay");
+    ImGui::TextDisabled("Draws the cheat list over the target's D3D11 view so you can toggle in-game.");
+    if (!connected) ImGui::BeginDisabled();
+    if (!app.overlayArmed) {
+        if (ImGui::Button("Show in-game overlay")) {
+            std::string err;
+            std::string res = app.rt.call("overlayArm", "null", err);
+            if (res.find("true") != std::string::npos) {
+                app.overlayArmed = true;
+                overlay_push_rows(app);
+                app.addlog("overlay armed; it appears on the target's next frame");
+                app.toast("overlay armed");
+            } else {
+                app.addlog("overlay could not arm: " + (err.empty() ? res : err));
+                app.toast("overlay failed - see Log");
+            }
+        }
+    } else {
+        if (ImGui::Button("Push rows now")) overlay_push_rows(app);
+        ImGui::SameLine();
+        if (ImGui::Button("Hide overlay")) {
+            std::string err;
+            app.rt.call("overlayDisable", "null", err);
+            app.overlayArmed = false;
+            app.addlog("overlay disabled");
+        }
+    }
+    if (!connected) ImGui::EndDisabled();
+    if (!connected) ImGui::TextDisabled("(connect to the runtime first)");
+    if (app.overlayArmed)
+        ImGui::TextDisabled("Ticked cheats in-game are applied here automatically.");
 
     ImGui::Separator();
     // No-code "force return" hook: god mode / all-weapon by making a function
@@ -5421,6 +5518,16 @@ static void drawUI(App& app) {
         tick_trainer(app);
         for (auto& w : app.watches)
             if (w.freeze) apply_freeze(app, w);
+    }
+    // Overlay sync: apply in-game toggles here, and re-push rows when the tool's
+    // cheat list changes (or periodically so the overlay never drifts).
+    if (app.overlayArmed && app.rt.connected()) {
+        overlay_poll_toggles(app);
+        const double now = (double)GetTickCount64() / 1000.0;
+        if (now >= app.overlayNextSync) {
+            overlay_push_rows(app);
+            app.overlayNextSync = now + 1.0;
+        }
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);

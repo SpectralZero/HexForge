@@ -1,0 +1,65 @@
+// In-game overlay model: rows, toggle queue, caps.
+#include "test_trainer.hpp"
+#include "../src/overlay/umf_overlay_model.h"
+#include <functional>
+#include <string>
+
+void test_overlay_model(const std::function<void(bool, const std::string&)>& check) {
+    umf_overlay_model_clear();
+    check(umf_overlay_model_count() == 0, "overlay model: starts empty");
+
+    check(umf_overlay_model_add("Infinite Ammo", 0x70, 0) &&
+              umf_overlay_model_add("God Mode", 0x71, 1),
+          "overlay model: rows add");
+    check(umf_overlay_model_count() == 2, "overlay model: count reflects the rows");
+
+    UmfOverlayRow row{};
+    check(umf_overlay_model_get(0, &row) && std::string(row.label) == "Infinite Ammo" && row.on == 0,
+          "overlay model: a row round-trips label and state");
+    check(umf_overlay_model_get(1, &row) && row.on == 1, "overlay model: initial on state is preserved");
+    check(!umf_overlay_model_get(2, &row) && !umf_overlay_model_get(-1, &row),
+          "overlay model: out-of-range get returns false");
+
+    // Toggle flips state and queues the index for the tool.
+    check(umf_overlay_model_toggle(0) == 1, "overlay model: toggling off->on returns 1");
+    check(umf_overlay_model_poll_toggled() == 0, "overlay model: the toggle is queued for the tool");
+    check(umf_overlay_model_poll_toggled() == -1, "overlay model: polling an empty queue returns -1");
+
+    // Toggling twice queues twice and ends where it started.
+    umf_overlay_model_toggle(1);
+    umf_overlay_model_toggle(1);
+    check(umf_overlay_model_get(1, &row) && row.on == 1, "overlay model: an even number of toggles restores state");
+    int queued = 0;
+    while (umf_overlay_model_poll_toggled() != -1) ++queued;
+    check(queued == 2, "overlay model: two toggles queue two events");
+
+    // set_on changes state without queueing (tool applying its own write).
+    umf_overlay_model_set_on(0, 0);
+    check(umf_overlay_model_get(0, &row) && row.on == 0 && umf_overlay_model_poll_toggled() == -1,
+          "overlay model: set_on updates without queueing a toggle");
+
+    // Labels are bounded; a long label is truncated, never overflows.
+    char longLabel[256];
+    for (int i = 0; i < 255; ++i) longLabel[i] = 'A';
+    longLabel[255] = '\0';
+    umf_overlay_model_add(longLabel, 0, 0);
+    UmfOverlayRow last{};
+    check(umf_overlay_model_get(2, &last) && std::string(last.label).size() == UMF_OVERLAY_LABEL - 1,
+          "overlay model: an overlong label is truncated to the field size");
+
+    // Cap: adding past the max fails cleanly instead of overflowing.
+    umf_overlay_model_clear();
+    int added = 0;
+    for (int i = 0; i < UMF_OVERLAY_MAX_ROWS + 5; ++i)
+        if (umf_overlay_model_add("x", 0, 0)) ++added;
+    check(added == UMF_OVERLAY_MAX_ROWS && umf_overlay_model_count() == UMF_OVERLAY_MAX_ROWS,
+          "overlay model: never exceeds the row cap");
+
+    // Enabled flag.
+    umf_overlay_model_set_enabled(true);
+    check(umf_overlay_model_enabled(), "overlay model: enabled flag set");
+    umf_overlay_model_set_enabled(false);
+    check(!umf_overlay_model_enabled(), "overlay model: enabled flag cleared");
+
+    umf_overlay_model_clear();
+}
