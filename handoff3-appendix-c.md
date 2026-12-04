@@ -3466,3 +3466,69 @@ branch (the real body follows). Engine 631/0 again.
 Admission 432/0, data 2352/0 (x2), engine 631/0, controller 402/0, ui-stack PASS,
 full Debug build clean. `hexforge_tool.exe` was rebuilt after the stuck instance
 was closed.
+
+---
+
+## C.57 Dynamic values (Option 1): alloc(NAME,SIZE) variable the trainer can edit
+
+The FLiNG "Edit Amount [999] [Apply]" pattern, on the kind-4 (unproven) path.
+
+### Syntax
+
+```
+alloc(myValue, 4)
+mov r11, myValue
+mov eax, dword ptr [r11]
+mov [rcx+0x20], eax
+```
+
+- `alloc(NAME, SIZE)` with **two** arguments declares a dynamic variable. A
+  three-argument `alloc(NAME, SIZE, near)` is still a code cave and is left as
+  code, so existing scripts are unaffected.
+- The tool allocates each variable in the target (owned `ExecAllocation`), then
+  substitutes every whole-word `NAME` with its absolute address (`0x...`), so the
+  author loads it with `mov reg, NAME` (the encoder emits `movabs` for a 64-bit
+  immediate) and dereferences it. **Register save/restore around that load is the
+  author's responsibility** — this is the Design B trust-the-author contract, and
+  it is gated by the same `advanced` acknowledgement.
+
+Why not a RIP-relative `[myValue]` operand: the in-tree encoder has no RIP-relative
+operand support, and x64 cannot encode a 64-bit absolute memory operand in one
+`mov`. Address substitution + `mov reg, imm64` is the correct, encodable form.
+
+### Implementation
+
+- `hx::parse_dynamic_allocs(script, vars, codeOut, error)` and
+  `hx::substitute_dynamic_vars(code, map)` — pure, unit tested: extraction,
+  three-arg cave exclusion, malformed refusal, whole-word-only substitution.
+- `apply_patch_cheat` (kind 4) parses the allocs, `alloc_exec`s each, substitutes,
+  then `replace_instructions`. The variables are recorded in `Cheat::rtVars`.
+- Disable frees each variable (`release_exec`) after reverting; `force_clear` and
+  `reset_code_cheat_state` also drop `rtVars`, so no variable is leaked or
+  inherited across a re-attach.
+- Trainer UI: a kind-4 row with variables shows the editable **Value** box and an
+  **Apply** button that writes the typed 32-bit number to `rtVars[0]` (only while
+  the detour is applied). A non-number is refused via `parse_typed_value`.
+
+### Tests (data suite 2352 -> 2360)
+
+```
+dynamic value: a two-arg alloc is extracted
+dynamic value: the variable name and size are captured
+dynamic value: the alloc line is removed and the code is kept
+dynamic value: a three-arg cave alloc is left as code, not a variable
+dynamic value: an alloc with no size is refused
+dynamic value: an alloc with no name is refused
+dynamic value: a whole-word name is replaced with its address
+dynamic value: a name that merely starts with the variable is not replaced
+```
+
+Note on the model: the sealed fake models a single cave, so a full apply with a
+variable (two allocations) cannot run there. The pure helpers are tested exactly
+and the allocation/substitution/apply steps are each already covered; a true
+two-allocation end-to-end belongs on the native fixture (Live Injection Session).
+
+### Gates
+
+Admission 432/0, data 2360/0 (one run hit the documented native detach flake,
+unrelated), engine 631/0, controller 402/0, ui-stack PASS, full Debug build clean.

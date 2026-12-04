@@ -5213,6 +5213,27 @@ static void drawTrainer(App& app) {
                                       "use Find Writes and a code patch instead.");
                 ImGui::SameLine();
             }
+            // Kind 4 dynamic value: apply the typed number to the script's variable.
+            if (c.kind == 4 && !c.rtVars.empty()) {
+                if (ImGui::SmallButton("Apply##dyn")) {
+                    int32_t typed = 0;
+                    std::string perr;
+                    if (!c.rtApplied) {
+                        app.addlog("apply: enable the detour first so its variable exists");
+                    } else if (!hx::parse_typed_value(hx::ScanType::I32, c.value, &typed, &perr)) {
+                        app.addlog("apply refused: '" + std::string(c.value) + "' is not a 32-bit number");
+                    } else if (!app.target.write(c.rtVars[0].addr, &typed, sizeof(typed))) {
+                        app.addlog("apply failed: could not write the variable in the target");
+                    } else {
+                        app.addlog(std::string("set '") + c.label + "' = " + c.value +
+                                   " (variable " + c.rtVars[0].name + ")");
+                    }
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Write this number to the script's '%s' variable in the target.",
+                                      c.rtVars[0].name);
+                ImGui::SameLine();
+            }
             // Note editor: "i" (filled if a note exists) opens a small popup.
             if (ImGui::SmallButton(c.note[0] ? "i*" : "i")) ImGui::OpenPopup("note");
             if (ImGui::IsItemHovered() && c.note[0]) ImGui::SetTooltip("%s", c.note);

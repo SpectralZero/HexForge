@@ -71,6 +71,11 @@ struct Cheat {
     int rtOrigLen = 0;
     ActiveScript rtScript;   // kind 2: what to undo
     ReplaceResult rtReplace; // kind 4: what to undo (thread-stopped detour)
+    // kind 4 dynamic values: allocations declared with alloc(NAME, SIZE) in the
+    // script that the trainer's Value/Apply can write. Transient; the script text is
+    // the source of truth, so a re-apply re-allocates them.
+    struct RtVar { char name[32]; uintptr_t addr; size_t size; };
+    std::vector<RtVar> rtVars;
     std::string rtError;     // transient resolution/write failure, never serialized
 };
 
@@ -148,6 +153,82 @@ bool write_typed(const Target& t, uintptr_t addr, ScanType type, std::string_vie
 // that belong to a process that no longer exists. `freeze` is deliberately left
 // alone, so a ticked cheat re-applies itself when the game comes back.
 // Clear a stuck (undo-pending) raw detour ONLY when this is provable: the site
+// A dynamic value declared with `alloc(NAME, SIZE)` in a raw-detour script.
+struct DynamicVarSpec {
+    std::string name;
+    size_t size = 0;
+};
+
+// Split `alloc(NAME, SIZE)` declarations out of a raw-detour script. Everything
+// else is returned as code with the alloc lines removed. Refuses a malformed alloc
+// (no size, empty name, absurd size) rather than silently ignoring it.
+inline bool parse_dynamic_allocs(const std::string& script, std::vector<DynamicVarSpec>& vars,
+                                 std::string& codeOut, std::string& error) {
+    vars.clear();
+    codeOut.clear();
+    size_t pos = 0;
+    while (pos < script.size()) {
+        size_t eol = script.find('\n', pos);
+        if (eol == std::string::npos) eol = script.size();
+        std::string line = script.substr(pos, eol - pos);
+        pos = eol + 1;
+        const size_t open = line.find('(');
+        std::string head = open == std::string::npos ? std::string() : line.substr(0, open);
+        while (!head.empty() && (head.front() == ' ' || head.front() == '\t')) head.erase(head.begin());
+        while (!head.empty() && (head.back() == ' ' || head.back() == '\t')) head.pop_back();
+        for (auto& ch : head) ch = (char)tolower((unsigned char)ch);
+        const bool isAlloc = head == "alloc" && open != std::string::npos && line.find(')') != std::string::npos;
+        if (!isAlloc) { codeOut += line; codeOut += '\n'; continue; }
+
+        std::string args = line.substr(open + 1, line.rfind(')') - open - 1);
+        std::vector<std::string> parts;
+        size_t a = 0;
+        for (;;) {
+            size_t comma = args.find(',', a);
+            std::string piece = args.substr(a, comma == std::string::npos ? std::string::npos : comma - a);
+            while (!piece.empty() && (piece.front() == ' ' || piece.front() == '\t')) piece.erase(piece.begin());
+            while (!piece.empty() && (piece.back() == ' ' || piece.back() == '\t')) piece.pop_back();
+            if (!piece.empty()) parts.push_back(piece);
+            if (comma == std::string::npos) break;
+            a = comma + 1;
+        }
+        if (parts.size() < 2 || parts[0].empty() || parts[0].size() >= 32) {
+            error = "dynamic alloc needs alloc(NAME, SIZE)";
+            return false;
+        }
+        const unsigned long long size = strtoull(parts[1].c_str(), nullptr, 0);
+        if (size == 0 || size > (1u << 20)) { error = "dynamic variable size out of range"; return false; }
+        if (head == "alloc" && parts.size() >= 3) {
+            // alloc(NAME, SIZE, near) is a cave, not a variable: keep it as code so
+            // the normal allocator handles it. Only two-arg allocs are variables.
+            codeOut += line; codeOut += '\n'; continue;
+        }
+        vars.push_back({parts[0], (size_t)size});
+    }
+    return true;
+}
+
+// Replace every whole-word occurrence of a variable name with its address as 0xHEX.
+inline std::string substitute_dynamic_vars(std::string code,
+                                           const std::vector<std::pair<std::string, uintptr_t>>& map) {
+    for (const auto& [name, addr] : map) {
+        if (name.empty()) continue;
+        size_t at = 0;
+        while ((at = code.find(name, at)) != std::string::npos) {
+            const bool leftOk = at == 0 || !(isalnum((unsigned char)code[at - 1]) || code[at - 1] == '_');
+            const size_t end = at + name.size();
+            const bool rightOk = end >= code.size() ||
+                                 !(isalnum((unsigned char)code[end]) || code[end] == '_');
+            if (!leftOk || !rightOk) { at = end; continue; }
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "0x%llX", (unsigned long long)addr);
+            code.replace(at, name.size(), hex);
+            at += std::strlen(hex);
+        }
+    }
+    return code;
+}
+
 // still holds the exact original bytes and no permission/cache debt remains. It
 // retires the inert cave and clears the record so the row can be deleted and the
 // target detached. Returns false with a reason when it cannot prove that, so a
@@ -173,7 +254,9 @@ inline bool force_clear_raw_detour(Target& t, Cheat& c, std::string* error) {
         return false;
     }
     if (c.rtReplace.cave) t.release_exec(c.rtReplace.cave);   // retire the inert cave
+    for (const auto& v : c.rtVars) t.release_exec(v.addr);   // free dynamic variables
     c.rtReplace = ReplaceResult{};
+    c.rtVars.clear();
     c.rtApplied = false;
     c.rtRecoveryPending = false;
     c.freeze = false;
@@ -197,6 +280,7 @@ inline void reset_code_cheat_state(std::vector<Cheat>& cheats) {
         // does nothing, and code_cheat_owns_memory stays true for a patch that no
         // longer exists.
         c.rtReplace = ReplaceResult{};
+        c.rtVars.clear();
         c.rtError.clear();
     }
 }
@@ -339,9 +423,33 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
             if (matches == 0) return fail("the location pattern was not found (retry after the game is fully loaded)");
             if (matches > 1 || !site) return fail("the location pattern is not unique; add more bytes to it");
 
-            ReplaceResult rep = replace_instructions(t, site, c.script, /*advanced=*/true);
+            // Dynamic values: `alloc(NAME, SIZE)` declares a variable the trainer's
+            // Value/Apply writes. Allocate each in the target, substitute its address
+            // into the code so the author can `mov reg, NAME` and read it, then apply.
+            std::vector<DynamicVarSpec> specs;
+            std::string baseCode;
+            if (!parse_dynamic_allocs(c.script, specs, baseCode, c.rtError)) {
+                if (err) *err = c.rtError;
+                return fail("invalid dynamic alloc");
+            }
+            std::vector<Cheat::RtVar> vars;
+            std::vector<std::pair<std::string, uintptr_t>> subst;
+            for (const auto& spec : specs) {
+                const uintptr_t va = t.alloc_exec(site, spec.size);
+                if (!va) return fail("could not allocate the dynamic variable in the target");
+                Cheat::RtVar v;
+                std::snprintf(v.name, sizeof(v.name), "%s", spec.name.c_str());
+                v.addr = va;
+                v.size = spec.size;
+                vars.push_back(v);
+                subst.emplace_back(spec.name, va);
+            }
+            const std::string codeText = substitute_dynamic_vars(baseCode, subst);
+
+            ReplaceResult rep = replace_instructions(t, site, codeText, /*advanced=*/true);
             if (!rep.ok) { if (err) *err = rep.error; return false; }
             c.rtReplace = std::move(rep);
+            c.rtVars = std::move(vars);
             c.rtAddr = site;
             c.rtApplied = true;
             c.rtRecoveryPending = false;
@@ -367,7 +475,9 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
                 const bool clean = !t.write_cleanup_status().pending();
                 if (restored && clean) {
                     if (c.rtReplace.cave) t.release_exec(c.rtReplace.cave);   // retire
+                    for (const auto& v : c.rtVars) t.release_exec(v.addr);  // free variables
                     c.rtReplace = ReplaceResult{};
+                    c.rtVars.clear();
                     c.rtApplied = false;
                     c.rtRecoveryPending = false;
                     c.freeze = false;
@@ -381,6 +491,8 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
                 return false;
             }
             c.rtReplace = ReplaceResult{};
+            for (const auto& v : c.rtVars) t.release_exec(v.addr);   // free variables
+            c.rtVars.clear();
             c.rtApplied = false;
             c.rtRecoveryPending = false;
         }

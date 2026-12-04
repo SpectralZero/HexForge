@@ -3330,6 +3330,39 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   !cheat.rtReplace.ok,
               "zombie detour: force-clear succeeds once the bytes are provably original: " + why);
     }
+    // Dynamic values: parse_dynamic_allocs splits alloc(NAME,SIZE) declarations,
+    // substitute_dynamic_vars replaces whole-word names with addresses. Pure, so the
+    // logic is tested exactly without the single-cave fake.
+    {
+        std::vector<hx::DynamicVarSpec> vars;
+        std::string code, error;
+        check(hx::parse_dynamic_allocs(
+                  "alloc(myValue, 4)\nmov dword ptr [rcx+0x20], 999\n", vars, code, error),
+              "dynamic value: a two-arg alloc is extracted: " + error);
+        check(vars.size() == 1 && vars[0].name == "myValue" && vars[0].size == 4,
+              "dynamic value: the variable name and size are captured");
+        check(code.find("alloc(") == std::string::npos && code.find("mov dword ptr") != std::string::npos,
+              "dynamic value: the alloc line is removed and the code is kept");
+
+        vars.clear(); code.clear(); error.clear();
+        check(hx::parse_dynamic_allocs("alloc(cave, 16, 0x1000)\nmov eax,1\n", vars, code, error) &&
+                  vars.empty() && code.find("alloc(cave") != std::string::npos,
+              "dynamic value: a three-arg cave alloc is left as code, not a variable");
+
+        vars.clear(); code.clear(); error.clear();
+        check(!hx::parse_dynamic_allocs("alloc(myValue)\n", vars, code, error) && !error.empty(),
+              "dynamic value: an alloc with no size is refused");
+        vars.clear(); code.clear(); error.clear();
+        check(!hx::parse_dynamic_allocs("alloc(, 4)\n", vars, code, error) && !error.empty(),
+              "dynamic value: an alloc with no name is refused");
+
+        const auto sub = hx::substitute_dynamic_vars(
+            "mov r11, myValue\nmov rax, myValue2\n", {{"myValue", 0x7FF000001000ull}});
+        check(sub.find("mov r11, 0x7FF000001000") != std::string::npos,
+              "dynamic value: a whole-word name is replaced with its address");
+        check(sub.find("myValue2") != std::string::npos,
+              "dynamic value: a name that merely starts with the variable is not replaced");
+    }
     // Code effect analysis and the replace-instruction safety policy.
     {
         using hx::analyze_code;
