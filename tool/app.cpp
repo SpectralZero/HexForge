@@ -3248,6 +3248,41 @@ static void drawWatch(App& app) {
 }
 
 // ── Find what writes/accesses an address (debugger + hardware breakpoint) ─────
+// A trap RIP points just *after* the instruction that touched the address, so the
+// interesting instruction starts some bytes earlier. Decode backward to the
+// instruction boundary that ends exactly at `rip`. Returns false if no boundary
+// is found. This is the single source of truth for "where does the writer start",
+// used by Disasm / Make AOB / Make Sig / +NOP so they can never disagree.
+static bool writer_start(App& app, uintptr_t rip, uintptr_t* start, int* len) {
+    if (start) *start = rip;
+    if (len) *len = 0;
+    uint8_t code[64] = {};
+    const uintptr_t from = rip > 40 ? rip - 40 : rip;
+    if (!app.target.read(from, code, sizeof(code))) return false;
+    const size_t target = (size_t)(rip - from);
+    if (target > sizeof(code)) return false;
+
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    for (size_t c = 0; c <= target; ++c) {
+        size_t off = c;
+        while (off < sizeof(code)) {
+            ZydisDecodedInstruction ins;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, code + off,
+                                                            sizeof(code) - off, &ins)))
+                break;
+            if (off + ins.length == target) {
+                if (start) *start = from + c;
+                if (len) *len = (int)(target - c);
+                return true;
+            }
+            if (off + ins.length > target) break;
+            off += ins.length;
+        }
+    }
+    return false;
+}
+
 // Reconstruct the AOB signature of the instruction that triggered a write. The
 // trap RIP points just after the writing instruction, so we decode backward to
 // find the instruction that ends at RIP, then emit its bytes (plus the next
@@ -3436,9 +3471,13 @@ static void drawFindWrites(App& app) {
             ImGui::Text("%llu", (unsigned long long)hits[i].count);
             ImGui::TableSetColumnIndex(3);
             if (ImGui::SmallButton("Disasm")) {
-                // RIP is just after the write; back up a little so the writer shows.
-                uintptr_t a = hits[i].rip > 24 ? hits[i].rip - 24 : hits[i].rip;
-                snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)a);
+                // Point at the START of the writing instruction, not an arbitrary
+                // few bytes before the trap RIP (that used to land mid-instruction,
+                // so the Disasm tab opened 3-4 bytes past the hit).
+                uintptr_t wstart = hits[i].rip;
+                int wlen = 0;
+                if (!writer_start(app, hits[i].rip, &wstart, &wlen)) wstart = hits[i].rip;
+                snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)wstart);
                 app.pendingTab = "Disasm";
             }
             ImGui::SameLine();

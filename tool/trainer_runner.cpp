@@ -235,6 +235,22 @@ static bool prepare_runner_close() noexcept {
         if (!undone) { g_run->status = "close delayed; code undo remains owned: " + undoError; return false; }
         if (!recoveriesClean) return false;
         if (!g_run->target.detach(&error)) {
+            // A Retired cave (bytes restored, cave memory retained) can never be
+            // released by a live detach by design: its memory is freed only when
+            // the exact target exits. Refusing forever left the window unable to
+            // close (the reported "trainer .exe hangs on X"). Allow the process to
+            // exit when retention is the only debt; the cave memory stays in the
+            // target until it exits, which is exactly the lifetime the rule keeps.
+            const auto owners = g_run->target.exec_allocations();
+            const bool onlyRetired = !owners.empty() &&
+                std::all_of(owners.begin(), owners.end(), [](const hx::ExecAllocationStatus& c) {
+                    return c.life == hx::ExecAllocationLife::Retired;
+                });
+            if (onlyRetired) {
+                g_run->status = "closing with retained executable cave(s); their memory stays in the target until it exits";
+                g_run->attached = false;
+                return true;
+            }
             g_run->status = "close delayed; target cleanup or executable lifetime remains owned: " + error;
             return false;
         }

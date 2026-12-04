@@ -3868,3 +3868,44 @@ invalid type), lua_hook 17/0 (Lua range scope + unloaded-module refusal), ipc
 16/0 (worker responsiveness + concurrent refusal), full `umf_test` 660/0.
 Admission 432/0, data 2363/0, controller 402/0, ui-stack PASS. Manual TEST 44
 scripts the async + scoped flow. Runtime DLL and Studio relinked.
+
+## C.65 Urgent-bug pass: Make Sig already fixed, Disasm anchor, cave span, trainer close
+
+Reviewing the reported urgent bugs against HEAD separated an already-fixed item
+from three real ones.
+
+**Make Sig crash (already fixed, c44781d).** `pattern_match_count` fills only its
+address vector; the shared parallel merge used to index the parallel value vector
+at the same position, so the first real pattern match aborted with "vector
+subscript out of range" in the STL. `run_parallel` now pushes a placeholder value
+when a caller supplies none, and `tests/test_backend.cpp` pins it (a unique
+pattern, a wildcarded pattern, an all-wildcard cap, and an absent pattern all run
+without aborting). The data suite is 2363/0 including those checks. A binary that
+still crashes here predates c44781d; rebuild `hexforge_tool.exe`.
+
+**Find Writes "Disasm" landed mid-instruction (fixed).** It subtracted a fixed 24
+bytes from the trap RIP, which points *after* the writer. When the writer was
+shorter than that, Disasm opened past the hit (the reported 941E4 vs 941E1). Added
+`writer_start()`, which decodes backward to the instruction boundary that ends
+exactly at RIP, and Disasm now opens at that boundary. One helper is now the
+source of truth for "where does the writer start".
+
+**"Create code cave here" 6-byte patch refused (fixed).** `asm_cave_template`
+emitted `jmp newmem` plus `nop` lines to fill the span, so the site replacement
+was `jmp`+`nop` (6 bytes for a 6-byte span). Admission requires a rel32 jump
+replacement to be exactly five bytes and leaves the untouched tail as original,
+so it refused. The template no longer pads the site; it emits only the five-byte
+jump. The warning for a <5-byte span and the review placeholder are unchanged.
+
+**Exported trainer would not close (fixed).** A Retired cave (bytes restored, cave
+memory retained) can never be released by a live detach by design: its memory is
+freed only when the exact target exits. The Studio already had an honest
+"retained-only" close escape; the exported runner did not, so `WM_CLOSE` was
+refused forever and the window had to be killed. The runner now allows the process
+to exit when retention is the only debt, and says so in its status line. Nothing
+is freed early; the cave memory stays in the target until it exits.
+
+Gates after the pass: data 2363/0 (includes the Make Sig regression), build clean
+for `hexforge_tool.exe` and `hexforge_trainer.exe`. Manual re-checks: TEST 35
+(Make Sig), the Disasm-from-Find-Writes path, the cave-generator path, and TEST 25b
+(trainer close).

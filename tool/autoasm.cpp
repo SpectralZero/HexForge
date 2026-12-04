@@ -1925,9 +1925,12 @@ std::string asm_cave_template(uintptr_t addr, int len, const std::string& origLi
                               const std::string& site) {
     std::string siteStr = site.empty() ? ("0x" + hexs(addr)) : site;
 
-    std::string nops;
-    for (int i = 0; i < len - 5; ++i) nops += "  nop\n";
-
+    // Do NOT pad the site with nop lines. Admission certifies the jump as an
+    // exactly-5-byte replacement and leaves any untouched tail as original bytes
+    // (the jump never returns there, and thread-stopped writes refuse a RIP
+    // inside the replaced prefix). Emitting `jmp` + `nop` made the replacement
+    // six bytes and was refused with "rel32 jmp must be exactly five bytes" —
+    // the template and the gate were out of sync.
     std::string warn;
     if (len < 5)
         warn = "// WARNING: only " + std::to_string(len) + " bytes here, but a jmp needs 5.\n"
@@ -1948,7 +1951,6 @@ std::string asm_cave_template(uintptr_t addr, int len, const std::string& origLi
     s += "\n";
     s += siteStr + ":\n";
     s += "  jmp newmem\n";
-    s += nops;
     s += "\n";
     s += "returnhere:\n";
     s += "[DISABLE]\n";
