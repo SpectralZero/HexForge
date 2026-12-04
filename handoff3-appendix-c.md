@@ -3696,3 +3696,63 @@ it.
 
 Admission 432/0, data 2363/0, engine 635/0, controller 402/0, ui-stack PASS, full
 Debug build clean.
+
+---
+
+## C.61 Overlay hook succeeds but nothing draws: placement/draw questions + fixes
+
+### Direct answers
+
+**Placement.** Not hardcoded to (0,0). `draw_overlay_model` sets
+`ImGui::SetNextWindowPos(ImVec2(40,80), ImGuiCond_FirstUseEver)` and
+`SetNextWindowSize(ImVec2(320,0), ImGuiCond_FirstUseEver)`, so the window sits at
+40,80 with a 320px width and auto height. ImGui coordinates are in the frame's
+`io.DisplaySize`, which `ImGui_ImplWin32_NewFrame` derives from the target window's
+client rect.
+
+**Immediate or keyed?** Immediate. It draws every Present once armed and the row
+list is enabled; there is no toggle key. (Studio pushes rows and enables on
+connect.)
+
+### The two real bugs behind "drawing enabled but invisible"
+
+1. **`create_rtv` ignored its HRESULT.** If `CreateRenderTargetView` failed — the
+   classic case is an HDR/10-bit (`R10G10B10A2`) backbuffer, where wrapping buffer 0
+   fails — `g_rtv` stayed null, `OMSetRenderTargets` bound nothing, and every frame
+   rendered into the void while the log still said "drawing enabled". Now
+   `create_rtv` logs the backbuffer format and the exact HRESULT, and the draw block
+   skips (with a log) when there is no RTV instead of pretending to draw.
+2. **DisplaySize could be zero.** If the target window's client rect is unavailable
+   (some borderless/exclusive setups, or the wrong HWND), ImGui lays the UI out
+   against a zero-sized viewport and emits no vertices. Now: after Win32 init, if
+   `io.DisplaySize` is non-positive it falls back to the swapchain buffer size, and
+   the resize hook updates `DisplaySize` from the new width/height.
+
+Also: `io.IniFilename`/`io.LogFilename` are nulled so the overlay never writes
+`imgui.ini`/`imgui.log` into the game's directory, and a one-time diagnostic logs the
+first draw frame's display size and vertex count (`vertices 0` vs `> 0` is the
+decisive signal).
+
+### On your Steam / fullscreen suspicions
+
+Not the cause of "nothing at all": the log proves our Present ran and D3D11 was
+captured, so Steam did not bypass the hook. But two Steam-related things are real:
+the Steam overlay's own Present hook may draw *over* ours (ordering), and Steam can
+`ResizeBuffers` — the resize hook now re-creates the RTV and updates DisplaySize, so
+that path is covered. Borderless vs exclusive does not matter for our hook; exclusive
+fullscreen can hide the window behind the game's own present, which is why borderless
+is the right test.
+
+### What the new log will tell us
+
+- `Overlay: CreateRenderTargetView failed on format N (hr=...)` → HDR/format; needs a
+  format-matched RTV or an sRGB/HDR-aware path.
+- `Overlay: first draw frame: display WxH, vertices V, rtv ok/NULL`.
+  - `vertices 0` with rows pushed → layout/DisplaySize problem.
+  - `rtv NULL` → the RTV bug above.
+  - `vertices > 0` and `rtv ok` but still nothing → present-side (ordering vs the
+    game's own UI, or the window is not the one presenting).
+
+### Gates
+
+Engine 635/0, full Debug build clean.

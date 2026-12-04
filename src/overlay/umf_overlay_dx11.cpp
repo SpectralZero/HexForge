@@ -47,14 +47,31 @@ static bool            g_in_frame   = false;
 static bool            g_block_input = false;
 static UmfOverlayFrameFn g_frame_cb = nullptr;
 
-static void create_rtv() {
-    if (!g_swapchain || !g_device) return;
+/* Create the RTV from the swapchain's buffer 0. Returns false (and logs the exact
+ * reason) if the backbuffer cannot be wrapped — the classic silent-invisible case
+ * is an HDR/10-bit backbuffer whose format the caller assumed was RGBA8, where
+ * CreateRenderTargetView fails and every later draw targets nothing. */
+static bool create_rtv() {
+    if (!g_swapchain || !g_device) return false;
+    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
     ID3D11Texture2D* back = nullptr;
-    if (SUCCEEDED(g_swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                         (void**)&back)) && back) {
-        g_device->CreateRenderTargetView(back, nullptr, &g_rtv);
-        back->Release();
+    HRESULT hr = g_swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    if (FAILED(hr) || !back) {
+        UMF_ERROR("Overlay: GetBuffer(0) failed (hr=0x%08lX)", (unsigned long)hr);
+        return false;
     }
+    D3D11_TEXTURE2D_DESC desc{};
+    back->GetDesc(&desc);
+    hr = g_device->CreateRenderTargetView(back, nullptr, &g_rtv);
+    back->Release();
+    if (FAILED(hr) || !g_rtv) {
+        UMF_ERROR("Overlay: CreateRenderTargetView failed on format %d (hr=0x%08lX); "
+                  "overlay cannot draw over this backbuffer",
+                  (int)desc.Format, (unsigned long)hr);
+        return false;
+    }
+    UMF_INFO("Overlay: RTV ready (%ux%u, format %d)", desc.Width, desc.Height, (int)desc.Format);
+    return true;
 }
 
 /* ── WndProc subclass ── */
@@ -96,17 +113,20 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
         if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&g_device))
             && g_device) {
             g_device->GetImmediateContext(&g_context);
-            create_rtv();
+            const bool rtvOk = create_rtv();
 
             ImGui::CreateContext();
-            ImGui::GetIO().ConfigWindowsMoveFromTitleBarOnly = true;
+            ImGuiIO& io = ImGui::GetIO();
+            io.ConfigWindowsMoveFromTitleBarOnly = true;
+            /* Never write imgui.ini/imgui.log into the game's directory. */
+            io.IniFilename = nullptr;
+            io.LogFilename = nullptr;
             umf_overlay_apply_modern_theme();
 
             HWND hwnd = g_hwnd;
-            if (!hwnd && g_context) {
-                /* Fall back to the swapchain's output window if none given. */
-                DXGI_SWAP_CHAIN_DESC d{};
-                if (SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
+            DXGI_SWAP_CHAIN_DESC d{};
+            if (SUCCEEDED(sc->GetDesc(&d))) {
+                if (!hwnd) hwnd = d.OutputWindow;
             }
             if (hwnd) {
                 g_hwnd = hwnd;
@@ -115,8 +135,17 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
                     hwnd, GWLP_WNDPROC, (LONG_PTR)hk_wndproc);
             }
             ImGui_ImplDX11_Init(g_device, g_context);
+            /* ImGui_ImplWin32_NewFrame sizes the frame from the window client
+             * rect; if the window rect is unavailable (some borderless/exclusive
+             * setups) fall back to the swapchain's buffer size so ImGui does not
+             * lay the UI out against a zero-sized viewport and skip drawing. */
+            if (io.DisplaySize.x <= 0 || io.DisplaySize.y <= 0) {
+                io.DisplaySize = ImVec2((float)(d.BufferDesc.Width ? d.BufferDesc.Width : 1920),
+                                        (float)(d.BufferDesc.Height ? d.BufferDesc.Height : 1080));
+            }
             g_ready = true;
-            UMF_INFO("Overlay: D3D11 swapchain captured; drawing enabled");
+            UMF_INFO("Overlay: D3D11 swapchain captured; drawing enabled (rtv %s)",
+                     rtvOk ? "ok" : "NULL - will not draw");
         } else {
             UMF_WARN("Overlay: Present hook fired but the swapchain is not D3D11 "
                      "(likely a DirectX 12 target); overlay cannot draw here");
@@ -130,8 +159,20 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
         ImGui::NewFrame();
         if (g_frame_cb) g_frame_cb();
         ImGui::Render();
-        g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        ImDrawData* draw = ImGui::GetDrawData();
+        /* Diagnose the invisible-overlay case: log, once, whether a frame with
+         * vertices was actually produced and the size it was laid out against. */
+        static LONG loggedFrames = 0;
+        if (InterlockedIncrement(&loggedFrames) == 1) {
+            const ImGuiIO& io = ImGui::GetIO();
+            UMF_INFO("Overlay: first draw frame: display %.0fx%.0f, vertices %d, rtv %s",
+                     io.DisplaySize.x, io.DisplaySize.y,
+                     draw ? draw->TotalVtxCount : -1, g_rtv ? "ok" : "NULL");
+        }
+        if (g_rtv && draw && draw->TotalVtxCount > 0) {
+            g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+            ImGui_ImplDX11_RenderDrawData(draw);
+        }
     }
 
     return g_orig_present(sc, sync, flags);
@@ -143,7 +184,10 @@ static HRESULT STDMETHODCALLTYPE hk_resize(IDXGISwapChain* sc, UINT count,
                                            UINT flags) {
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
     HRESULT hr = g_orig_resize(sc, count, w, h, fmt, flags);
-    if (g_ready) create_rtv();
+    if (g_ready) {
+        create_rtv();
+        if (w && h) ImGui::GetIO().DisplaySize = ImVec2((float)w, (float)h);
+    }
     return hr;
 }
 
