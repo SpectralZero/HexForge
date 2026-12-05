@@ -33,7 +33,7 @@ std::string encode(const std::string& s, bool utf16) {
 
 bool string_replace_preview(const Target& target, const std::string& needle, bool utf16,
                             bool writable_only, size_t cap, StringReplacePreview& out,
-                            std::string* error) {
+                            std::string* error, uintptr_t lo, uintptr_t hi) {
     if (error) error->clear();
     out = {};
     if (needle.empty()) { if (error) *error = "nothing to search for"; return false; }
@@ -44,17 +44,27 @@ bool string_replace_preview(const Target& target, const std::string& needle, boo
 
     const size_t plen = pat.size();
     const size_t overlap = plen > 1 ? plen - 1 : 0;
+    const bool scoped = hi > lo;
     std::vector<uint8_t> buf;
     for (const auto& r : target.regions()) {
         if (writable_only ? !region_writable(r) : !region_readable(r)) continue;
-        if (r.size < plen) continue;
+        // Intersect the region with the requested range, if any.
+        uintptr_t start = r.base;
+        uintptr_t end = r.base + r.size;
+        if (scoped) {
+            if (start < lo) start = lo;
+            if (end > hi) end = hi;
+            if (end <= start) continue;
+        }
+        const size_t regionLen = (size_t)(end - start);
+        if (regionLen < plen) continue;
         size_t off = 0;
-        while (off < r.size) {
-            size_t want = r.size - off;
+        while (off < regionLen) {
+            size_t want = regionLen - off;
             if (want > kChunk) want = kChunk;
-            const bool last = (off + want >= r.size);
+            const bool last = (off + want >= regionLen);
             buf.resize(want);
-            if (!target.read(r.base + off, buf.data(), want)) {
+            if (!target.read(start + off, buf.data(), want)) {
                 off += want;   // skip an unreadable window, keep going
                 continue;
             }
@@ -64,7 +74,7 @@ bool string_replace_preview(const Target& target, const std::string& needle, boo
             for (size_t i = 0; i + plen <= limit; ++i) {
                 if (std::memcmp(buf.data() + i, pat.data(), plen) != 0) continue;
                 if (out.addresses.size() >= cap) { out.truncated = true; out.matches = out.addresses.size(); return true; }
-                out.addresses.push_back(r.base + off + i);
+                out.addresses.push_back(start + off + i);
             }
             if (last) break;
             off += (want > overlap ? want - overlap : want);

@@ -25,10 +25,13 @@ struct StringReplacePreview {
 };
 
 // Scan `needle` (ASCII, or UTF-16LE when `utf16`) across the target. `writable_only`
-// restricts to writable regions (the usual case for editable strings).
+// restricts to writable regions (the usual case for editable strings). When
+// `hi > lo` the scan is confined to [lo, hi), which is what makes a scoped
+// replacement practical (and keeps a self-scan from matching the tool's own
+// needle buffer when the target is this process).
 bool string_replace_preview(const Target& target, const std::string& needle, bool utf16,
                             bool writable_only, size_t cap, StringReplacePreview& out,
-                            std::string* error = nullptr);
+                            std::string* error = nullptr, uintptr_t lo = 0, uintptr_t hi = 0);
 
 // Replace exactly the addresses the operator previewed. Apply verifies each one
 // still contains `needle` (two-pass: validate all, then write all) and refuses

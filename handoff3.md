@@ -1451,6 +1451,35 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   tests (done), plus the observational rows; timer scaling only if a hook design
   is accepted.
 
+#### D design note — reversible timer scaling (spike, not wired into the default)
+
+Timer scaling is a *new injection feature*, not a UX fix, and it is deliberately
+not shipped in the default binary. The design, so a future spike starts from a
+safe frame:
+
+- **Targets.** `QueryPerformanceCounter` (the dominant game clock),
+  `GetTickCount64`/`GetTickCount`, and `timeGetTime`. Hook them through the same
+  certified-but-author-gated path as a raw detour (kind 4), never the certified
+  admission path.
+- **Transform.** A cave computes `scaled = t0 + (real - t0) * rate`, where `t0` is
+  captured on install and `real` is the original return. Because the scaled time
+  must stay **monotonic**, the cave keeps the last published value and returns
+  `max(last, scaled)` under a lock-free compare. A decreasing rate must never
+  move time backwards or the engine sees time travel.
+- **Scope of the risk (why Advanced-only).** Audio (DirectSound/XAudio run their
+  own clocks), physics integration, and anti-cheat all observe time. A wrong rate
+  desyncs audio and can make physics tunnel. The hook therefore requires the same
+  explicit acknowledgement as a raw detour, is labelled experimental, defaults to
+  rate 1.0, and is capped to a small range (e.g. 0.25..4.0).
+- **Test plan for a spike.** A pure `scale_time(last, real, t0, rate)` helper is
+  unit-testable for monotonicity across a fuzz of inputs; the live hook is proven
+  on a throwaway process (a `Sleep`-loop child that reports QPC deltas) before it
+  is ever offered against a real game.
+- **Not done here:** no timer hook is implemented in this build. Shipping one
+  without the monotonic fuzz test and a child-process proof would trade stability
+  for a checkbox, which is the opposite of this project's rule.
+
+
 ### E — Struct and disassembly analysis
 
 - **Goal.** Flat C++ struct codegen with assertions, typed editable
@@ -1489,6 +1518,40 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
 - **Done looks like.** Emitted C++ compiles and asserts offsets (**done**); XREFs
   persist by module+RVA across restarts (**done**); admitted ISA forms are
   decode- **and execution**-verified (**done**).
+
+#### E design note — widening cave admission with a flag/stack effect model
+
+Today cave publication admits exactly one body: `mov eax, imm32; jmp rel32`
+(10 bytes), because it provably changes neither the stack nor the flags and ends
+on the exact continuation. `replace_instructions` already wraps arbitrary user
+code in `pushfq`/`popfq` and refuses unbalanced stacks, so the *authoring* side is
+wider than the *admission* side. Closing that gap safely needs a real effect
+model, not a looser byte test:
+
+- **Model.** `tool/code_effects.cpp` already decodes a block with Zydis and reports
+  `writesFlags`, `stackBalanced`, and a detail string. Extend it to a per-body
+  verdict `cave_body_safe(body, continuation)` that requires: (a) decodes fully
+  with no invalid instruction; (b) stack pointer delta is 0 at the terminal jump
+  (balanced, including the `pushfq/popfq` wrapper); (c) the terminal control
+  transfer is a jump to exactly `continuation`; (d) flags are either preserved
+  (no writer, or wrapped in pushfq/popfq) or explicitly declared clobbered by an
+  author who accepted it; (e) no `call`/`ret` that would corrupt the return path.
+- **Admission change.** `install_body` would call `cave_body_safe` instead of the
+  fixed five-byte-jump rule for the *cave* entry, keeping the in-place
+  `mov eax, imm32` and absolute/rel32 entry rules unchanged. The certificate
+  records the flag/stack verdict so the byte undo re-checks it (a body whose
+  model changes on a rebuilt game is refused, not trusted).
+- **Tests before any widening.** A matrix of bodies: balanced stack + preserved
+  flags (admit), unbalanced stack (refuse), clobbered flags without wrapper
+  (refuse unless advanced), terminal jump to the wrong address (refuse), an
+  undecodable tail (refuse), and a body that falls through instead of jumping
+  (refuse). Every case runs against the pure model and a fixture, exactly like the
+  current certified-body tests.
+- **Not done here:** the model is designed, not wired into admission. Widening
+  the publisher is the highest-risk change in the tool; it lands only with the
+  full refusal matrix above, so a wider encoder can never silently widen what may
+  be written.
+
 
 ### F — Lua workbench and local packaging
 
@@ -1573,29 +1636,46 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
     The Auto-Track hotkeys now refuse to narrow a truncated set and tell the
     operator to use a typed scan, and a superseded next-scan reports the live set
     size instead of a misleading zero.
+  - **Toggleable Lua cheats (trainer kind 5).** A cheat can carry an ENABLE and
+    an optional DISABLE Lua chunk. Studio runs the enable chunk over the async
+    `evalLua` path when the cheat is switched on and the disable chunk when it is
+    switched off, so a working script becomes a permanent, overlay-toggleable
+    row. Rows load DISARMED (opening a file never runs a script), and a row with
+    no enable chunk is refused by both the parser and the serializer. The
+    exported runner does not embed a Lua sandbox, so kind 5 shows "Studio only"
+    there and its toggle is disabled — the honest boundary.
+  - **Studio mod packager.** `tool/mod_packager.{hpp,cpp}` validates a `mod.json`
+    (name/version, native-or-lua type with a matching `.dll`/`.lua` entry,
+    category/audience vocabulary) and emits a single-file `.umf` container
+    (manifest + entry). Reading re-validates and refuses truncated, tampered,
+    overlong or trailing-byte packages, never returning a partial mod. The
+    Runtime tab has a Package a mod section.
+  - **Scoped, previewed string replacement.** `tool/string_replace.{hpp,cpp}`
+    previews a bounded list of match addresses (readable or writable scope,
+    chunked with overlap so a boundary match is neither missed nor double
+    counted). Apply rewrites exactly the reviewed addresses, verifying each still
+    holds the search text first (two-pass, atomic refusal), and requires an
+    equal encoded length so nothing shifts.
 - **Deliberately not done (and not stubbed).**
   - **Visual hook argument inspection.** The Lua hook dispatch stub already spills
     and forwards up to four integer register arguments (RCX/RDX/R8/R9) and returns
     the callback's first result, but Studio has no visual inspector; stack and
     floating-point arguments are not forwarded (documented limitation).
-  - **Local mod packaging.** Runtime manifest parsing and capability-enforcing
-    loading exist (`src/mods/umf_manifest.c`, `src/mods/umf_mod_loader.c`, with
-    tests), but there is no Studio packager/exporter and nothing produces a
-    distributable package.
-  - **Scoped, previewed string replacement.** The scanner can find strings;
-    replacement with a scope preview is not implemented.
-  - **Expanded CT UI.** Import covers value cheats only, with pointer chains and
-    AA scripts reported rather than executed; there is no table-tree editor.
-- **Tests.** `test_lua_text.cpp`, `test_ct_import.cpp`, `test_trainer_layout.cpp`
-  and the trainer tests run in the data gate (2363/0); `test_scan.c` adds the
-  exact-i64 checks and runs in `umf_test` (639/0). Admission 432/0, controller
-  402/0, ui-stack PASS.
+  - **Expanded CT UI (table-tree editor).** Import covers value cheats only, with
+    pointer chains and AA scripts reported rather than executed; there is no
+    table-tree editor. The import model is ready to hang a tree on; the editor is
+    a self-contained UI milestone.
+- **Tests.** `test_lua_text.cpp`, `test_ct_import.cpp`, `test_trainer_layout.cpp`,
+  `test_mod_packager.cpp`, the trainer kind-5 round-trip and the string-replace
+  checks run in the data gate (2385/0); `test_scan.c` adds the exact-i64 checks and
+  runs in `umf_test` (662/0). Admission 432/0, controller 402/0, ui-stack PASS.
 - **Manual rows.** Tests 40 (CT import), 41 (REPL history + error line) and 42
   (layout reaches the exported .exe) in `manual_tests.md`; the `umf.scan()` path
   is exercised by the scanner suite rather than a manual row.
-- **Blocking.** None for the implemented parts. The four "not done" items above
-  remain open Phase F scope; none is required by the F1/F2 exit gate, which the
-  implemented REPL plus exact typed cancellable scan satisfy.
+- **Blocking.** None for the implemented parts. The two remaining Phase F items
+  (hook-argument inspector, CT table-tree editor) are self-contained UI
+  milestones; none is required by the F1/F2 exit gate, which the implemented REPL
+  plus exact typed cancellable scan satisfy.
 - **Done looks like.** A REPL (done), a cancellable `umf.scan()` with exact typed
   i64 results (done), and CT/layout tooling that validates before it writes
   (done for value cheats and layout). Packaging and string replacement remain the

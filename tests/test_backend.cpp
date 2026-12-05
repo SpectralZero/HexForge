@@ -3017,13 +3017,15 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
             hay.replace(150, needle.size(), needle);
 
             hx::StringReplacePreview prev;
-            bool okPrev = hx::string_replace_preview(self, needle, false, true, 64, prev, &error);
+            const uintptr_t lo = (uintptr_t)hay.data();
+            const uintptr_t hi = lo + hay.size();
+            bool okPrev = hx::string_replace_preview(self, needle, false, true, 64, prev, &error, lo, hi);
             const uintptr_t a0 = (uintptr_t)hay.data() + 10;
             const uintptr_t a1 = (uintptr_t)hay.data() + 150;
             const bool found = std::find(prev.addresses.begin(), prev.addresses.end(), a0) != prev.addresses.end() &&
                                std::find(prev.addresses.begin(), prev.addresses.end(), a1) != prev.addresses.end();
-            check(okPrev && !prev.truncated && found,
-                  "string replace: preview finds both heap occurrences (" +
+            check(okPrev && !prev.truncated && found && prev.matches == 2,
+                  "string replace: scoped preview finds both heap occurrences (" +
                   std::to_string(prev.matches) + " total)");
 
             // Different length is refused before any write.

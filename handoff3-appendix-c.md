@@ -3948,3 +3948,45 @@ Tests: `umf_test` 662/0 (includes the pointer-chain checks), admission 432/0, da
 2363/0 (the native-detach suite is the documented single-step flake; a rerun is
 clean), controller 402/0, ui-stack PASS. `umf_runtime.dll`, `hexforge_tool.exe`,
 and `hexforge_trainer.exe` built. Manual TEST 45 scripts auto-run + pointer freeze.
+
+## C.67 Phase 2 item 6 (Lua cheat) + packager + string replace; D/E design notes
+
+**Lua script cheat (trainer kind 5).** New kind with an ENABLE and optional
+DISABLE Lua chunk. Studio's Trainer has "Add Lua cheat" and an editor; the
+Freeze/toggle runs the enable chunk through the async evalLua worker and the
+disable chunk on un-toggle, one in-flight chunk per cheat, and a failed enable
+reverts the toggle off with the error in Log. The in-game overlay toggle drives
+the same Studio path, so a Lua cheat is switchable in-game. Rows load DISARMED
+(serializer and parser both force freeze=false), a row with no enable chunk is
+refused on save and on load, and the exported runner (no Lua sandbox) shows
+"Studio only" and disables the toggle. This is the boundary stated earlier:
+Studio/injected Lua first, standalone sandbox later.
+
+**Studio mod packager.** `tool/mod_packager.{hpp,cpp}`: strict manifest validation
+(name/version; native-or-lua type with a matching .dll/.lua entry; category and
+audience vocabulary) and a single-file UMFPAK1 container. read_mod_package
+re-validates and refuses truncated, tampered, overlong or trailing-byte
+containers. Runtime tab has manifest/entry/output pickers, Validate, and Package.
+
+**Scoped previewed string replacement.** `tool/string_replace.{hpp,cpp}`:
+preview collects a bounded address list (readable or writable scope, chunked with
+overlap so boundary matches are neither missed nor double-counted); apply rewrites
+exactly the reviewed addresses, verifying each still holds the text first
+(two-pass, atomic refusal), and requires equal encoded length. Same-length keeps
+the operation from shifting or overwriting neighbouring bytes.
+
+**Phase D / Phase E.** Design notes added in handoff3 §10 rather than code. Timer
+scaling (D) needs a monotonic scaled clock, a child-process proof, and an
+Advanced gate; cave widening (E) needs a per-body flag/stack/continuation verdict
+and a full refusal matrix before admission is loosened. Neither is wired into this
+build: loosening the publisher or hooking QPC without those proofs trades the
+project's fail-closed stability for a checkbox.
+
+**Status of the big UI items.** The CT table-tree editor and the visual hook
+argument inspector remain open, self-contained UI milestones; the underlying data
+(CT import model, the hook stub's four spilled integer args) already exists to
+build on.
+
+Tests: data 2385/0 (kind-5 round-trip + refusals, 14 packager checks, 4 string
+replace checks), umf_test 662/0, admission 432/0, controller 402/0, ui-stack PASS.
+`umf_runtime.dll`, `hexforge_tool.exe`, `hexforge_trainer.exe` built.

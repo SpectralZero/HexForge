@@ -75,6 +75,7 @@ in the middle of a test.
 | 43 | Raw detour infinite-ammo trainer survives a restart | 20 | 35 |
 | 44 | A Lua scan runs in the background and can be scoped | 10 | 41 |
 | 45 | Auto-run a saved Lua script and freeze through a pointer chain | 12 | 41 |
+| 46 | Toggle a Lua cheat from the Trainer and in-game overlay | 10 | 41 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2315,6 +2316,54 @@ Step 2 observed: ___
 Step 3 observed: ___
 Step 4 observed: ___
 Step 5 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 46: Toggle a Lua cheat from the Trainer and in-game overlay
+
+**What it proves:** a working Lua script becomes a saved Trainer row you can switch
+on/off from the Trainer list and from the in-game overlay, not only on injection.
+
+**Prerequisites:** injected runtime connected; a working Lua enable script (for
+example the ammo floor freeze using `umf.scan`/`on_frame`).
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Trainer tab, click **Add Lua cheat**.
+   Expected: a new row labelled "Lua cheat", Type column "lua", Current "off".
+
+2. Open the row's **i** popup. Paste your ENABLE chunk, and a DISABLE chunk that
+   undoes it (e.g. `umf.off_frame(id)`). Close the popup.
+3. Tick the row's **Freeze** box.
+   Expected: Current shows "running" then "ON"; the script's effect applies in-game.
+4. Open the in-game overlay (Show in-game overlay if needed) and toggle the same row.
+   Expected: the row's Current flips ON/off and the effect follows.
+5. Click **Save** and reload the trainer file (Load).
+   Expected: the Lua row reloads DISARMED (Current "off") and does not run a script
+   on load; ticking Freeze re-arms it.
+6. (Optional) Export Trainer (.exe) and open it.
+   Expected: the Lua row shows "Studio only" and its toggle is disabled.
+
+**PASS if:** the cheat toggles from the Trainer and the overlay, loads disarmed, and
+never runs automatically just because the file was opened.
+
+**FAIL if:** the script runs on load, the overlay toggle does nothing, or the game
+is disturbed when the row is saved/reloaded.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Step 6 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___
