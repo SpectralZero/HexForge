@@ -4,7 +4,7 @@
 #include "../tool/autoasm.hpp"
 #include "../tool/code_effects.hpp"
 #include "../tool/trainer.hpp"
-#include "../tool/trainer.hpp"
+#include "../tool/string_replace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3001,6 +3001,59 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
             self.detach(&error);
         } else {
             check(false, "auto-track: could not attach to self: " + error);
+        }
+    }
+    // Scoped, previewed string replacement (real process). A unique token in a
+    // writable heap buffer is previewed, then replaced in place with a same-length
+    // value. A different-length replacement and a stale match count are refused.
+    {
+        hx::Target self;
+        std::string error;
+        if (self.attach(static_cast<unsigned int>(GetCurrentProcessId()), error)) {
+            std::string hay(256, 'x');
+            const std::string needle = "UNIQUE_HF_TOKEN_4711";
+            const std::string same = "UNIQUE_HF_T0KEN_4711";   // same length, one char differs
+            hay.replace(10, needle.size(), needle);
+            hay.replace(150, needle.size(), needle);
+
+            hx::StringReplacePreview prev;
+            bool okPrev = hx::string_replace_preview(self, needle, false, true, 64, prev, &error);
+            const uintptr_t a0 = (uintptr_t)hay.data() + 10;
+            const uintptr_t a1 = (uintptr_t)hay.data() + 150;
+            const bool found = std::find(prev.addresses.begin(), prev.addresses.end(), a0) != prev.addresses.end() &&
+                               std::find(prev.addresses.begin(), prev.addresses.end(), a1) != prev.addresses.end();
+            check(okPrev && !prev.truncated && found,
+                  "string replace: preview finds both heap occurrences (" +
+                  std::to_string(prev.matches) + " total)");
+
+            // Different length is refused before any write.
+            size_t replaced = 0;
+            check(!hx::string_replace_apply(self, prev, needle, "short", false, replaced, &error) &&
+                  replaced == 0,
+                  "string replace: a different-length replacement is refused with no writes");
+
+            // A stale preview (an address changed since preview) is refused atomically.
+            const char saved = hay[10];
+            hay[10] = 'Z';
+            size_t staleReplaced = 0;
+            const bool staleRefused = !hx::string_replace_apply(self, prev, needle, same, false,
+                                                                staleReplaced, &error) &&
+                                      staleReplaced == 0;
+            hay[10] = saved;
+            check(staleRefused, "string replace: a stale preview is refused with no writes");
+
+            // Correct apply rewrites exactly the previewed occurrences (this also
+            // rewrites the tool's own needle copy when target == self; that copy is
+            // not consulted afterwards).
+            const bool applied = hx::string_replace_apply(self, prev, needle, same, false, replaced, &error);
+            check(applied && replaced == prev.matches && hay.compare(10, same.size(), same) == 0 &&
+                  hay.compare(150, same.size(), same) == 0,
+                  "string replace: apply rewrites the previewed heap occurrences in place (replaced=" +
+                  std::to_string(replaced) + ")");
+
+            self.detach(&error);
+        } else {
+            check(false, "string replace: could not attach to self: " + error);
         }
     }
     // Cancellable Auto Asm scan: the UI freeze report was a synchronous module AOB

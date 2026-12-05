@@ -214,6 +214,7 @@ add_executable(hexforge_tool WIN32
     tool/lua_text.cpp
     tool/trainer_layout.cpp
     tool/mod_packager.cpp
+    tool/string_replace.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tests/test_backend.cpp
@@ -303,6 +304,7 @@ add_executable(hexforge_data_test
     tool/lua_text.cpp
     tool/trainer_layout.cpp
     tool/mod_packager.cpp
+    tool/string_replace.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp
     tool/debug_controller.cpp
