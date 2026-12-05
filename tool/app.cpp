@@ -16,6 +16,7 @@
 #include "recipe.hpp"
 #include "ct_import.hpp"
 #include "ct_tree.hpp"
+#include "hook_expr.hpp"
 #include "lua_text.hpp"
 #include "mod_packager.hpp"
 #include "../tests/test_trainer.hpp"
@@ -573,6 +574,10 @@ struct App {
     // settings
     int accent = 0;              // 0 violet, 1 teal, 2 amber, 3 crimson
     bool settingsLoaded = false;
+    // Expert mode: the operator accepted the one-time risk acknowledgement, so
+    // newly created advanced features are pre-acknowledged instead of blocked.
+    bool expertMode = false;
+    bool expertPromptOpen = false;
 
     // toast notifications
     struct Toast { std::string text; double expire; };
@@ -600,7 +605,7 @@ struct App {
     bool luaPendingRepl = false;
     int luaPendingCheat = -1;   // >=0: the reply belongs to this Lua cheat's toggle
     bool luaPendingEnable = false;
-    float rtLogHeight = 220.0f;   // resizable Runtime log-stream height
+    float rtLogHeight = 300.0f;   // resizable Runtime log-stream height
     // Auto-run a saved script when the runtime connects. Persisted in the ini so
     // a permanent cheat script runs on every injection without pasting it.
     char luaScriptPath[MAX_PATH] = "";
@@ -2357,6 +2362,13 @@ static void revert_patch(App& app, size_t idx) {
 // autoasm (so the probe and the tests exercise the exact product path), record
 // it in the patch list, and report the outcome.
 static bool install_auto_detour(App& app, uintptr_t site) {
+    // A live Find Writes watch holds the debugger mutation barrier, so a code
+    // patch cannot be installed until it is stopped. Say so plainly instead of
+    // letting the allocator fail with an opaque "could not allocate a cave".
+    if (hx::debugger_process_reserved(app.target.pid())) {
+        app.addlog("detour: a Find Writes/debugger session is still active; stop the watch first "
+                   "(the target must be free of a live hardware-watch barrier before patching code)");
+    }
     auto detour = hx::install_detour(app.target, site);
     if (!detour.ok) {
         app.addlog("detour refused: " + detour.error);
@@ -4317,8 +4329,7 @@ static void overlay_poll_toggles(App& app) {
 
 /* Extract and unescape a string field from a small JSON object. Used to show the
  * real Lua error from evalLua's reply, which the runtime now includes. */
-static std::string json_string_field(const std::string& json, const char* key) {
-    std::string pat = std::string("\"") + key + "\":\"";
+static std::string json_string_field(const std::string& json, const char* key) {    std::string pat = std::string("\"") + key + "\":\"";
     size_t p = json.find(pat);
     if (p == std::string::npos) return {};
     p += pat.size();
@@ -4493,29 +4504,37 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     // No-code "force return" hook: god mode / all-weapon by making a function
     // return a constant. Builds a tiny Lua call under the hood.
     {
-        static char hkAddr[32] = "";
+        static char hkAddr[96] = "";
         static int hkRet = 0;
         ImGui::TextUnformatted("Quick hook (force a function to return a value):");
-        ImGui::SetNextItemWidth(170);
-        ImGui::InputTextWithHint("##hka", "function address (hex)", hkAddr, sizeof(hkAddr));
+        ImGui::SetNextItemWidth(220);
+        ImGui::InputTextWithHint("##hka", "address: 7FF6.. | 0x7FF6.. | mod.exe+1A2B | dll!func",
+                                 hkAddr, sizeof(hkAddr));
         ImGui::SameLine();
         ImGui::SetNextItemWidth(90);
         ImGui::InputInt("returns", &hkRet);
         ImGui::SameLine();
         if (!connected) ImGui::BeginDisabled();
         if (ImGui::Button("Install hook") && hkAddr[0]) {
-            char code[256];
-            snprintf(code, sizeof(code),
-                     "umf.hook(0x%s, function() return %d end); umf.log('hook installed')",
-                     hkAddr, hkRet);
-            std::string params = "{\"code\":\"" + json_escape(code) + "\"}";
-            std::string err;
-            std::string res = app.rt.call("evalLua", params, err);
-            app.rtOutput = res.empty() ? ("error: " + err) : res;
-            app.toast("hook installed");
+            // Turn whatever the operator typed into a valid Lua address expression.
+            // The old code emitted `umf.hook(0x%s, ...)` verbatim, so "0x..." became
+            // "0x0x..." (a Lua syntax error) and a module+offset never resolved.
+            std::string expr = hx::hook_target_expr(hkAddr);
+            if (expr.empty()) {
+                app.addlog(std::string("quick hook: '") + hkAddr +
+                           "' is not an address, 0x address, module+offset, or dll!func");
+            } else {
+                char code[512];
+                snprintf(code, sizeof(code),
+                         "local _t = %s\n"
+                         "if _t then umf.hook(_t, function() return %d end); umf.log('hook installed at ' .. string.format('%%X', _t))\n"
+                         "else umf.log('quick hook: target did not resolve') end\n",
+                         expr.c_str(), hkRet);
+                lua_submit(app, code, false);
+                app.toast("installing hook...");
+            }
         }
         if (!connected) ImGui::EndDisabled();
-        ImGui::SameLine();
         ImGui::TextDisabled("e.g. make TakeDamage/IsDead return 0 = god mode. Use 'Hooks' above to list.");
     }
 
@@ -4764,7 +4783,7 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
                         "scan_next/scan_addr/scan_value, on_frame/off_frame. umf.nop returns the original bytes.");
 
     ImGui::TextUnformatted("Response:");
-    ImGui::BeginChild("rtresp", ImVec2(0, 110), true);
+    ImGui::BeginChild("rtresp", ImVec2(0, 160), true);
     ImGui::TextWrapped("%s", app.rtOutput.empty() ? "(no response yet)" : app.rtOutput.c_str());
     ImGui::EndChild();
 
@@ -4778,7 +4797,7 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
         app.hookInspectJson = hres.empty() ? ("error: " + herr) : hres;
         app.hookInspectAt = (GetTickCount64() / 1000.0) + 0.25;
     }
-    ImGui::BeginChild("hookinsp", ImVec2(0, 120), true);
+    ImGui::BeginChild("hookinsp", ImVec2(0, 150), true);
     {
         const std::string& j = app.hookInspectJson;
         if (j.empty()) ImGui::TextDisabled("(connect to a runtime and install a umf.hook to see hits)");
@@ -5394,6 +5413,34 @@ static void draw_ct_node(App& app, int id, bool* removedSelf) {
     const char* icon = n->folder ? "[D] " : "";
     const bool open = ImGui::TreeNodeEx("##node", flags, "%s%s", icon, n->name.c_str());
 
+    // Drag a node: folders and items can both be dragged.
+    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
+        ImGui::SetDragDropPayload("CT_NODE", &id, sizeof(int));
+        ImGui::Text("Move: %s", n->name.c_str());
+        ImGui::EndDragDropSource();
+    }
+    // Drop onto a node: a folder receives children; an item means "same folder as
+    // this item", which is how you reorder or move next to a sibling.
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("CT_NODE")) {
+            const int src = *(const int*)p->Data;
+            if (src != id) {
+                if (n->folder) app.ctTree.move(src, id, 0);
+                else {
+                    const hx::CtTreeNode* srcNode = app.ctTree.find(src);
+                    const hx::CtTreeNode* dstNode = app.ctTree.find(id);
+                    if (srcNode && dstNode) {
+                        // Insert just before the target within its parent.
+                        auto sibs = app.ctTree.children_of(dstNode->parent);
+                        int at = 0;
+                        for (size_t k = 0; k < sibs.size(); ++k) if (sibs[k] == id) { at = (int)k; break; }
+                        app.ctTree.move(src, dstNode->parent, at);
+                    }
+                }
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
     if (ImGui::BeginPopupContextItem("##ctx")) {
         if (ImGui::MenuItem("Rename")) {
             app.ctTreeRenaming = id;
@@ -5473,6 +5520,16 @@ static void draw_ct_tree(App& app) {
         draw_ct_node(app, root, &removed);
         if (removed) break;
     }
+    // Dropping on the empty area below the tree moves the node to the root, so
+    // you can promote an entry out of a folder by dragging it to blank space.
+    ImGui::Dummy(ImVec2(-1, 24));
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("CT_NODE")) {
+            const int src = *(const int*)p->Data;
+            app.ctTree.move(src, -1, 1 << 20);
+        }
+        ImGui::EndDragDropTarget();
+    }
     ImGui::EndChild();
 }
 
@@ -5497,14 +5554,17 @@ static void drawTrainer(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Add raw detour")) {
         // Unproven injection: defaults to NOT acknowledged, so Enable refuses until
-        // the operator ticks the box in the cheat's editor.
+        // the operator ticks the box in the cheat's editor. In expert mode the
+        // one-time acceptance already covers it, so it starts acknowledged.
         Cheat c;
         c.kind = 4;
-        c.advanced = false;
+        c.advanced = app.expertMode;
         strcpy_s(c.label, "raw detour");
         app.cheats.push_back(c);
         app.hotkeysDirty = true;
-        app.addlog("raw detour added: fill in location pattern + code, then tick the acknowledgement");
+        app.addlog(app.expertMode
+            ? "raw detour added (expert mode: pre-acknowledged)"
+            : "raw detour added: fill in location pattern + code, then tick the acknowledgement");
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Inject your own code at a pattern-resolved site. Unproven; requires\n"
@@ -6013,9 +6073,9 @@ static void save_settings(App& app) {
     std::wstring path = exe_dir() + L"hexforge.ini";
     char text[1024];
     int count = snprintf(text, sizeof(text),
-        "accent=%d\nwritableOnly=%d\nluaRunOnConnect=%d\nluaScriptPath=%s\n",
+        "accent=%d\nwritableOnly=%d\nluaRunOnConnect=%d\nexpertMode=%d\nluaScriptPath=%s\n",
         app.accent, app.writableOnly ? 1 : 0, app.luaRunOnConnect ? 1 : 0,
-        app.luaScriptPath);
+        app.expertMode ? 1 : 0, app.luaScriptPath);
     std::string error;
     if (count < 0 || (size_t)count >= sizeof(text) ||
         !hx::save_file(path, std::string_view(text, (size_t)count), &error))
@@ -6036,6 +6096,7 @@ static void load_settings(App& app) {
         if (k == "accent") app.accent = atoi(v.c_str());
         else if (k == "writableOnly") app.writableOnly = atoi(v.c_str()) != 0;
         else if (k == "luaRunOnConnect") app.luaRunOnConnect = atoi(v.c_str()) != 0;
+        else if (k == "expertMode") app.expertMode = atoi(v.c_str()) != 0;
         else if (k == "luaScriptPath") snprintf(app.luaScriptPath, sizeof(app.luaScriptPath), "%s", v.c_str());
     }
 }
@@ -6065,6 +6126,40 @@ static void drawSettings(App& app) {
     ImGui::Separator();
     if (ImGui::Checkbox("Default scans to writable memory only", &app.writableOnly)) save_settings(app);
     ImGui::TextDisabled("Writable-only is faster and finds values; untick to also scan read-only/code.");
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Expert mode");
+    bool expert = app.expertMode;
+    if (ImGui::Checkbox("Expert mode (advanced features pre-acknowledged)", &expert)) {
+        if (expert) app.expertPromptOpen = true;   // confirm before enabling
+        else { app.expertMode = false; save_settings(app); app.toast("expert mode off"); }
+    }
+    ImGui::TextDisabled("When on, dangerous features (raw detours, unchecked code replacement) are\n"
+                        "allowed after a single acceptance instead of being blocked per item. You can still\n"
+                        "be prompted per item. Turning it off does not disarm anything already applied.");
+    if (app.expertMode)
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1), "Expert mode is ON - the target may be corrupted by your own patches.");
+    if (app.expertPromptOpen) {
+        ImGui::OpenPopup("Confirm expert mode");
+        app.expertPromptOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Confirm expert mode", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1),
+                           "Advanced Feature: this may crash or corrupt the target.");
+        ImGui::TextWrapped("Expert mode removes per-item acknowledgement blockers for dangerous "
+                           "features. You accept responsibility for any damage. Nothing here is "
+                           "certified for arbitrary code.");
+        ImGui::Separator();
+        if (ImGui::Button("I understand the risk", ImVec2(200, 0))) {
+            app.expertMode = true;
+            save_settings(app);
+            app.addlog("expert mode ON (risk acknowledged)");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
 
     ImGui::Separator();
     ImGui::TextUnformatted("Rights");
@@ -6189,9 +6284,13 @@ static void drawUI(App& app) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
+    // The window itself never scrolls: the header and tab bar stay pinned, and
+    // each tab page scrolls inside its own child. Previously the whole window
+    // scrolled, so scrolling pushed the tab bar off-screen.
     ImGui::Begin("Hexforge##main", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     // header
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.49f, 0.36f, 1.0f, 1.0f));
@@ -6204,6 +6303,11 @@ static void drawUI(App& app) {
     ImGui::SameLine(ImGui::GetContentRegionAvail().x - 240);
     ImGui::TextColored(hx::is_elevated() ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1, 0.71f, 0.33f, 1),
                        hx::is_elevated() ? "ADMIN" : "not elevated");
+    if (app.expertMode) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1, 0.45f, 0.3f, 1), "| EXPERT");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Expert mode: dangerous features are pre-acknowledged.");
+    }
     ImGui::SameLine();
     if (app.target.attached())
         ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "attached pid %u", app.target.pid());
@@ -6295,29 +6399,41 @@ static void drawUI(App& app) {
     drawTargets(app);
     ImGui::SameLine();
 
-    ImGui::BeginChild("right", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
-    if (ImGui::BeginTabBar("tabs")) {
+    ImGui::BeginChild("right", ImVec2(0, 0), false);
+    if (ImGui::BeginTabBar("tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
         auto tabFlags = [&](const char* name) -> ImGuiTabItemFlags {
             return (pendingThisFrame && strcmp(pendingThisFrame, name) == 0) ? ImGuiTabItemFlags_SetSelected : 0;
         };
-        if (ImGui::BeginTabItem("Wizard")) { drawWizard(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Scanner")) { drawScanner(app); ImGui::EndTabItem(); }
-        ImGuiTabItemFlags trFlags = app.gotoTrainer ? ImGuiTabItemFlags_SetSelected : tabFlags("Trainer");
-        if (ImGui::BeginTabItem("Trainer", nullptr, trFlags)) { drawTrainer(app); ImGui::EndTabItem(); }
-        app.gotoTrainer = false;
-        if (ImGui::BeginTabItem("Watch")) { drawWatch(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Pointer Scan", nullptr, tabFlags("Pointer Scan"))) { drawPointerScan(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Find Writes", nullptr, tabFlags("Find Writes"))) { drawFindWrites(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Disasm", nullptr, tabFlags("Disasm"))) { drawDisasm(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Auto Asm", nullptr, tabFlags("Auto Asm"))) { drawAutoAsm(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Hex", nullptr, tabFlags("Hex"))) { drawHex(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Struct")) { drawStruct(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Memory Map")) { drawMemoryMap(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Modules")) { drawModules(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Runtime")) { drawRuntime(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Settings")) { drawSettings(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Help")) { drawHelp(app); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Log")) { drawLog(app); ImGui::EndTabItem(); }
+        // Each page owns a scrollable child so the tab bar itself stays pinned and
+        // a long page never clips the controls at the top.
+        auto page = [&](const char* name, ImGuiTabItemFlags flags, void (*draw)(App&)) {
+            if (ImGui::BeginTabItem(name, nullptr, flags)) {
+                ImGui::BeginChild(name, ImVec2(0, 0), false);
+                draw(app);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+        };
+        page("Wizard", 0, drawWizard);
+        page("Scanner", 0, drawScanner);
+        {
+            ImGuiTabItemFlags trFlags = app.gotoTrainer ? ImGuiTabItemFlags_SetSelected : tabFlags("Trainer");
+            page("Trainer", trFlags, drawTrainer);
+            app.gotoTrainer = false;
+        }
+        page("Watch", 0, drawWatch);
+        page("Pointer Scan", tabFlags("Pointer Scan"), drawPointerScan);
+        page("Find Writes", tabFlags("Find Writes"), drawFindWrites);
+        page("Disasm", tabFlags("Disasm"), drawDisasm);
+        page("Auto Asm", tabFlags("Auto Asm"), drawAutoAsm);
+        page("Hex", tabFlags("Hex"), drawHex);
+        page("Struct", 0, drawStruct);
+        page("Memory Map", 0, drawMemoryMap);
+        page("Modules", 0, drawModules);
+        page("Runtime", 0, drawRuntime);
+        page("Settings", 0, drawSettings);
+        page("Help", 0, drawHelp);
+        page("Log", 0, drawLog);
         ImGui::EndTabBar();
     }
     ImGui::EndChild();

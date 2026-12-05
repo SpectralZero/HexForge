@@ -36,3 +36,6 @@ void test_overlay_model(const std::function<void(bool, const std::string&)>& che
 
 // Phase F: editable tree over imported .CT entries (tests/test_ct_tree.cpp).
 void test_ct_tree(const std::function<void(bool, const std::string&)>& check);
+
+// Phase F: hook target expression parser (tests/test_hook_expr.cpp).
+void test_hook_expr(const std::function<void(bool, const std::string&)>& check);

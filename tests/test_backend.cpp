@@ -3058,6 +3058,33 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
             check(false, "string replace: could not attach to self: " + error);
         }
     }
+    // Real cave allocation: prefer-near and allocate-anywhere must both return a
+    // RWX block this process can write and execute, and release must free it. This
+    // isolates a genuine allocator fault from an environment that blocks mutation.
+    {
+        hx::Target self;
+        std::string error;
+        if (self.attach(static_cast<unsigned int>(GetCurrentProcessId()), error)) {
+            // Prefer near a real address in this process, then anywhere.
+            static unsigned char nearAnchor[16];
+            const uintptr_t nearHint = (uintptr_t)nearAnchor;
+            uintptr_t cave1 = self.alloc_exec(nearHint, 64);
+            uintptr_t cave2 = self.alloc_exec(0, 64);
+            check(cave1 != 0 && cave2 != 0 && cave1 != cave2,
+                  "alloc_exec: near-site and anywhere allocations both succeed in-process");
+            bool writable = false;
+            if (cave1) {
+                const unsigned char nops[4] = {0x90, 0x90, 0x90, 0xC3};
+                writable = self.write(cave1, nops, sizeof(nops));
+            }
+            check(writable, "alloc_exec: the returned cave is writable");
+            if (cave1) check(self.release_exec(cave1), "alloc_exec: the near cave can be released");
+            if (cave2) check(self.release_exec(cave2), "alloc_exec: the anywhere cave can be released");
+            self.detach(&error);
+        } else {
+            check(false, "alloc_exec: could not attach to self: " + error);
+        }
+    }
     // Cancellable Auto Asm scan: the UI freeze report was a synchronous module AOB
     // scan on the UI thread. Cancellation must abort the scan and write nothing.
     {

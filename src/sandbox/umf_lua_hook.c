@@ -209,11 +209,23 @@ static int l_umf_hook(lua_State* L) {
 
     void* target = NULL;
     if (lua_type(L, 1) == LUA_TSTRING) {
-        target = resolve_target(lua_tostring(L, 1));
+        const char* s = lua_tostring(L, 1);
+        /* A bare hex address ("7FF6CC4441E1" or "0x7FF6...") is an address, not
+         * a module export. Only treat it as dll!func when it really names one. */
+        char* end = NULL;
+        unsigned long long hex = strtoull(s, &end, 16);
+        if (end && *end == '\0' && end != s)
+            target = (void*)(uintptr_t)hex;
+        else
+            target = resolve_target(s);
     } else if (lua_type(L, 1) == LUA_TLIGHTUSERDATA) {
         target = lua_touserdata(L, 1);
+    } else if (lua_isnumber(L, 1)) {
+        /* A numeric address: umf.hook(0x7FF6..., fn) works directly. A raw
+         * integer is the normal form for an address found by the disassembler. */
+        target = (void*)(uintptr_t)(uint64_t)lua_tointeger(L, 1);
     } else {
-        return luaL_error(L, "umf.hook: arg 1 must be 'dll!func' or address");
+        return luaL_error(L, "umf.hook: arg 1 must be an address, '0x...', 'dll!func', or a resolved pointer");
     }
     if (!target) return luaL_error(L, "umf.hook: could not resolve target");
 

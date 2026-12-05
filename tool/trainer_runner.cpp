@@ -578,8 +578,11 @@ static void draw(Runner& r) {
     {
         float panelW = ImGui::GetContentRegionAvail().x;
 
-        // Game cover: embedded image if present, else a placeholder.
-        float imgH = availH * 0.58f;
+        // Game cover. With an image it fills a good portion of the panel; with no
+        // image a compact branded card is shown instead of a huge empty box (the
+        // reported "massive placeholder" complaint).
+        const bool haveImage = g_gameSRV && g_gameW > 0 && g_gameH > 0;
+        float imgH = haveImage ? availH * 0.58f : 96.0f;
         ImGui::BeginChild("##game_img", ImVec2(panelW, imgH), ImGuiChildFlags_Borders);
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -589,17 +592,24 @@ static void draw(Runner& r) {
             dl->AddRectFilledMultiColor(p0, p1,
                 IM_COL32(18, 20, 32, 255), IM_COL32(18, 20, 32, 255),
                 IM_COL32(30, 35, 55, 255), IM_COL32(30, 35, 55, 255));
-            if (g_gameSRV && g_gameW > 0 && g_gameH > 0) {
-                // Fit the image inside the box, preserving aspect ratio.
+            if (haveImage) {
                 float scale = (std::min)(sz.x / g_gameW, sz.y / g_gameH);
                 float w = g_gameW * scale, h = g_gameH * scale;
                 ImVec2 a(p0.x + (sz.x - w) * 0.5f, p0.y + (sz.y - h) * 0.5f);
                 dl->AddImage((ImTextureID)g_gameSRV, a, ImVec2(a.x + w, a.y + h));
             } else {
-                const char* ph = "Game Image";
-                ImVec2 ts = ImGui::CalcTextSize(ph);
-                dl->AddText(ImVec2(p0.x + (sz.x - ts.x) * 0.5f, p0.y + (sz.y - ts.y) * 0.5f),
-                            IM_COL32(100, 105, 130, 180), ph);
+                // Compact branded card: title initial + target name, centered.
+                const char* glyph = r.doc.title.empty() ? "HF" : r.doc.title.c_str();
+                char initial[2] = {glyph[0], 0};
+                ImVec2 big = ImGui::CalcTextSize(initial);
+                float bx = p0.x + sz.x * 0.5f;
+                dl->AddCircleFilled(ImVec2(bx, p0.y + sz.y * 0.40f), 26.0f, IM_COL32(125, 92, 255, 200));
+                dl->AddText(ImVec2(bx - big.x * 0.5f, p0.y + sz.y * 0.40f - big.y * 0.5f),
+                            IM_COL32(255, 255, 255, 235), initial);
+                const char* sub = r.doc.target.empty() ? "trainer" : r.doc.target.c_str();
+                ImVec2 subT = ImGui::CalcTextSize(sub);
+                dl->AddText(ImVec2(bx - subT.x * 0.5f, p0.y + sz.y * 0.72f),
+                            IM_COL32(150, 155, 180, 220), sub);
             }
         }
         ImGui::EndChild();
@@ -632,12 +642,13 @@ static void draw(Runner& r) {
             ImGui::TextWrapped("This trainer has no cheats embedded.");
         } else {
             if (ImGui::BeginTable("cheats", 5,
-                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-                ImGui::TableSetupColumn("Feature");
-                ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 42);
-                ImGui::TableSetupColumn("Now", ImGuiTableColumnFlags_WidthFixed, 70);
-                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 78);
-                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 96);
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Feature", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 54);
+                ImGui::TableSetupColumn("Now", ImGuiTableColumnFlags_WidthFixed, 96);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 84);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 84);
                 ImGui::TableHeadersRow();
                 // Display order and visibility come from the saved layout, so a
                 // drag-and-drop arrangement made in Studio is what the user sees.
@@ -646,6 +657,9 @@ static void draw(Runner& r) {
                     const size_t i = display[di];
                     hx::Cheat& c = r.doc.cheats[i];
                     ImGui::TableNextRow();
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1,
+                                           (c.freeze && c.mode == 0) ? IM_COL32(24, 54, 36, 120)
+                                                                     : IM_COL32(0, 0, 0, 0));
                     ImGui::PushID((int)i);
 
                     ImGui::TableSetColumnIndex(0);
@@ -671,8 +685,10 @@ static void draw(Runner& r) {
                         ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
                                            c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
                                            c.rtRecoveryPending ? "undo pending" : c.rtApplied ? "ON" : "off");
-                    else                        ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.kind == 3 ? c.rtAddr : c.addr,
-                                                                    hx::scan_type_of(c.type)).c_str() : "-");                    if (ok && c.kind == 3 && !c.rtAddr) {
+                    else
+                        ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.kind == 3 ? c.rtAddr : c.addr,
+                                                                    hx::scan_type_of(c.type)).c_str() : "-");
+                    if (ok && c.kind == 3 && !c.rtAddr) {
                         ImGui::SameLine();
                         ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "paused");
                     }
@@ -691,7 +707,16 @@ static void draw(Runner& r) {
                     if (c.mode == 0 || hx::is_code_cheat(c)) {
                         if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                             if (ImGui::SmallButton("Retry Undo")) hx::apply_patch_cheat(r.target, c, false, &c.rtError);
-                        } else ImGui::Checkbox("freeze", &c.freeze);
+                        } else {
+                            // A filled ON/OFF pill reads better than a bare checkbox.
+                            const bool on = c.freeze;
+                            ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.16f, 0.55f, 0.34f, 1)
+                                                                      : ImVec4(0.20f, 0.22f, 0.28f, 1));
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? ImVec4(0.20f, 0.68f, 0.42f, 1)
+                                                                            : ImVec4(0.26f, 0.29f, 0.36f, 1));
+                            if (ImGui::Button(on ? "ON" : "OFF", ImVec2(-1, 0))) c.freeze = !c.freeze;
+                            ImGui::PopStyleColor(2);
+                        }
                     } else {
                         if (ImGui::SmallButton("Activate")) fire_set_once(r, (int)i);
                     }

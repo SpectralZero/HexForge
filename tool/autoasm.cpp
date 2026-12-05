@@ -2010,8 +2010,18 @@ DetourResult install_detour(Target& t, uintptr_t site, size_t maxBytes) {
     // Allocate first: the entry jump's length (5 or 14) depends on where the cave
     // landed, and how many whole instructions must be stolen depends on that length.
     const size_t caveReserve = maxBytes + 14;
-    const uintptr_t cave = t.alloc_exec(site, caveReserve);
-    if (!cave) { result.error = "could not allocate a code cave"; return result; }
+    uintptr_t cave = t.alloc_exec(site, caveReserve);
+    if (!cave) {
+        // A near allocation may be impossible in a fragmented/heavily-ASLR'd image;
+        // allocate anywhere and let encode_jump choose rel32 or the 14-byte FF25
+        // absolute stub. This is the requested fallback, not a silent relocation.
+        cave = t.alloc_exec(0, caveReserve);
+    }
+    if (!cave) {
+        result.error = "could not allocate a code cave (VirtualAllocEx failed: the target may block "
+                       "RWX allocation, or a Find Writes debugger watch is still active)";
+        return result;
+    }
 
     const std::vector<uint8_t> entryProbe = encode_jump(site, cave);
     const size_t needStolen = entryProbe.size();

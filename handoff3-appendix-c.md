@@ -4034,3 +4034,51 @@ Tests: data 2409/0 (22 tree checks: build, move, reorder, rename, cycle refusal,
 item-as-parent refusal, subtree delete, flatten), umf_test 665/0 (nop/restore
 round-trip + undo ring; hookInspect IPC shape), admission 432/0, controller 402/0,
 ui-stack PASS. `umf_runtime.dll` relinked after RE3 exited; tool and runner built.
+
+## C.69 Bug pass: Quick Hook syntax, cave alloc fallback, CT drag-drop; UI/UX; Expert mode
+
+**Quick Hook generated invalid Lua (fixed).** The box did `umf.hook(0x%s, ...)`, so
+an 0x-prefixed address became `0x0x...` (a Lua syntax error) and a module+offset
+never resolved. The target parser now lives in `tool/hook_expr.{hpp,cpp}` and
+accepts a bare hex address, 0x-hex, `module+offset` (resolved to
+`umf.module_base("mod") + 0x..`), and `dll!func` (quoted for the resolver); the
+runtime's `umf.hook` also accepts a numeric address and a bare hex string
+directly, so either form works. 11 unit checks pin every shape, including the
+exact double-prefix regression.
+
+**Cave "Install detour" alloc (fixed).** A near-site `alloc_exec` can fail in a
+fragmented/heavily-ASLR'd image; `install_detour` now falls back to
+allocate-anywhere and lets `encode_jump` pick rel32 or the 14-byte FF25 absolute
+stub. A self-process test proves `alloc_exec` is sound (near and anywhere both
+return a writable cave and release), isolating an environment failure (a live
+Find Writes debugger barrier, or a target that blocks RWX) from a code fault; the
+UI and the error text now name both causes.
+
+**CT tree drag-and-drop (added).** `draw_ct_node` gained `BeginDragDropSource`/
+`AcceptDragDropPayload`: dragging onto a folder moves into it, onto an item moves
+to that item's parent at its position, and dropping on empty tree space moves to
+the root. The context-menu move/reorder/rename/delete still work.
+
+**UI/UX pass.** The main window no longer scrolls as a whole: the header and tab
+bar stay pinned (NoScrollbar/NoScrollWithMouse) and each tab page gets its own
+scrolling child, so tab content can never push the tab bar off-screen. Tabs use
+FittingPolicyScroll so 15 tabs stay readable instead of being squeezed. The right
+child no longer forces a horizontal scrollbar. Runtime response and hook-inspector
+boxes are taller, and the default log-stream height is 300px.
+
+**Exported trainer.** With no cover image it now shows a compact branded card
+(title initial + target) instead of a giant empty placeholder; the cheat table
+uses inner vertical borders with a stretch Feature column, an ON-row tint, and a
+filled ON/OFF pill instead of a bare checkbox.
+
+**Expert mode (do-not-block philosophy).** Settings has "Expert mode (advanced
+features pre-acknowledged)" behind a modal that states "Advanced Feature: this may
+crash or corrupt the target." Once accepted (persisted in hexforge.ini), newly
+added raw detours start acknowledged and a header EXPERT badge shows; turning it
+off does not disarm anything already applied. Per-item acknowledgement is still
+available and still honoured — expert mode removes friction, not the audit trail.
+Timer scaling and XMM hook arguments are not in the binary, so they cannot be
+"unlocked"; they remain the design notes in §10.
+
+Tests: data 2424/0 (adds 11 hook-expr checks), umf_test 665/0, admission 432/0,
+controller 402/0, ui-stack PASS. Runtime DLL, tool, and runner built.
