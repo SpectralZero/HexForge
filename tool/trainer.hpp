@@ -51,13 +51,15 @@ struct Cheat {
     int hotkey = 0;          // VK code (0 = none)
     int mode = 0;            // 0 = toggle freeze, 1 = set once
     int freezeMode = 0;      // 0 = locked, 1 = no less than (floor), 2 = no more than (cap)
-    int kind = 0;            // 0 = value, 1 = AOB NOP, 2 = script, 3 = pointer-chain value, 4 = raw detour
+    int kind = 0;            // 0 = value, 1 = AOB NOP, 2 = script, 3 = pointer-chain value, 4 = raw detour, 5 = Lua script
     char label[48] = "value";
     char value[32] = "0";    // kind 0: value; kind 1: number of bytes to NOP
     char note[128] = "";     // optional "!" tip shown in the trainer (e.g. game caps)
     char aob[192] = "";      // kind 1: byte pattern to locate the instruction; kind 4: pattern for the site
     char module[64] = "";    // kind 4: module to scan for `aob` (empty = whole process, executable only)
-    std::string script;      // kind 2: the [ENABLE] auto-assembler script; kind 4: raw assembly body
+    std::string script;      // kind 2: the [ENABLE] auto-assembler script; kind 4: raw assembly body;
+                             // kind 5: the ENABLE Lua chunk
+    std::string scriptOff;   // kind 5: the DISABLE Lua chunk (run when the cheat is switched off)
     bool advanced = false;   // kind 4: the author explicitly accepted unproven injection
     PtrChain pointer;        // kind 3: module-relative root and signed dereference offsets
 
@@ -77,10 +79,19 @@ struct Cheat {
     struct RtVar { char name[32]; uintptr_t addr; size_t size; };
     std::vector<RtVar> rtVars;
     std::string rtError;     // transient resolution/write failure, never serialized
+    // kind 5 (Lua script): transient enable/disable execution state. `rtLuaOn`
+    // reflects that the enable chunk ran and the disable chunk has not, so the
+    // toggle can never re-run the enable chunk every frame.
+    bool rtLuaOn = false;
+    bool rtLuaPending = false;
 };
 
 inline bool is_code_cheat(const Cheat& c) { return c.kind == 1 || c.kind == 2 || c.kind == 4; }
 inline bool is_value_cheat(const Cheat& c) { return c.kind == 0 || c.kind == 3; }
+// A Lua cheat runs its enable/disable chunks through the injected runtime's
+// sandbox (Studio only). It owns no executable bytes, so it interacts with the
+// code-patch ownership rules only by what the script itself does.
+inline bool is_lua_cheat(const Cheat& c) { return c.kind == 5; }
 // A raw detour (kind 4) cannot be enabled until its author has ticked the
 // acknowledgement. Both the Studio UI and the exported runner consult this so the
 // toggle can never be left ON for an unacknowledged injection.

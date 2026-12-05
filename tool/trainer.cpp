@@ -410,8 +410,9 @@ std::string serialize_trainer(const TrainerDoc& doc) {
         if (!memchr(c.label, 0, sizeof(c.label)) || !memchr(c.value, 0, sizeof(c.value)) ||
             !memchr(c.note, 0, sizeof(c.note)) || !memchr(c.aob, 0, sizeof(c.aob)) ||
             !memchr(c.module, 0, sizeof(c.module)) ||
-            c.type < 0 || c.type > 5 || c.kind < 0 || c.kind > 4 || c.mode < 0 || c.mode > 1 ||
-            !valid_text(c.script, kMaxAsmSource)) return {};
+            c.type < 0 || c.type > 5 || c.kind < 0 || c.kind > 5 || c.mode < 0 || c.mode > 1 ||
+            !valid_text(c.script, kMaxAsmSource) || !valid_text(c.scriptOff, kMaxAsmSource)) return {};
+        if (c.kind == 5 && c.script.empty()) return {};   // a Lua cheat needs its enable chunk
         if (c.kind == 3) {
             std::string name = module_utf8(c.pointer.module);
             if (name.empty() || !valid_text(name, kMaxTrainerMetadata) || name.find_first_of("\r\n") != name.npos ||
@@ -475,6 +476,11 @@ std::string serialize_trainer(const TrainerDoc& doc) {
             o += '|';
             o += c.advanced ? '1' : '0';
             o += '|' + esc_script(std::string(c.module));
+        } else if (c.kind == 5) {
+            // Field 12 = the disable chunk (may be empty). Always emitted so the
+            // enable/disable pair round-trips even when disable is blank.
+            o += '|';
+            o += esc_script(c.scriptOff);
         }
         o += '\n';
         if (o.size() > kMaxTrainerText) return {};
@@ -594,7 +600,7 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 !parse_uint64(f[1], 16, address) || address > UINTPTR_MAX ||
                 !number(2, 0, 5, c.type) || !number(4, 0, 1, freeze) || !number(5, 0, 4095, c.hotkey) ||
                 !number(6, 0, 1, c.mode, true) || !number(8, 0, 2, c.freezeMode, true) ||
-                !number(9, 0, 4, c.kind, true)) return fail("invalid, overflowing or overlong field");
+                !number(9, 0, 5, c.kind, true)) return fail("invalid, overflowing or overlong field");
             c.addr = (uintptr_t)address;
             c.freeze = freeze != 0;
             // A packed hotkey with modifiers but no key cannot be registered.
@@ -615,10 +621,18 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 c.advanced = adv != 0;
                 if (nf >= 14 && !copy(c.module, 13)) return fail("invalid raw detour module");
                 c.freeze = false;
+            } else if (c.kind == 5) {
+                // A Lua cheat loads DISABLED: scripts must never run merely because
+                // the file was opened. Field 12 is the optional disable chunk.
+                if (c.script.empty()) return fail("Lua cheat is missing its enable script");
+                if (nf >= 13 && !f[12].empty()) c.scriptOff = unesc_script(std::string(f[12]));
+                if (c.scriptOff.size() > kMaxAsmSource || c.scriptOff.find('\0') != c.scriptOff.npos)
+                    return fail("invalid Lua disable script size or embedded NUL");
+                c.freeze = false;
             } else {
                 for (size_t i = 12; i < nf; ++i) if (!f[i].empty()) return fail("pointer fields on a non-pointer cheat");
             }
-            if (is_code_cheat(c)) c.freeze = false;
+            if (is_code_cheat(c) || is_lua_cheat(c)) c.freeze = false;
             parsed.cheats.push_back(std::move(c));
         }
         if (!sawHeader && parsed.cheats.empty()) return fail("no trainer header or entries");

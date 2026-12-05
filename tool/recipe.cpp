@@ -113,6 +113,9 @@ RecipeDiagnosis diagnose_recipe(const Target& target, const TrainerDoc& doc,
             case 2:
                 ++report.unchecked;
                 continue;
+            case 5:   // Lua script cheat: needs a live eval to check
+                ++report.unchecked;
+                continue;
             default:
                 issue.kind = RecipeIssueKind::InvalidConfig;
                 issue.detail = "unknown cheat kind " + std::to_string(c.kind);

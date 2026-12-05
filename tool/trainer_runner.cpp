@@ -453,6 +453,10 @@ static void draw(Runner& r) {
     // Keep every frozen Toggle cheat locked; arm/revert AOB patches on change.
     if (r.attached && !debugger.pending() && !activityPending) {
         for (auto& c : r.doc.cheats) {
+            // A Lua cheat needs the injected runtime's sandbox, which the standalone
+            // runner does not embed. Skip it rather than pretending it can run; the
+            // toggle is disabled and labelled in the UI.
+            if (hx::is_lua_cheat(c)) continue;
             if (hx::is_code_cheat(c)) {
                 if (c.rtRecoveryPending) { c.freeze = false; continue; }
                 if (hx::cheat_requires_acknowledgement(c)) { c.freeze = false; continue; }
@@ -661,14 +665,14 @@ static void draw(Runner& r) {
                     ImGui::TextUnformatted(c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
 
                     ImGui::TableSetColumnIndex(2);
-                    if (hx::is_code_cheat(c))
+                    if (hx::is_lua_cheat(c))
+                        ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "Studio only");
+                    else if (hx::is_code_cheat(c))
                         ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
                                            c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
                                            c.rtRecoveryPending ? "undo pending" : c.rtApplied ? "ON" : "off");
-                    else
-                        ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.kind == 3 ? c.rtAddr : c.addr,
-                                                                    hx::scan_type_of(c.type)).c_str() : "-");
-                    if (ok && c.kind == 3 && !c.rtAddr) {
+                    else                        ImGui::TextUnformatted(ok ? hx::fmt_value_at(r.target, c.kind == 3 ? c.rtAddr : c.addr,
+                                                                    hx::scan_type_of(c.type)).c_str() : "-");                    if (ok && c.kind == 3 && !c.rtAddr) {
                         ImGui::SameLine();
                         ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "paused");
                     }
@@ -678,11 +682,12 @@ static void draw(Runner& r) {
                     ImGui::TableSetColumnIndex(3);
                     ImGui::SetNextItemWidth(-1);
                     if (c.kind == 2) ImGui::TextDisabled("script");
+                    else if (c.kind == 5) ImGui::TextDisabled("lua");
                     else if (c.kind == 4) ImGui::TextDisabled("author code");
                     else ImGui::InputText("##v", c.value, sizeof(c.value));
 
                     ImGui::TableSetColumnIndex(4);
-                    if (!ok) ImGui::BeginDisabled();
+                    if (!ok || hx::is_lua_cheat(c)) ImGui::BeginDisabled();
                     if (c.mode == 0 || hx::is_code_cheat(c)) {
                         if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                             if (ImGui::SmallButton("Retry Undo")) hx::apply_patch_cheat(r.target, c, false, &c.rtError);
@@ -690,7 +695,7 @@ static void draw(Runner& r) {
                     } else {
                         if (ImGui::SmallButton("Activate")) fire_set_once(r, (int)i);
                     }
-                    if (!ok) ImGui::EndDisabled();
+                    if (!ok || hx::is_lua_cheat(c)) ImGui::EndDisabled();
                     ImGui::PopID();
                 }
                 ImGui::EndTable();

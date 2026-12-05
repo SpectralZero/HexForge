@@ -596,6 +596,8 @@ struct App {
     uint64_t luaPendingStart = 0;
     std::string luaPendingCode;
     bool luaPendingRepl = false;
+    int luaPendingCheat = -1;   // >=0: the reply belongs to this Lua cheat's toggle
+    bool luaPendingEnable = false;
     float rtLogHeight = 220.0f;   // resizable Runtime log-stream height
     // Auto-run a saved script when the runtime connects. Persisted in the ini so
     // a permanent cheat script runs on every injection without pasting it.
@@ -4334,7 +4336,9 @@ static std::string lua_reply_text(const std::string& res) {
 
 // Submit a Lua chunk without blocking the UI. The reply is collected by
 // poll_lua_pending() on a later frame, however long the chunk takes.
-static void lua_submit(App& app, const std::string& code, bool repl) {
+// `cheatIndex >= 0` tags the reply as a Lua-cheat toggle (enable/disable).
+static void lua_submit(App& app, const std::string& code, bool repl,
+                       int cheatIndex = -1, bool enable = false) {
     if (!app.rt.connected()) { app.rtOutput = "error: not connected"; return; }
     if (app.luaPending) { app.toast("a Lua chunk is still running"); return; }
     std::string err;
@@ -4344,11 +4348,15 @@ static void lua_submit(App& app, const std::string& code, bool repl) {
     app.luaPendingStart = GetTickCount64();
     app.luaPendingCode = code;
     app.luaPendingRepl = repl;
+    app.luaPendingCheat = cheatIndex;
+    app.luaPendingEnable = enable;
+    if (cheatIndex >= 0 && (size_t)cheatIndex < app.cheats.size())
+        app.cheats[(size_t)cheatIndex].rtLuaPending = true;
     if (repl) {
         app.luaTranscript += "> " + code + "\n";
         if (app.luaTranscript.size() > 40000)
             app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
-    } else {
+    } else if (cheatIndex < 0) {
         app.rtOutput = "running...";
     }
 }
@@ -4362,12 +4370,30 @@ static void poll_lua_pending(App& app) {
             app.luaPending = 0;
             app.rtOutput = "error: the runtime disconnected while Lua was running";
             app.luaPendingCode.clear();
+            if (app.luaPendingCheat >= 0 && (size_t)app.luaPendingCheat < app.cheats.size())
+                app.cheats[(size_t)app.luaPendingCheat].rtLuaPending = false;
+            app.luaPendingCheat = -1;
         }
         return;
     }
     const bool ok = lua_reply_ok(res);
     const std::string text = lua_reply_text(res);
-    if (app.luaPendingRepl) {
+    if (app.luaPendingCheat >= 0 && (size_t)app.luaPendingCheat < app.cheats.size()) {
+        Cheat& c = app.cheats[(size_t)app.luaPendingCheat];
+        c.rtLuaPending = false;
+        if (ok) {
+            c.rtLuaOn = app.luaPendingEnable;
+            c.rtError.clear();
+            app.addlog(std::string("Lua cheat '") + c.label + "' " +
+                       (app.luaPendingEnable ? "enabled" : "disabled"));
+        } else {
+            // A failed enable leaves the toggle OFF so it is not mistaken for ON.
+            if (app.luaPendingEnable) c.freeze = false;
+            c.rtError = text;
+            app.addlog(std::string("Lua cheat '") + c.label + "' failed: " + text);
+            app.toast("Lua cheat failed - see Log");
+        }
+    } else if (app.luaPendingRepl) {
         app.luaTranscript += text + "\n\n";
         if (app.luaTranscript.size() > 40000)
             app.luaTranscript.erase(0, app.luaTranscript.size() - 40000);
@@ -4377,6 +4403,7 @@ static void poll_lua_pending(App& app) {
     app.luaErrorLine = ok ? 0 : hx::lua_error_line(text);
     app.luaPending = 0;
     app.luaPendingCode.clear();
+    app.luaPendingCheat = -1;
 }
 
 static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) app.refreshProcs();
@@ -5216,6 +5243,18 @@ static void drawTrainer(App& app) {
         ImGui::SetTooltip("Inject your own code at a pattern-resolved site. Unproven; requires\n"
                           "an explicit acknowledgement and is labelled as the author's responsibility.");
     ImGui::SameLine();
+    if (ImGui::Button("Add Lua cheat")) {
+        Cheat c;
+        c.kind = 5;
+        strcpy_s(c.label, "Lua cheat");
+        app.cheats.push_back(c);
+        app.hotkeysDirty = true;
+        app.addlog("Lua cheat added: open its 'i' popup and paste the enable/disable chunks");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Toggle a Lua script from the Trainer (and the in-game overlay).\n"
+                          "Runs through the injected runtime; requires HexForge Studio.");
+    ImGui::SameLine();
     if (!attached) ImGui::BeginDisabled();
     if (ImGui::Button("Diagnose recipe")) {
         // Report which saved anchors no longer resolve, so a patched game shows
@@ -5371,6 +5410,11 @@ static void drawTrainer(App& app) {
                 ImGui::TextUnformatted(c.rtApplied ? ab : "AOB");
             } else if (c.kind == 2) {
                 ImGui::TextDisabled("script");
+            } else if (c.kind == 5) {
+                ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "Lua script");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Runs a Lua enable chunk when switched on and a disable chunk when\n"
+                                      "switched off, through the injected runtime (HexForge Studio).");
             } else if (c.kind == 4) {
                 ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1),
                                    c.advanced ? "raw detour" : "raw (unacknowledged)");
@@ -5389,6 +5433,8 @@ static void drawTrainer(App& app) {
             ImGui::TableSetColumnIndex(2);
             if (c.kind == 2) {
                 ImGui::TextColored(ImVec4(0.72f, 0.55f, 1.0f, 1), "script");
+            } else if (c.kind == 5) {
+                ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "lua");
             } else if (c.kind == 1) {
                 ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "patch");
             } else {
@@ -5400,16 +5446,21 @@ static void drawTrainer(App& app) {
                 ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
                                    c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
                                    c.rtRecoveryPending ? "undo pending" : c.rtApplied ? "ON" : "off");
+            else if (c.kind == 5)
+                ImGui::TextColored(c.rtLuaPending ? ImVec4(1, 0.71f, 0.33f, 1) :
+                                   c.rtLuaOn ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
+                                   c.rtLuaPending ? "running" : c.rtLuaOn ? "ON" : "off");
             else
                 ImGui::TextUnformatted(attached && valueAddr ? fmtValueAt(app.target, valueAddr, scanTypeOf(c.type)).c_str() : "??");
             if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
             ImGui::TableSetColumnIndex(4);
             ImGui::SetNextItemWidth(-1);
             if (c.kind == 2) ImGui::TextDisabled("script");
+            else if (c.kind == 5) ImGui::TextDisabled("lua");
             else if (c.kind == 4 && !cheat_declares_dynamic_var(c)) ImGui::TextDisabled("author code");
             else ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
             ImGui::TableSetColumnIndex(5);
-            if (hx::is_code_cheat(c)) {
+            if (hx::is_code_cheat(c) || c.kind == 5) {
                 ImGui::TextDisabled("toggle");
             } else {
                 ImGui::SetNextItemWidth(-1);
@@ -5422,6 +5473,8 @@ static void drawTrainer(App& app) {
             // then reverted, so the gate cannot be mistaken for success.
             const bool ackRequired = hx::cheat_requires_acknowledgement(c);
             if (ackRequired) ImGui::BeginDisabled();
+            const bool luaNeedsRuntime = c.kind == 5 && !app.rt.connected();
+            if (luaNeedsRuntime) ImGui::BeginDisabled();
             if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                 if (ImGui::SmallButton("Retry")) hx::apply_patch_cheat(app.target, c, false, &c.rtError);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Retry exact byte undo. Published caves remain retained until target exit.");
@@ -5430,6 +5483,11 @@ static void drawTrainer(App& app) {
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Tick the acknowledgement in this row's 'i' popup before enabling a raw detour.");
+            }
+            if (luaNeedsRuntime) {
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Connect to the injected runtime first; a Lua cheat runs through it.");
             }
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(7);
@@ -5525,6 +5583,23 @@ static void drawTrainer(App& app) {
                             app.toast("script updated from the Auto Asm tab");
                         }
                     }
+                } else if (c.kind == 5) {
+                    ImGui::TextDisabled("Lua script cheat: the ON chunk runs when you switch the cheat on;");
+                    ImGui::TextDisabled("the OFF chunk runs when you switch it off. Runs in the injected runtime.");
+                    static char luaOnBuf[hx::kMaxAsmSource];
+                    static char luaOffBuf[hx::kMaxAsmSource];
+                    snprintf(luaOnBuf, sizeof(luaOnBuf), "%s", c.script.c_str());
+                    snprintf(luaOffBuf, sizeof(luaOffBuf), "%s", c.scriptOff.c_str());
+                    ImGui::TextUnformatted("ENABLE (required):");
+                    if (ImGui::InputTextMultiline("##luaon", luaOnBuf, sizeof(luaOnBuf), ImVec2(360, 80)))
+                        c.script.assign(luaOnBuf);
+                    ImGui::TextUnformatted("DISABLE (optional):");
+                    if (ImGui::InputTextMultiline("##luaoff", luaOffBuf, sizeof(luaOffBuf), ImVec2(360, 60)))
+                        c.scriptOff.assign(luaOffBuf);
+                    if (c.script.empty())
+                        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1),
+                                           "An enable chunk is required before this cheat can be enabled.");
+                    ImGui::TextDisabled("Tip: use umf.on_frame(...) in ENABLE and umf.off_frame(id) in DISABLE.");
                 } else if (c.kind == 4) {
                     // Raw detour: author code + AOB location + acknowledgement.
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.3f, 1));
@@ -5762,7 +5837,22 @@ static void tick_trainer(App& app) {
     if (hx::debugger_process_reserved(app.target.pid())) return;
     std::string mismatch;
     bool matches = trainer_target_matches(app, &mismatch);
-    for (auto& c : app.cheats) {
+    for (size_t ci = 0; ci < app.cheats.size(); ++ci) {
+        Cheat& c = app.cheats[ci];
+        // Lua cheats run through the injected runtime, not the external debugger,
+        // so they are not gated by target-module identity or debugger reservation.
+        if (hx::is_lua_cheat(c)) {
+            if (!app.rt.connected() || app.luaPending) continue;
+            if (c.rtLuaPending) continue;   // a chunk for this cheat is in flight
+            if (c.freeze && !c.rtLuaOn) {
+                if (c.script.empty()) { c.freeze = false; c.rtError = "no enable script"; continue; }
+                lua_submit(app, c.script, false, (int)ci, /*enable=*/true);
+            } else if (!c.freeze && c.rtLuaOn) {
+                if (!c.scriptOff.empty()) lua_submit(app, c.scriptOff, false, (int)ci, /*enable=*/false);
+                else { c.rtLuaOn = false; c.rtError.clear(); }
+            }
+            continue;
+        }
         if (!matches) {
             c.rtError = mismatch;
             if (c.kind == 3) c.rtAddr = 0;

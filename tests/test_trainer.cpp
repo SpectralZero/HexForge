@@ -208,10 +208,41 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
         check(hx::serialize_trainer(raw).empty(), "data: a raw detour with no location pattern cannot be serialised");
     }
 
+    // Kind 5 (Lua script): enable + disable chunks round-trip, load DISARMED so
+    // opening a file can never run a script, and an enable-less row is refused.
+    {
+        hx::TrainerDoc lua;
+        lua.title = "lua"; lua.target = "re3.exe";
+        hx::Cheat c5;
+        c5.kind = 5;
+        strcpy_s(c5.label, "ammo lua");
+        c5.script = "ammo_id = umf.on_frame(function() end)\n";
+        c5.scriptOff = "umf.off_frame(ammo_id)\n";
+        c5.freeze = true;                 // must not survive a reload
+        lua.cheats.push_back(c5);
+        auto luaText = hx::serialize_trainer(lua);
+        check(!luaText.empty() && hx::parse_trainer(luaText, parsed) && parsed.cheats.size() == 1 &&
+              parsed.cheats[0].kind == 5 && !parsed.cheats[0].freeze &&
+              parsed.cheats[0].script == c5.script && parsed.cheats[0].scriptOff == c5.scriptOff,
+              "data: a Lua cheat round-trips its enable+disable chunks and loads disarmed");
+
+        // Empty disable is allowed (the cheat just clears its armed state offline).
+        lua.cheats[0].scriptOff.clear();
+        auto noOff = hx::serialize_trainer(lua);
+        check(!noOff.empty() && hx::parse_trainer(noOff, parsed) && parsed.cheats.size() == 1 &&
+              parsed.cheats[0].scriptOff.empty(),
+              "data: a Lua cheat with no disable chunk still round-trips");
+
+        // No enable chunk is refused by both parser and serializer.
+        lua.cheats[0].script.clear();
+        check(hx::serialize_trainer(lua).empty(), "data: a Lua cheat with no enable script cannot be serialised");
+        check(!hx::parse_trainer("HEXFORGE1\nx|0|2|0|0|0|0||0|5|\n", parsed),
+              "data: a Lua cheat row with no enable script is refused on load");
+    }
+
     hx::TrainerDoc wideRow;
     hx::Cheat pointer;
-    pointer.kind = 3;
-    pointer.pointer.module.assign(hx::kMaxTrainerMetadata, L'M');
+    pointer.kind = 3;    pointer.pointer.module.assign(hx::kMaxTrainerMetadata, L'M');
     pointer.pointer.offsets = {0};
     pointer.script.assign(hx::kMaxAsmSource, '\\');
     wideRow.cheats.push_back(pointer);
