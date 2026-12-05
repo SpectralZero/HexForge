@@ -252,11 +252,14 @@ static void handle_request(const char* line) {    char id[64];
             if (!umf_lua_hook_inspect(i, &hit)) continue;
             off += snprintf(res + off, UMF_IPC_MAX_RESP - off,
                 "%s{\"id\":%d,\"target\":\"%llX\",\"hits\":%lld,\"tick\":%lld,"
-                "\"args\":[\"%llX\",\"%llX\",\"%llX\",\"%llX\"],\"result\":\"%llX\"}",
+                "\"args\":[\"%llX\",\"%llX\",\"%llX\",\"%llX\"],"
+                "\"xmm\":[\"%llX\",\"%llX\",\"%llX\",\"%llX\"],\"result\":\"%llX\"}",
                 first ? "" : ",", hit.id, (unsigned long long)hit.target,
                 hit.hitCount, hit.lastTickMsc,
                 (unsigned long long)hit.lastArgs[0], (unsigned long long)hit.lastArgs[1],
                 (unsigned long long)hit.lastArgs[2], (unsigned long long)hit.lastArgs[3],
+                (unsigned long long)hit.lastXmm[0], (unsigned long long)hit.lastXmm[1],
+                (unsigned long long)hit.lastXmm[2], (unsigned long long)hit.lastXmm[3],
                 (unsigned long long)hit.lastResult);
             first = false;
         }

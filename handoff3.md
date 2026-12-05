@@ -1451,11 +1451,29 @@ batched 98 ms for 2M candidates — **×12.5**; whole pass 2,963 ms → 263 ms.
   tests (done), plus the observational rows; timer scaling only if a hook design
   is accepted.
 
-#### D design note — reversible timer scaling (spike, not wired into the default)
+#### D — reversible timer scaling (implemented as an experimental, Expert-gated spike)
 
-Timer scaling is a *new injection feature*, not a UX fix, and it is deliberately
-not shipped in the default binary. The design, so a future spike starts from a
-safe frame:
+Timer scaling ships as an **experimental** feature, off by default and reachable
+only by an explicit call (`umf.speed(rate)` / `umf.speed_off()`) or the Studio
+Settings slider that is disabled unless Expert mode is on. It is not part of any
+default path and never runs unless asked.
+
+**Implemented.**
+- Native inline hooks on `QueryPerformanceCounter`, `GetTickCount64` and
+  `GetTickCount`. Each hook calls the trampoline for the real value, applies the
+  scale, and returns it; the integer and XMM argument registers are preserved.
+- The scaled clock is **strictly monotonic**: `scaled = origin + (real-origin) *
+  rate`, floored at the last published value. `tool/timer_scale.cpp` is the unit-
+  tested reference (identity, 2x, 0.5x, a jitter fuzz that proves non-decreasing
+  for every rate, rate clamping to [0.25,4.0]); the runtime mirrors the formula.
+- Installation is idempotent (install once, then update the rate and re-seed the
+  origin); `umf.speed_off` disables the hooks and restores the real clock.
+
+**Why it stays experimental.** Audio (its own clock), physics integration and
+anti-cheat all observe time; a wrong rate desyncs audio or makes physics tunnel.
+The rate is clamped, the whole feature is Expert-gated with a warning, and the
+live test only asserts direction (0.25x advances far less than 4x over the same
+real sleep) plus monotonicity, not any absolute speed.
 
 - **Targets.** `QueryPerformanceCounter` (the dominant game clock),
   `GetTickCount64`/`GetTickCount`, and `timeGetTime`. Hook them through the same
@@ -1475,9 +1493,10 @@ safe frame:
   unit-testable for monotonicity across a fuzz of inputs; the live hook is proven
   on a throwaway process (a `Sleep`-loop child that reports QPC deltas) before it
   is ever offered against a real game.
-- **Not done here:** no timer hook is implemented in this build. Shipping one
-  without the monotonic fuzz test and a child-process proof would trade stability
-  for a checkbox, which is the opposite of this project's rule.
+- **Shipped in this build:** the pure `tool/timer_scale.cpp` fuzz is green, the
+  live hook is proven in `test_lua_hook.c` (0.25x vs 4x over the same real Sleep,
+  monotonic, speed_off restores), and `umf.speed` is Expert-gated. See appendix
+  C.70.
 
 
 ### E — Struct and disassembly analysis

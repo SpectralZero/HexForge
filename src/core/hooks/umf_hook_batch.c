@@ -248,6 +248,21 @@ static bool prepare_hook(UmfHookTarget* target, PreparedHook* out) {
                                                  out->trampoline->used_size);
         out->trampoline->rt_entry = out->rt_entry;
 
+        /* 3b. Publish the tail of every chain entry as this trampoline BEFORE the
+         * target goes live. The target is patched while threads are frozen, then
+         * threads resume, and only afterwards is the chain fully re-wired; a thread
+         * that ran in that window would otherwise read a NULL original_func in a
+         * detour stub. Setting it here (allocation-free) closes the window; the
+         * post-resume rebuild later refines the mid-chain pointers. */
+        AcquireSRWLockShared(&target->chain_lock);
+        for (UmfHookEntry* e = target->chain_head; e; e = e->next) {
+            /* A detour stub reads its user slot right after the call; pointing it at
+             * the trampoline during the window is always a valid "run the original". */
+            if (e->user_original_slot) *(void**)e->user_original_slot = out->trampoline->code;
+            if (!e->next) e->original_func = out->trampoline->code;
+        }
+        ReleaseSRWLockShared(&target->chain_lock);
+
         /* 4. BUG H: finalize (RW→RX + CFG) BEFORE the target is patched. */
         if (!umf_trampoline_finalize(out->trampoline,
                                       out->trampoline->used_size,

@@ -29,4 +29,20 @@ void test_hook_expr(const std::function<void(bool, const std::string&)>& check) 
     check(hx::hook_target_expr("not a target") == "", "hook expr: garbage yields nothing");
     check(hx::hook_target_expr("re3.exe+zz") == "", "hook expr: a non-hex offset is refused");
     check(hx::hook_target_expr("0xZZZZ") == "", "hook expr: non-hex digits are refused");
+
+    // Address-box resolver (Disasm): resolves module+offset against loaded modules.
+    std::vector<hx::NamedBase> mods{{"re3.exe", 0x140000000ull}, {"kernel32.dll", 0x7FF800000000ull}};
+    std::string err;
+    check(hx::resolve_addr_with_modules("re3.exe+CD41E1", mods, &err) == 0x140000000ull + 0xCD41E1ull,
+          "hook expr: module+offset resolves to the absolute address against loaded modules");
+    check(hx::resolve_addr_with_modules("RE3.EXE+10", mods, &err) == 0x140000010ull,
+          "hook expr: module match is case-insensitive");
+    check(hx::resolve_addr_with_modules("0x1400CD41E1", mods, &err) == 0x1400CD41E1ull,
+          "hook expr: a plain 0x address resolves");
+    check(hx::resolve_addr_with_modules("1400CD41E1", mods, &err) == 0x1400CD41E1ull,
+          "hook expr: a bare hex address resolves");
+    err.clear();
+    check(hx::resolve_addr_with_modules("notloaded.exe+10", mods, &err) == 0 && !err.empty(),
+          "hook expr: an unloaded module resolves to 0 with a reason (the Disasm box clears bug)");
+    check(hx::resolve_addr_with_modules("", mods, &err) == 0, "hook expr: empty address resolves to 0");
 }

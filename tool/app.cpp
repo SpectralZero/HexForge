@@ -2483,6 +2483,22 @@ static const hx::ModuleEntry* module_of(const App& app, uintptr_t address, uint3
     return nullptr;
 }
 
+// Parse an address box entry into an absolute address. Accepts a bare hex address,
+// 0x-hex, a decimal, or module+hexOffset resolved against the loaded modules (the
+// same shapes the Quick Hook accepts). On a module+offset whose module is not
+// loaded, returns 0 and sets `err`. This is what makes "re3.exe+CD41E1" work in the
+// Disasm box instead of clearing to 0.
+static uintptr_t resolve_addr_input(App& app, const char* raw, std::string* err) {
+    std::vector<hx::NamedBase> mods;
+    mods.reserve(app.modules.size());
+    for (const auto& m : app.modules) {
+        std::string name;
+        for (wchar_t wc : m.name) name.push_back((char)wc);   // module names are ASCII
+        mods.push_back({name, m.base});
+    }
+    return hx::resolve_addr_with_modules(raw ? raw : "", mods, err);
+}
+
 static void xref_load(App& app) {
     std::string bytes;
     const std::wstring path = xref_file(app);
@@ -2648,12 +2664,22 @@ static void drawDisasm(App& app) {
         app.xrefAutoLoad = false;
         xref_load(app);
     }
-    ImGui::SetNextItemWidth(200);
-    ImGui::InputText("##daddr", app.disasmAddr, sizeof(app.disasmAddr));
+    ImGui::SetNextItemWidth(220);
+    const bool addrEnter = ImGui::InputTextWithHint("##daddr", "address | module+offset", app.disasmAddr,
+                                                    sizeof(app.disasmAddr),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
     bool addrActive = ImGui::IsItemActive();
     ImGui::SameLine();
     if (!attached) ImGui::BeginDisabled();
-    if (ImGui::Button("Disassemble")) disassemble_at(app, (uintptr_t)strtoull(app.disasmAddr, nullptr, 16));
+    // Resolve module+offset (and 0x/bare hex) the same way the Quick Hook does, so
+    // "re3.exe+CD41E1" lands here instead of clearing to 0.
+    auto go_disasm = [&](const char* text) {
+        std::string perr;
+        uintptr_t a = resolve_addr_input(app, text, &perr);
+        if (!a) { if (!perr.empty()) app.addlog("disasm: " + perr + ": " + std::string(text)); return; }
+        disassemble_at(app, a);
+    };
+    if (ImGui::Button("Disassemble") || addrEnter) go_disasm(app.disasmAddr);
     ImGui::SameLine();
     bool canBack = !app.disasmHistory.empty();
     if (!canBack) ImGui::BeginDisabled();
@@ -2669,7 +2695,7 @@ static void drawDisasm(App& app) {
 
     // ── annotations for the current address (module + RVA, survives ASLR) ──
     if (attached) {
-        const uintptr_t here = (uintptr_t)strtoull(app.disasmAddr, nullptr, 16);
+        const uintptr_t here = resolve_addr_input(app, app.disasmAddr, nullptr);
         uint32_t rva = 0;
         const hx::ModuleEntry* mod = here ? module_of(app, here, rva) : nullptr;
         ImGui::SetNextItemWidth(260);
@@ -2776,7 +2802,7 @@ static void drawDisasm(App& app) {
     // Auto-disassemble when the address was set elsewhere (navigation), but not
     // while the user is typing in the box.
     if (attached && !addrActive) {
-        uintptr_t cur = (uintptr_t)strtoull(app.disasmAddr, nullptr, 16);
+        uintptr_t cur = resolve_addr_input(app, app.disasmAddr, nullptr);
         if (cur && cur != app.disasmLast) disassemble_at(app, cur);
     }
 
@@ -4501,41 +4527,62 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
         ImGui::TextDisabled("Ticked cheats in-game are applied here automatically.");
 
     ImGui::Separator();
-    // No-code "force return" hook: god mode / all-weapon by making a function
-    // return a constant. Builds a tiny Lua call under the hood.
+    // No-code hook: by default a safe pass-through detour (callback runs, then the
+    // original executes), which is valid at ANY instruction. Force-return is opt-in
+    // and warned about, because at a mid-function instruction its `ret` corrupts the
+    // stack — the exact crash a "return a constant" hook caused on a 3-byte mov.
     {
         static char hkAddr[96] = "";
         static int hkRet = 0;
-        ImGui::TextUnformatted("Quick hook (force a function to return a value):");
+        static bool hkForce = false;
+        ImGui::TextUnformatted("Quick hook:");
         ImGui::SetNextItemWidth(220);
         ImGui::InputTextWithHint("##hka", "address: 7FF6.. | 0x7FF6.. | mod.exe+1A2B | dll!func",
                                  hkAddr, sizeof(hkAddr));
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(90);
-        ImGui::InputInt("returns", &hkRet);
-        ImGui::SameLine();
+        ImGui::Checkbox("force return", &hkForce);
+        if (hkForce) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70);
+            ImGui::InputInt("##hkret", &hkRet);
+        }
         if (!connected) ImGui::BeginDisabled();
         if (ImGui::Button("Install hook") && hkAddr[0]) {
-            // Turn whatever the operator typed into a valid Lua address expression.
-            // The old code emitted `umf.hook(0x%s, ...)` verbatim, so "0x..." became
-            // "0x0x..." (a Lua syntax error) and a module+offset never resolved.
             std::string expr = hx::hook_target_expr(hkAddr);
             if (expr.empty()) {
                 app.addlog(std::string("quick hook: '") + hkAddr +
                            "' is not an address, 0x address, module+offset, or dll!func");
             } else {
-                char code[512];
-                snprintf(code, sizeof(code),
-                         "local _t = %s\n"
-                         "if _t then umf.hook(_t, function() return %d end); umf.log('hook installed at ' .. string.format('%%X', _t))\n"
-                         "else umf.log('quick hook: target did not resolve') end\n",
-                         expr.c_str(), hkRet);
+                char code[640];
+                if (hkForce) {
+                    // Force-return: warning note; the runtime refuses it at a site
+                    // that does not look like a function entry unless allow_any.
+                    snprintf(code, sizeof(code),
+                             "local _t = %s\n"
+                             "if not _t then umf.log('quick hook: target did not resolve')\n"
+                             "else umf.hook(_t, function() return %d end, {mode='return', allow_any=true})\n"
+                             "  ; umf.log('force-return hook (expert) at ' .. string.format('%%X', _t)) end\n",
+                             expr.c_str(), hkRet);
+                } else {
+                    // Detour: run a no-op callback, then the original. Safe anywhere.
+                    snprintf(code, sizeof(code),
+                             "local _t = %s\n"
+                             "if not _t then umf.log('quick hook: target did not resolve')\n"
+                             "else umf.hook(_t, function(rcx,rdx,r8,r9) umf.log(string.format('hit rcx=%%X rdx=%%X', rcx, rdx)) end)\n"
+                             "  ; umf.log('detour hook at ' .. string.format('%%X', _t)) end\n",
+                             expr.c_str());
+                }
                 lua_submit(app, code, false);
-                app.toast("installing hook...");
+                app.toast(hkForce ? "installing force-return hook..." : "installing detour hook...");
             }
         }
         if (!connected) ImGui::EndDisabled();
-        ImGui::TextDisabled("e.g. make TakeDamage/IsDead return 0 = god mode. Use 'Hooks' above to list.");
+        if (hkForce)
+            ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1),
+                               "Force-return skips the original and returns a constant. It is only safe at a "
+                               "true function entry; at a mid-function instruction it can crash the target.");
+        ImGui::TextDisabled("Detour (default) calls your callback then the original - safe at any instruction. "
+                            "See 'Hooks' above to list; results in Hook inspector.");
     }
 
     ImGui::Separator();
@@ -4806,11 +4853,12 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
         else {
             /* Parse the small array the runtime returns. Each element:
              * {"id":N,"target":"HEX","hits":N,"tick":MS,"args":["a","b","c","d"],"result":"HEX"} */
-            if (ImGui::BeginTable("hi", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
+            if (ImGui::BeginTable("hi", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                              ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollX)) {
                 ImGui::TableSetupColumn("id"); ImGui::TableSetupColumn("target");
                 ImGui::TableSetupColumn("hits"); ImGui::TableSetupColumn("rcx");
                 ImGui::TableSetupColumn("rdx"); ImGui::TableSetupColumn("r8");
-                ImGui::TableSetupColumn("r9 / ret");
+                ImGui::TableSetupColumn("r9 / ret"); ImGui::TableSetupColumn("xmm0-3 (low64)");
                 ImGui::TableHeadersRow();
                 size_t p = 0;
                 while ((p = j.find("\"id\":", p)) != std::string::npos) {
@@ -4828,10 +4876,11 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
                         size_t end = j.find('"', k);
                         return j.substr(k, end == std::string::npos ? 0 : end - k);
                     };
-                    auto argelem = [&](int i) -> std::string {
-                        size_t k = j.find("\"args\":[", p);
+                    auto arrayelem = [&](const char* arr, int i) -> std::string {
+                        std::string key = std::string("\"") + arr + "\":[";
+                        size_t k = j.find(key, p);
                         if (k == std::string::npos) return "?";
-                        k += 8;
+                        k += key.size();
                         for (int n = 0; n < i; ++n) { k = j.find(',', k); if (k == std::string::npos) return "?"; ++k; }
                         const size_t q1 = j.find('"', k);
                         const size_t q2 = q1 == std::string::npos ? std::string::npos : j.find('"', q1 + 1);
@@ -4841,11 +4890,14 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
                     ImGui::TableSetColumnIndex(0); ImGui::Text("%lld", num("\"id\":", -1));
                     ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(hexfield("target").c_str());
                     ImGui::TableSetColumnIndex(2); ImGui::Text("%lld", num("\"hits\":", 0));
-                    ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(argelem(0).c_str());
-                    ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(argelem(1).c_str());
-                    ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted(argelem(2).c_str());
+                    ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(arrayelem("args", 0).c_str());
+                    ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(arrayelem("args", 1).c_str());
+                    ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted(arrayelem("args", 2).c_str());
                     ImGui::TableSetColumnIndex(6);
-                    ImGui::Text("%s / %s", argelem(3).c_str(), hexfield("result").c_str());
+                    ImGui::Text("%s / %s", arrayelem("args", 3).c_str(), hexfield("result").c_str());
+                    ImGui::TableSetColumnIndex(7);
+                    ImGui::Text("%s %s %s %s", arrayelem("xmm", 0).c_str(), arrayelem("xmm", 1).c_str(),
+                                arrayelem("xmm", 2).c_str(), arrayelem("xmm", 3).c_str());
                     size_t close = j.find('}', p);
                     p = close == std::string::npos ? j.size() : close + 1;
                 }
@@ -6160,6 +6212,30 @@ static void drawSettings(App& app) {
         if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Speedhack (experimental clock scaling)");
+    static float speedRate = 1.0f;
+    ImGui::SetNextItemWidth(220);
+    ImGui::SliderFloat("##speed", &speedRate, 0.25f, 4.0f, "%.2fx");
+    ImGui::SameLine();
+    if (!app.rt.connected() || !app.expertMode) ImGui::BeginDisabled();
+    if (ImGui::Button("Apply speed")) {
+        char code[128];
+        snprintf(code, sizeof(code), "umf.speed(%.3f)", (double)speedRate);
+        lua_submit(app, code, false);
+        app.addlog("speedhack: requesting " + std::to_string(speedRate).substr(0, 4) + "x (experimental)");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset clock")) {
+        lua_submit(app, "umf.speed_off()", false);
+        app.addlog("speedhack: clock restored");
+    }
+    if (!app.rt.connected() || !app.expertMode) ImGui::EndDisabled();
+    if (!app.expertMode)
+        ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Enable Expert mode above to unlock the speedhack.");
+    ImGui::TextDisabled("Hooks QueryPerformanceCounter/GetTickCount64/GetTickCount. Audio and physics can\n"
+                        "desync. Requires the injected runtime; rate is clamped to 0.25x..4x.");
 
     ImGui::Separator();
     ImGui::TextUnformatted("Rights");

@@ -18,6 +18,23 @@ static uint64_t __declspec(noinline) lua_target_add(uint64_t a, uint64_t b) {
     return r;
 }
 
+/* A second, never-before-hooked target for the detour-mode test. Hook chains are
+ * intentionally kept across a disable (so a re-enable reuses them); using a fresh
+ * function keeps the detour test from chaining onto the earlier replace callback. */
+static uint64_t __declspec(noinline) lua_target_sum(uint64_t a, uint64_t b) {
+    volatile uint64_t r = a + b;
+    return r;
+}
+
+/* QPC delta (ms) across a fixed real Sleep, used to probe the clock hook. */
+static double measure_sleep_qpc_ms(long long freq) {
+    LARGE_INTEGER a, b;
+    QueryPerformanceCounter(&a);
+    Sleep(30);
+    QueryPerformanceCounter(&b);
+    return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)freq;
+}
+
 void run_lua_hook_tests(void) {
     if (!umf_init()) { CHECK(0, "umf_init for lua hook"); return; }
 
@@ -58,14 +75,14 @@ void run_lua_hook_tests(void) {
         "umf.hook(TARGET, function(a, b)\n"
         "    local orig = umf.call_original(a, b)\n"
         "    return orig + 100\n"
-        "end, { priority = 5 })\n";
-    CHECK(umf_lua_run_string(L, script), "run Lua hook script");
+        "end, { priority = 5, mode = 'return' })\n";
+    CHECK(umf_lua_run_string(L, script), "run Lua hook script (replace/return mode)");
 
     int r = (int)call(2, 3);
-    CHECK(r == 105, "C call redirected through Lua (orig 5 + 100)");
+    CHECK(r == 105, "C call redirected through Lua (replace mode: orig 5 + 100)");
 
     /* Second call: confirm the hook persists and stays correct. */
-    CHECK((int)call(10, 20) == 130, "Lua hook stable across calls (30 + 100)");
+    CHECK((int)call(10, 20) == 130, "Lua hook stable across calls (replace mode)");
 
     /* Unhook via the registry and confirm restoration. */
     UmfHookTarget* t = umf_hook_registry_find(taddr);
@@ -74,6 +91,35 @@ void run_lua_hook_tests(void) {
         umf_queue_hook_disable(t);
         umf_apply_pending_batch();
         CHECK((int)call(2, 3) == 5, "target restored after unhook");
+    }
+
+    /* ── default detour mode: the callback observes and the ORIGINAL still runs,
+     * so the function's own result is unchanged. This is the safe default that
+     * cannot corrupt a mid-function site (the reported Quick Hook crash). ── */
+    {
+        static volatile int detour_hits = 0;
+        detour_hits = 0;
+        lua_pushlightuserdata(L, (void*)&detour_hits);
+        lua_setglobal(L, "HITS");
+        lua_pushlightuserdata(L, (void*)&lua_target_sum);
+        lua_setglobal(L, "TARGET2");
+        volatile add2 call2 = lua_target_sum;
+        char det[512];
+        snprintf(det, sizeof(det),
+                 "umf.hook(TARGET2, function(a, b)\n"
+                 "    umf.write_i32(HITS, umf.read_i32(HITS) + 1)\n"
+                 "end)\n");   /* no mode => detour */
+        CHECK(umf_lua_run_string(L, det), "run Lua detour hook (default mode)");
+        const int before = (int)call2(4, 6);
+        const int hits1 = detour_hits;
+        const int after = (int)call2(7, 8);
+        char dbg[128];
+        snprintf(dbg, sizeof(dbg),
+                 "detour mode: the original still returns its own result (before=%d after=%d hits=%d)",
+                 before, after, detour_hits);
+        CHECK(before == 10 && after == 15, dbg);
+        CHECK(hits1 == 1 && detour_hits == 2,
+              "detour mode: the callback runs on every call");
     }
 
     /* ── per-frame callbacks ────────────────────────────────────────────────
@@ -177,6 +223,41 @@ void run_lua_hook_tests(void) {
               "nop/restore: original bytes round-trip and the undo ring restores a site");
         CHECK(memcmp(nop_site, before, 3) == 0,
               "nop/restore: the patched site holds the exact original bytes afterwards");
+    }
+
+    /* ── Phase D: monotonic clock scaling. Rather than compare to an absolute
+     * Sleep baseline (jitter-prone), compare the QPC delta over the SAME real
+     * sleep at a slow rate vs a fast rate: the fast clock must advance clearly
+     * more. Also confirm monotonicity and that speed_off restores a real clock. */
+    {
+        LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
+        double slowMs, fastMs, afterMs;
+
+        CHECK(umf_lua_run_string(E, "assert(umf.speed(0.25))"), "speed: umf.speed(0.25) installs (slow)");
+        slowMs = measure_sleep_qpc_ms(freq.QuadPart);
+
+        CHECK(umf_lua_run_string(E, "assert(umf.speed(4.0))"), "speed: umf.speed(4.0) installs (fast)");
+        fastMs = measure_sleep_qpc_ms(freq.QuadPart);
+
+        char sdbg[160];
+        snprintf(sdbg, sizeof(sdbg),
+                 "speed: a 4x clock advances far more than a 0.25x clock over the same sleep (slow=%.1fms fast=%.1fms)",
+                 slowMs, fastMs);
+        CHECK(fastMs > slowMs * 4.0, sdbg);
+
+        // Monotonic while scaled.
+        LARGE_INTEGER a, b;
+        QueryPerformanceCounter(&a);
+        for (volatile int i = 0; i < 100000; ++i) {}
+        QueryPerformanceCounter(&b);
+        CHECK(b.QuadPart >= a.QuadPart, "speed: the scaled clock is monotonic");
+
+        CHECK(umf_lua_run_string(E, "assert(umf.speed_off())"), "speed: umf.speed_off restores the clock");
+        afterMs = measure_sleep_qpc_ms(freq.QuadPart);
+        char adbg[128];
+        snprintf(adbg, sizeof(adbg),
+                 "speed: after speed_off the clock advances at a real rate (after=%.1fms over a 30ms sleep)", afterMs);
+        CHECK(afterMs > 8.0 && afterMs < 120.0, adbg);
     }
 
     umf_lua_destroy_sandbox(L);

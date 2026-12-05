@@ -485,6 +485,7 @@ typedef struct {
     long long hitCount;      /* total calls observed since the hook was made */
     long long lastTickMsc;   /* GetTickCount64() of the last call, 0 if none   */
     long long lastArgs[4];   /* RCX, RDX, R8, R9 as spilled by the dispatch stub */
+    long long lastXmm[4];    /* low 64 bits of XMM0..XMM3 at the call            */
     long long lastResult;    /* value the callback returned on the last call   */
 } UmfLuaHookHit;
 

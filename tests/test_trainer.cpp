@@ -421,6 +421,7 @@ int main() {
             test_mod_packager(check);
             test_ct_tree(check);
             test_hook_expr(check);
+            test_timer_scale(check);
             test_overlay_model(check);
             test_backend(check);
             test_debug_controller(check);

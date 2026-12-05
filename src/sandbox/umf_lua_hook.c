@@ -32,6 +32,7 @@ typedef struct {
     uint8_t*     stub;         /* dispatch stub code               */
     UmfTrampolineSlot* stub_slot;
     bool         active;
+    int          mode;         /* 0 = detour (run callback then original), 1 = force return */
     /* Observability for the Studio Hook Inspector. Written in the dispatcher on
      * the game thread, read over IPC on the pipe thread; every field is a plain
      * integer with relaxed ordering, so a torn read is impossible per-field and a
@@ -39,6 +40,7 @@ typedef struct {
     volatile LONG   hitCount;
     volatile LONG64 lastTickMsc;
     volatile LONG64 lastArgs[4];
+    volatile LONG64 lastXmm[4];   /* low 64 bits of XMM0..XMM3 at the call */
     volatile LONG64 lastResult;
 } LuaHook;
 
@@ -98,7 +100,9 @@ static void push_hooks_table(lua_State* L) {
     luaL_getsubtable(L, LUA_REGISTRYINDEX, UMF_LUA_HOOKS_TABLE);
 }
 
-/* ── C dispatcher invoked by the generated stub ── */
+/* ── C dispatcher invoked by the generated stub ──
+ * `args` points at the stub's 8-qword block: [0..3] = RCX/RDX/R8/R9,
+ * [4..7] = low 64 bits of XMM0..XMM3. */
 static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
     if (id >= (uint64_t)UMF_MAX_LUA_HOOKS) return 0;
     LuaHook* h = &g_lua_hooks[id];
@@ -108,7 +112,10 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
      * callback that errors still leaves evidence of the arguments it saw. */
     InterlockedIncrement(&h->hitCount);
     InterlockedExchange64(&h->lastTickMsc, (LONG64)GetTickCount64());
-    for (int i = 0; i < 4; ++i) InterlockedExchange64(&h->lastArgs[i], (LONG64)args[i]);
+    for (int i = 0; i < 4; ++i) {
+        InterlockedExchange64(&h->lastArgs[i], (LONG64)args[i]);
+        InterlockedExchange64(&h->lastXmm[i], (LONG64)args[4 + i]);
+    }
 
     umf_lua_exec_lock();   // serialize with interactive eval / other hooks
     lua_State* L = h->L;
@@ -153,25 +160,45 @@ bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out) {
     out->lastResult = InterlockedCompareExchange64(&h->lastResult, 0, 0);
     for (int i = 0; i < 4; ++i)
         out->lastArgs[i] = InterlockedCompareExchange64(&h->lastArgs[i], 0, 0);
+    for (int i = 0; i < 4; ++i)
+        out->lastXmm[i] = InterlockedCompareExchange64(&h->lastXmm[i], 0, 0);
     return true;
 }
 
 int umf_lua_hook_active_count(void) { return g_lua_hook_count; }
 
-/* ── Generate the x64 dispatch stub ── */
-static void write_stub(uint8_t* p, uint64_t id, void* dispatch) {
+/* ── Generate the x64 dispatch stub ──
+ *
+ * Saves the four integer argument registers and the low 64 bits of XMM0..XMM3 so
+ * the callback can be observed and the original can be replayed with its float
+ * arguments intact.
+ *
+ * mode 0 (detour, the safe default): run the callback, restore the integer AND
+ *   XMM argument registers, then jmp to the trampoline so the original prologue
+ *   runs. Valid at ANY address, including a mid-function instruction.
+ * mode 1 (force return): run the callback and ret its value, skipping the
+ *   original. Valid only at a function entry, where a return address is on the
+ *   stack; at a mid-function instruction the `ret` pops a non-return address and
+ *   crashes the target (the reported Quick Hook crash).
+ *
+ * Stack: sub rsp,0x68 keeps 16-byte alignment (0x68+8 return == 0 mod 16) and
+ * gives 0x20 shadow + 4 qword int args (0x20..0x3F) + 4 qword XMM (0x40..0x5F). */
+static size_t write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode,
+                         void** originalCell) {
     size_t o = 0;
-    /* sub rsp, 0x58 */
-    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x58;
-    /* mov [rsp+0x20], rcx */
-    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20;
-    /* mov [rsp+0x28], rdx */
-    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28;
-    /* mov [rsp+0x30], r8 */
-    p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30;
-    /* mov [rsp+0x38], r9 */
-    p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38;
-    /* lea rcx, [rsp+0x20] */
+    /* sub rsp, 0x68 */
+    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x68;
+    /* save integer args */
+    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20; /* rcx */
+    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28; /* rdx */
+    p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30; /* r8  */
+    p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38; /* r9  */
+    /* save XMM0..3 low 64 bits (movq) */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x40; /* xmm0 */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x48; /* xmm1 */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x50; /* xmm2 */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x58; /* xmm3 */
+    /* lea rcx, [rsp+0x20]  (args block: 4 int + 4 xmm) */
     p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20;
     /* mov rdx, imm64 id */
     p[o++] = 0x48; p[o++] = 0xBA; memcpy(p + o, &id, 8); o += 8;
@@ -180,10 +207,29 @@ static void write_stub(uint8_t* p, uint64_t id, void* dispatch) {
     p[o++] = 0x48; p[o++] = 0xB8; memcpy(p + o, &d, 8); o += 8;
     /* call rax */
     p[o++] = 0xFF; p[o++] = 0xD0;
-    /* add rsp, 0x58 */
-    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x58;
-    /* ret */
-    p[o++] = 0xC3;
+
+    if (mode == 1) {
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;  /* add rsp,0x68 */
+        p[o++] = 0xC3;                                                /* ret */
+        return o;
+    }
+
+    /* detour: restore integer args, then XMM0..3, drop our frame, jmp original. */
+    p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20; /* rcx */
+    p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28; /* rdx */
+    p[o++] = 0x4C; p[o++] = 0x8B; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30; /* r8  */
+    p[o++] = 0x4C; p[o++] = 0x8B; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38; /* r9  */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x40; /* xmm0 */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x48; /* xmm1 */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x50; /* xmm2 */
+    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x58; /* xmm3 */
+    /* add rsp, 0x68 */
+    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;
+    /* mov rax, imm64 originalCell ; jmp [rax] */
+    uint64_t cell = (uint64_t)(uintptr_t)originalCell;
+    p[o++] = 0x48; p[o++] = 0xB8; memcpy(p + o, &cell, 8); o += 8;
+    p[o++] = 0xFF; p[o++] = 0x20;    /* jmp qword ptr [rax] */
+    return o;
 }
 
 /* ── "dll!func" resolution ── */
@@ -197,6 +243,19 @@ static void* resolve_target(const char* name) {
         return umf_resolve_function(dll, bang + 1);
     }
     return umf_resolve_function("kernel32.dll", name);
+}
+
+/* Cheap "looks like a function entry" heuristic: the byte before a function
+ * entry is usually int3 (0xCC), a ret (0xC3/0xC2), a nop (0x90) or padding (0x00).
+ * A mid-function instruction is preceded by the tail of the previous instruction,
+ * which is almost never one of these. Used only to refuse force-return at a site
+ * where its `ret` would corrupt the stack; detour mode is always allowed. */
+static bool looks_like_entry(void* target) {
+    const uint8_t* p = (const uint8_t*)target;
+    uint8_t prev = 0;
+    __try { prev = p[-1]; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return true; }  /* unreadable => don't block */
+    return prev == 0xCC || prev == 0xC3 || prev == 0xC2 || prev == 0x90 || prev == 0x00;
 }
 
 /* ── umf.hook(target, fn, opts?) ── */
@@ -232,10 +291,34 @@ static int l_umf_hook(lua_State* L) {
     luaL_checktype(L, 2, LUA_TFUNCTION);
 
     int priority = 0;
+    int mode = 0;            /* 0 = detour (safe default), 1 = force return */
+    bool allowAny = false;   /* bypass the entry heuristic for force return */
     if (lua_istable(L, 3)) {
         lua_getfield(L, 3, "priority");
         if (lua_isnumber(L, -1)) priority = (int)lua_tointeger(L, -1);
         lua_pop(L, 1);
+        lua_getfield(L, 3, "mode");
+        if (lua_isstring(L, -1)) {
+            const char* m = lua_tostring(L, -1);
+            if (_stricmp(m, "return") == 0 || _stricmp(m, "force_return") == 0) mode = 1;
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "force_return");
+        if (lua_toboolean(L, -1)) mode = 1;
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "allow_any");
+        allowAny = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+
+    /* Force return `ret`s out of the target. That is only correct at a function
+     * entry; at a mid-function instruction it pops a non-return address and
+     * crashes. Refuse it there unless the operator explicitly allowed any site,
+     * rather than silently corrupting the target (the reported Quick Hook crash). */
+    if (mode == 1 && !allowAny && !looks_like_entry(target)) {
+        return luaL_error(L, "umf.hook: force-return at %p does not look like a function "
+                              "entry; that would corrupt the stack. Use the default detour "
+                              "mode, or pass {allow_any=true} if you are certain", target);
     }
 
     AcquireSRWLockExclusive(&g_lua_lock);
@@ -246,7 +329,7 @@ static int l_umf_hook(lua_State* L) {
     int id = g_lua_hook_count++;
     LuaHook* h = &g_lua_hooks[id];
     memset(h, 0, sizeof(*h));
-    h->id = id; h->L = L; h->target = target;
+    h->id = id; h->L = L; h->target = target; h->mode = mode;
     h->active = true;
     ReleaseSRWLockExclusive(&g_lua_lock);
 
@@ -256,15 +339,17 @@ static int l_umf_hook(lua_State* L) {
     lua_rawseti(L, -2, (lua_Integer)id + 1);
     lua_pop(L, 1);
 
-    /* Allocate + build the dispatch stub. */
+    /* Allocate + build the dispatch stub. The detour stub reads h->original at
+     * call time, so it is valid before the trampoline address is known. */
     h->stub_slot = umf_trampoline_pool_allocate_near(
         &g_trampoline_pool, target, UMF_TRAMPOLINE_SLOT_SIZE);
     if (!h->stub_slot) return luaL_error(L, "umf.hook: no trampoline slot");
 
     h->stub = h->stub_slot->code;
-    write_stub(h->stub, (uint64_t)id, (void*)&lua_dispatch);
-    h->stub_slot->used_size = 60;
-    if (!umf_trampoline_finalize(h->stub_slot, 60, false))
+    size_t stubLen = write_stub(h->stub, (uint64_t)id, (void*)&lua_dispatch, mode,
+                                (void**)&h->original);
+    h->stub_slot->used_size = stubLen;
+    if (!umf_trampoline_finalize(h->stub_slot, stubLen, false))
         return luaL_error(L, "umf.hook: finalize stub failed");
 
     if (!umf_register_hook_addr(target, "lua_hook", (void*)h->stub,
@@ -896,6 +981,118 @@ static int l_on_frame(lua_State* L) {
     return 1;
 }
 
+/* ── time scaling (Phase D spike) ────────────────────────────────────────────
+ * Inline hooks on QueryPerformanceCounter / GetTickCount64 / GetTickCount publish
+ * a scaled, strictly monotonic clock. The pure math in tool/timer_scale.cpp is
+ * unit-tested and mirrors this. Scaling perturbs audio and physics, so it is only
+ * ever active after an explicit umf.speed(rate) call and defaults to identity. */
+typedef BOOL      (WINAPI *QpcFn)(LARGE_INTEGER*);
+typedef ULONGLONG (WINAPI *Gc64Fn)(void);
+typedef DWORD     (WINAPI *GcFn)(void);
+
+static QpcFn        g_qpc_orig = NULL;
+static Gc64Fn       g_gc64_orig = NULL;
+static GcFn         g_gc_orig = NULL;
+static SRWLOCK      g_qpc_lock = SRWLOCK_INIT;
+static SRWLOCK      g_gc_lock = SRWLOCK_INIT;
+static int64_t      g_qpc_origin = 0, g_qpc_last = 0; static bool g_qpc_started = false;
+static int64_t      g_gc_origin = 0,  g_gc_last = 0;  static bool g_gc_started = false;
+static double       g_speed_qpc_rate = 1.0, g_speed_gc_rate = 1.0;
+static volatile LONG g_speed_enabled = 0;
+static UmfHookTarget* g_speed_qpc_target = NULL;
+static UmfHookTarget* g_speed_gc64_target = NULL;
+static UmfHookTarget* g_speed_gc_target = NULL;
+
+static double rt_clamp_rate(double r) {
+    if (!(r > 0.0) || r != r) return 1.0;
+    if (r < 0.25) return 0.25;
+    if (r > 4.0) return 4.0;
+    return r;
+}
+
+/* Mirror of hx::scale_time: publish origin + (real-origin)*rate, floored at last. */
+static int64_t rt_scale(int64_t real, int64_t* origin, int64_t* last, bool* started, double rate) {
+    if (!*started) { *origin = real; *last = real; *started = true; return real; }
+    double sc = (double)*origin + (double)(real - *origin) * rate;
+    int64_t v = (int64_t)(sc >= 0 ? (sc + 0.5) : (sc - 0.5));
+    if (v < *last) v = *last;
+    *last = v;
+    return v;
+}
+
+static BOOL WINAPI speed_qpc_hook(LARGE_INTEGER* out) {
+    LARGE_INTEGER real;
+    if (!g_qpc_orig || !g_qpc_orig(&real)) return FALSE;
+    if (!InterlockedCompareExchange(&g_speed_enabled, 0, 0)) { out->QuadPart = real.QuadPart; return TRUE; }
+    AcquireSRWLockExclusive(&g_qpc_lock);
+    out->QuadPart = rt_scale(real.QuadPart, &g_qpc_origin, &g_qpc_last, &g_qpc_started, g_speed_qpc_rate);
+    ReleaseSRWLockExclusive(&g_qpc_lock);
+    return TRUE;
+}
+
+static ULONGLONG WINAPI speed_gc64_hook(void) {
+    if (!g_gc64_orig) return 0;
+    ULONGLONG real = g_gc64_orig();
+    if (!InterlockedCompareExchange(&g_speed_enabled, 0, 0)) return real;
+    AcquireSRWLockExclusive(&g_gc_lock);
+    ULONGLONG v = (ULONGLONG)rt_scale((int64_t)real, &g_gc_origin, &g_gc_last, &g_gc_started, g_speed_gc_rate);
+    ReleaseSRWLockExclusive(&g_gc_lock);
+    return v;
+}
+
+static DWORD WINAPI speed_gc_hook(void) {
+    return (DWORD)speed_gc64_hook();
+}
+
+/* umf.speed(rate) -> bool : install (once) and set the clock rate. */
+static int l_speed(lua_State* L) {
+    double rate = luaL_checknumber(L, 1);
+    double clamped = rt_clamp_rate(rate);
+
+    if (!InterlockedCompareExchange(&g_speed_enabled, 0, 0)) {
+        /* First call: install the inline hooks. Each is a single C hook; the chain
+         * runs it and it calls the trampoline for the real value. */
+        void* qpc = umf_resolve_function("kernel32.dll", "QueryPerformanceCounter");
+        void* gc64 = umf_resolve_function("kernel32.dll", "GetTickCount64");
+        void* gc = umf_resolve_function("kernel32.dll", "GetTickCount");
+        if (qpc) { umf_register_hook_addr(qpc, "speed_qpc", (void*)&speed_qpc_hook, 0, NULL, (void**)&g_qpc_orig);
+                   g_speed_qpc_target = umf_hook_registry_find(qpc); }
+        if (gc64) { umf_register_hook_addr(gc64, "speed_gc64", (void*)&speed_gc64_hook, 0, NULL, (void**)&g_gc64_orig);
+                    g_speed_gc64_target = umf_hook_registry_find(gc64); }
+        if (gc) { umf_register_hook_addr(gc, "speed_gc", (void*)&speed_gc_hook, 0, NULL, (void**)&g_gc_orig);
+                  g_speed_gc_target = umf_hook_registry_find(gc); }
+        umf_apply_pending_batch();
+    }
+
+    AcquireSRWLockExclusive(&g_qpc_lock);
+    g_speed_qpc_rate = clamped;
+    g_qpc_started = false;   /* re-seed the origin at the new rate */
+    ReleaseSRWLockExclusive(&g_qpc_lock);
+    AcquireSRWLockExclusive(&g_gc_lock);
+    g_speed_gc_rate = clamped;
+    g_gc_started = false;
+    ReleaseSRWLockExclusive(&g_gc_lock);
+    InterlockedExchange(&g_speed_enabled, 1);
+
+    UMF_WARN("[lua] speed(%.2f) - experimental clock scaling; audio/physics may desync", clamped);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+/* umf.speed_off() -> bool : revert to a real clock. */
+static int l_speed_off(lua_State* L) {
+    InterlockedExchange(&g_speed_enabled, 0);
+    if (g_speed_qpc_target)  { umf_queue_hook_disable(g_speed_qpc_target); }
+    if (g_speed_gc64_target) { umf_queue_hook_disable(g_speed_gc64_target); }
+    if (g_speed_gc_target)   { umf_queue_hook_disable(g_speed_gc_target); }
+    umf_apply_pending_batch();
+    g_speed_qpc_target = g_speed_gc64_target = g_speed_gc_target = NULL;
+    g_qpc_orig = NULL; g_gc64_orig = NULL; g_gc_orig = NULL;
+    UMF_INFO("[lua] speed_off: clock restored");
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int l_off_frame(lua_State* L) {
     if (L != g_eval_L) return luaL_error(L, "umf.off_frame: wrong sandbox");
     int slot = (int)luaL_checkinteger(L, 1) - 1;
@@ -999,6 +1196,10 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     /* per-frame callbacks (ticked by the host's Present hook) */
     lua_pushcfunction(L, l_on_frame);     lua_setfield(L, -2, "on_frame");
     lua_pushcfunction(L, l_off_frame);    lua_setfield(L, -2, "off_frame");
+
+    /* experimental clock scaling (Phase D spike) */
+    lua_pushcfunction(L, l_speed);        lua_setfield(L, -2, "speed");
+    lua_pushcfunction(L, l_speed_off);    lua_setfield(L, -2, "speed_off");
 
     /* metatable with a finalizer so a dropped handle frees its session */
     luaL_newmetatable(L, "umf.scan");

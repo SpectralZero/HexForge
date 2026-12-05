@@ -77,6 +77,7 @@ in the middle of a test.
 | 45 | Auto-run a saved Lua script and freeze through a pointer chain | 12 | 41 |
 | 46 | Toggle a Lua cheat from the Trainer and in-game overlay | 10 | 41 |
 | 47 | Restore a NOP from Lua; CT tree editing; hook inspector | 12 | 41 |
+| 48 | Hooking a mid-function instruction does not crash; speedhack | 12 | 42 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2413,6 +2414,55 @@ and never alter live cheats, and the inspector shows live arguments.
 
 **FAIL if:** restore does nothing, tree edits corrupt the Trainer list, or the
 inspector never updates.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 48: Hooking a mid-function instruction does not crash; speedhack
+
+**What it proves:** a default (detour) hook on a mid-function instruction runs the
+callback and lets the game continue, instead of crashing as a replace hook did; the
+Disasm box accepts module+offset; and the Expert-gated speedhack scales and restores.
+
+**Prerequisites:** injected runtime connected; Expert mode ON (Settings).
+
+**Expected duration:** 12 minutes
+
+**Steps:**
+
+1. Open Disasm, type `re3.exe+CD41E1` (a real mid-function instruction), press
+   Disassemble.
+   Expected: it disassembles at that address (does not clear to 0).
+2. Right-click a mid-function instruction -> **Copy address**; paste it into the
+   Runtime tab **Quick hook** box with **force return** UNCHECKED, click Install.
+   Expected: log reports a detour hook; play the game and fire, walk, etc.
+   The game keeps running (no crash).
+3. Runtime -> Hook inspector: confirm hits increase and rcx/rdx (and xmm if a float
+   call) are shown.
+4. In Settings, move the Speedhack slider to 2.00x, click **Apply speed**, then
+   move around in-game.
+   Expected: the game runs faster; no crash. Click **Reset clock**; speed returns
+   to normal.
+5. (Optional) Try force return on a mid-function instruction with Expert mode: it is
+   allowed because Quick hook sets allow_any, but note it can crash a mid-function
+   site - prefer detour. Close/reopen the game if needed.
+
+**PASS if:** the mid-function detour does not crash, Disasm parses module+offset,
+the inspector shows hits/args, and speed changes and restores.
+
+**FAIL if:** hooking a mid-function instruction crashes, Disasm clears to 0, or the
+clock does not restore with Reset clock.
 
 **Record your result here:**
 ```

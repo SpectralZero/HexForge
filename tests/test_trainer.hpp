@@ -39,3 +39,6 @@ void test_ct_tree(const std::function<void(bool, const std::string&)>& check);
 
 // Phase F: hook target expression parser (tests/test_hook_expr.cpp).
 void test_hook_expr(const std::function<void(bool, const std::string&)>& check);
+
+// Phase D: monotonic time-scaling core (tests/test_timer_scale.cpp).
+void test_timer_scale(const std::function<void(bool, const std::string&)>& check);

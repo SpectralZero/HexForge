@@ -4082,3 +4082,51 @@ Timer scaling and XMM hook arguments are not in the binary, so they cannot be
 
 Tests: data 2424/0 (adds 11 hook-expr checks), umf_test 665/0, admission 432/0,
 controller 402/0, ui-stack PASS. Runtime DLL, tool, and runner built.
+
+## C.70 Hook crash fixed (detour default), Disasm parser, XMM capture, Phase D speedhack
+
+**The Quick Hook crash was a real design flaw, not a length bug.** A Lua hook
+installed a 5-byte jmp (the engine already relocates the stolen prologue and
+refuses RIP-relative/branch sites, so length was not the issue). The crash was the
+hook's SEMANTICS: the stub ran the callback then `ret`, i.e. it replaced the
+function. At a mid-function instruction (`mov [rcx+0x20], eax`) that `ret` pops a
+non-return address and crashes. Two changes fix it:
+
+1. **Detour is now the default.** `umf.hook` runs the callback, then restores the
+   argument registers and jumps to the trampoline so the ORIGINAL executes and
+   control continues untouched. This is valid at any address, including a
+   mid-function instruction. Forcing a return value is opt-in (`mode='return'`) and
+   is refused at a site that does not look like a function entry unless the caller
+   passes `{allow_any=true}`. The Quick Hook UI defaults to detour; its
+   force-return box is explicit and warns.
+2. **The null-trampoline window is closed.** The target is patched while threads
+   are frozen but the chain is only re-wired after resume; a thread running in
+   that window could read a NULL original in a detour stub. prepare_hook now
+   points every chain entry's user slot at the fresh trampoline before the target
+   goes live.
+
+The detour stub also saves/restores XMM0..XMM3 so a float-argument function keeps
+its arguments, and records them for the inspector.
+
+**Disasm address parser.** Typing `re3.exe+CD41E1` cleared to 0 because the box
+used `strtoull`. Both the Quick Hook and Disasm now share
+`hx::resolve_addr_with_modules` (bare hex, 0x-hex, module+offset, case-insensitive
+module match); an unloaded module reports why instead of zeroing. 6 checks.
+
+**XMM hook arguments.** The dispatch stub now spills XMM0..XMM3 (low 64 bits) next
+to RCX/RDX/R8/R9; `hookInspect` returns an `xmm` array and the Hook Inspector shows
+it. This is the "widen the stub to capture XMM" item.
+
+**Phase D speedhack (`umf.speed`/`umf.speed_off`).** Native inline hooks on
+QueryPerformanceCounter, GetTickCount64 and GetTickCount publish a scaled,
+strictly MONOTONIC clock (`tool/timer_scale.cpp` is the unit-tested reference; the
+runtime mirrors the formula). Monotonicity is the hard rule: a clock that ever
+moves backwards breaks physics/audio. Rate clamps to 0.25x..4x. Install once, then
+update the rate (re-seeding the origin); speed_off restores the real clock. Studio
+exposes it in Settings behind Expert mode with a slider and a warning. Live test:
+0.25x advanced 10ms and 4x advanced 122ms over the same 30ms Sleep; after
+speed_off a real ~44ms; the scaled clock is monotonic.
+
+Tests: data 2443/0 (13 timer-scale checks, 6 address-resolver checks), umf_test
+674/0 (detour-mode passthrough, replace-mode still works, XMM capture path, live
+speedhack). Admission 432/0, controller 402/0, ui-stack PASS.
