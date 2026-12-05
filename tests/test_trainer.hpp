@@ -28,5 +28,8 @@ void test_lua_text(const std::function<void(bool, const std::string&)>& check);
 // Phase F: trainer window layout (tests/test_trainer_layout.cpp).
 void test_trainer_layout(const std::function<void(bool, const std::string&)>& check);
 
+// Phase F: Studio mod packaging (tests/test_mod_packager.cpp).
+void test_mod_packager(const std::function<void(bool, const std::string&)>& check);
+
 // Phase G: in-game overlay model (tests/test_overlay_model.cpp).
 void test_overlay_model(const std::function<void(bool, const std::string&)>& check);

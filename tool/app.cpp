@@ -16,6 +16,7 @@
 #include "recipe.hpp"
 #include "ct_import.hpp"
 #include "lua_text.hpp"
+#include "mod_packager.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -604,6 +605,11 @@ struct App {
     char luaScriptPath[MAX_PATH] = "";
     bool luaRunOnConnect = false;
     bool luaAutoRan = false;      // reset on disconnect, fires once per connection
+    // Mod packager inputs (Phase F).
+    char modManifestPath[MAX_PATH] = "";
+    char modEntryPath[MAX_PATH] = "";
+    char modOutPath[MAX_PATH] = "";
+    std::string modPackageStatus;
     // In-game overlay: rows are pushed to the runtime, which draws them over the
     // target; in-game toggles are polled back and applied here.
     bool overlayArmed = false;
@@ -4795,6 +4801,62 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
         app.rtLogHeight = std::clamp(app.rtLogHeight, 80.0f, 900.0f);
     }
     ImGui::Separator();
+
+    // ── Package a mod (.umf) ────────────────────────────────────────────────
+    if (ImGui::CollapsingHeader("Package a mod (.umf)")) {
+        ImGui::TextDisabled("Bundle a validated mod.json manifest and its entry file into one .umf.");
+        ImGui::SetNextItemWidth(-120);
+        ImGui::InputTextWithHint("##modman", "mod.json path", app.modManifestPath, sizeof(app.modManifestPath));
+        ImGui::SameLine();
+        if (ImGui::Button("Browse##modman")) {
+            std::string p = pick_file(false, L"Manifest (*.json)\0*.json\0All files\0*.*\0", L"json");
+            if (!p.empty()) snprintf(app.modManifestPath, sizeof(app.modManifestPath), "%s", p.c_str());
+        }
+        ImGui::SetNextItemWidth(-120);
+        ImGui::InputTextWithHint("##modentry", "entry path (.lua or .dll)", app.modEntryPath, sizeof(app.modEntryPath));
+        ImGui::SameLine();
+        if (ImGui::Button("Browse##modentry")) {
+            std::string p = pick_file(false, L"Entry (*.lua;*.dll)\0*.lua;*.dll\0All files\0*.*\0", L"lua");
+            if (!p.empty()) snprintf(app.modEntryPath, sizeof(app.modEntryPath), "%s", p.c_str());
+        }
+        ImGui::SetNextItemWidth(-120);
+        ImGui::InputTextWithHint("##modout", "output .umf path", app.modOutPath, sizeof(app.modOutPath));
+        ImGui::SameLine();
+        if (ImGui::Button("Browse##modout")) {
+            std::string p = pick_file(true, L"Mod package (*.umf)\0*.umf\0", L"umf");
+            if (!p.empty()) snprintf(app.modOutPath, sizeof(app.modOutPath), "%s", p.c_str());
+        }
+        if (ImGui::Button("Validate") && app.modManifestPath[0]) {
+            std::string manifest, err;
+            if (!hx::read_file(widen(std::string(app.modManifestPath)), hx::kMaxModManifest, manifest, &err))
+                app.modPackageStatus = "cannot read manifest: " + err;
+            else {
+                std::string entry;
+                app.modPackageStatus = hx::validate_mod_manifest(manifest, entry, &err)
+                    ? ("valid manifest; entry = " + entry) : ("invalid manifest: " + err);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Package .umf") && app.modManifestPath[0] && app.modEntryPath[0] && app.modOutPath[0]) {
+            std::string manifest, entryBytes, err;
+            if (!hx::read_file(widen(std::string(app.modManifestPath)), hx::kMaxModManifest, manifest, &err))
+                app.modPackageStatus = "cannot read manifest: " + err;
+            else if (!hx::read_file(widen(std::string(app.modEntryPath)), hx::kMaxModEntry, entryBytes, &err))
+                app.modPackageStatus = "cannot read entry: " + err;
+            else {
+                std::string entryName = std::string(app.modEntryPath);
+                size_t slash = entryName.find_last_of("\\/");
+                if (slash != std::string::npos) entryName.erase(0, slash + 1);
+                auto pkg = hx::build_mod_package({manifest, entryName, entryBytes});
+                if (!pkg.ok) app.modPackageStatus = "refused: " + pkg.error;
+                else if (!hx::save_file(widen(std::string(app.modOutPath)), pkg.bytes, &err))
+                    app.modPackageStatus = "cannot write package: " + err;
+                else app.modPackageStatus = "wrote " + std::to_string(pkg.bytes.size()) + " bytes to " + app.modOutPath;
+            }
+            app.addlog("mod package: " + app.modPackageStatus);
+        }
+        if (!app.modPackageStatus.empty()) ImGui::TextWrapped("%s", app.modPackageStatus.c_str());
+    }
 }
 
 static int hk_index(int vk) { return hx::hk_key_index(hx::hk_vk_of(vk)); }
