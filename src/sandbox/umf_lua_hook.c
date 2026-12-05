@@ -32,6 +32,14 @@ typedef struct {
     uint8_t*     stub;         /* dispatch stub code               */
     UmfTrampolineSlot* stub_slot;
     bool         active;
+    /* Observability for the Studio Hook Inspector. Written in the dispatcher on
+     * the game thread, read over IPC on the pipe thread; every field is a plain
+     * integer with relaxed ordering, so a torn read is impossible per-field and a
+     * stale pair is harmless. */
+    volatile LONG   hitCount;
+    volatile LONG64 lastTickMsc;
+    volatile LONG64 lastArgs[4];
+    volatile LONG64 lastResult;
 } LuaHook;
 
 static LuaHook   g_lua_hooks[UMF_MAX_LUA_HOOKS];
@@ -96,6 +104,12 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
     LuaHook* h = &g_lua_hooks[id];
     if (!h->active || !h->L) return 0;
 
+    /* Record the call for the Hook Inspector before running the callback, so a
+     * callback that errors still leaves evidence of the arguments it saw. */
+    InterlockedIncrement(&h->hitCount);
+    InterlockedExchange64(&h->lastTickMsc, (LONG64)GetTickCount64());
+    for (int i = 0; i < 4; ++i) InterlockedExchange64(&h->lastArgs[i], (LONG64)args[i]);
+
     umf_lua_exec_lock();   // serialize with interactive eval / other hooks
     lua_State* L = h->L;
     push_hooks_table(L);
@@ -121,10 +135,28 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
     }
 
     uint64_t result = (uint64_t)lua_tointeger(L, -1);
+    InterlockedExchange64(&h->lastResult, (LONG64)result);
     lua_pop(L, 1);
     umf_lua_exec_unlock();
     return result;
 }
+
+/* Snapshot of a hook's observed calls, for the Studio Hook Inspector. */
+bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out) {
+    if (!out || id < 0 || id >= UMF_MAX_LUA_HOOKS) return false;
+    LuaHook* h = &g_lua_hooks[id];
+    if (!h->active) return false;
+    out->id = id;
+    out->target = (uintptr_t)h->target;
+    out->hitCount = (long long)InterlockedCompareExchange(&h->hitCount, 0, 0);
+    out->lastTickMsc = InterlockedCompareExchange64(&h->lastTickMsc, 0, 0);
+    out->lastResult = InterlockedCompareExchange64(&h->lastResult, 0, 0);
+    for (int i = 0; i < 4; ++i)
+        out->lastArgs[i] = InterlockedCompareExchange64(&h->lastArgs[i], 0, 0);
+    return true;
+}
+
+int umf_lua_hook_active_count(void) { return g_lua_hook_count; }
 
 /* ── Generate the x64 dispatch stub ── */
 static void write_stub(uint8_t* p, uint64_t id, void* dispatch) {
@@ -413,15 +445,82 @@ static int l_read_ptr_chain(lua_State* L) {
     return 1;
 }
 
+/* ── nop with exact undo ────────────────────────────────────────────────────
+ * umf.nop(addr, n) returns `true, originalBytes` on success. The original bytes
+ * let a DISABLE script restore the site even though the pattern it searched for
+ * is now gone (a NOP'd instruction no longer matches its own signature).
+ * umf.restore(addr [, bytes]) writes bytes back; with no bytes it restores the
+ * most recent umf.nop at that address from a small per-session undo ring. Every
+ * call here runs under the Lua exec lock, so the ring needs no extra lock. */
+#define UMF_NOP_UNDO_MAX 64
+#define UMF_NOP_UNDO_BYTES 256
+typedef struct {
+    uintptr_t addr;
+    bool      used;
+    size_t    len;
+    uint8_t   bytes[UMF_NOP_UNDO_BYTES];
+} LuaNopUndo;
+static LuaNopUndo g_nop_undo[UMF_NOP_UNDO_MAX];
+static unsigned    g_nop_undo_next = 0;
+
+static void nop_undo_remember(uintptr_t addr, const uint8_t* orig, size_t n) {
+    LuaNopUndo* slot = &g_nop_undo[g_nop_undo_next];
+    g_nop_undo_next = (g_nop_undo_next + 1) % UMF_NOP_UNDO_MAX;
+    slot->addr = addr;
+    slot->used = true;
+    slot->len = n < UMF_NOP_UNDO_BYTES ? n : UMF_NOP_UNDO_BYTES;
+    memcpy(slot->bytes, orig, slot->len);
+}
+
+static LuaNopUndo* nop_undo_find(uintptr_t addr) {
+    /* Newest first: the ring advances forward, so scan backward. */
+    for (int k = 0; k < UMF_NOP_UNDO_MAX; ++k) {
+        unsigned i = (g_nop_undo_next + UMF_NOP_UNDO_MAX - 1 - (unsigned)k) % UMF_NOP_UNDO_MAX;
+        if (g_nop_undo[i].used && g_nop_undo[i].addr == addr) return &g_nop_undo[i];
+    }
+    return NULL;
+}
+
 static int l_nop(lua_State* L) {
     uintptr_t a = lua_addr(L, 1);
     size_t n = (size_t)luaL_checkinteger(L, 2);
-    if (n == 0 || n > 256) { lua_pushboolean(L, 0); return 1; }
-    unsigned char* b = (unsigned char*)malloc(n);
-    if (!b) { lua_pushboolean(L, 0); return 1; }
-    memset(b, 0x90, n);
-    int ok = prot_write(a, b, n);
-    free(b);
+    if (n == 0 || n > UMF_NOP_UNDO_BYTES) { lua_pushboolean(L, 0); return 1; }
+    unsigned char* orig = (unsigned char*)malloc(n);
+    unsigned char* filled = (unsigned char*)malloc(n);
+    if (!orig || !filled) { free(orig); free(filled); lua_pushboolean(L, 0); return 1; }
+    /* Read the original bytes first so the caller (and the undo ring) can restore
+     * them. A failed read aborts before any write. */
+    if (!safe_copy(orig, (void*)a, n)) {
+        free(orig); free(filled);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    memset(filled, 0x90, n);
+    int ok = prot_write(a, filled, n);
+    if (ok) nop_undo_remember(a, orig, n);
+    free(filled);
+    if (!ok) { free(orig); lua_pushboolean(L, 0); return 1; }
+    lua_pushboolean(L, 1);
+    lua_pushlstring(L, (const char*)orig, n);   /* exact bytes for a DISABLE script */
+    free(orig);
+    return 2;
+}
+
+/* umf.restore(addr [, bytes]) -> bool. With `bytes`, writes those back (the value
+ * umf.nop returned). Without, restores the most recent nop at `addr`. */
+static int l_restore(lua_State* L) {
+    uintptr_t a = lua_addr(L, 1);
+    if (lua_isstring(L, 2)) {
+        size_t n = 0;
+        const char* s = lua_tolstring(L, 2, &n);
+        if (!n || n > UMF_NOP_UNDO_BYTES) { lua_pushboolean(L, 0); return 1; }
+        lua_pushboolean(L, prot_write(a, s, n));
+        return 1;
+    }
+    LuaNopUndo* slot = nop_undo_find(a);
+    if (!slot) { lua_pushboolean(L, 0); return 1; }
+    const int ok = prot_write(a, slot->bytes, slot->len);
+    if (ok) slot->used = false;
     lua_pushboolean(L, ok);
     return 1;
 }
@@ -864,6 +963,7 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_pushcfunction(L, l_write_ptr);  lua_setfield(L, -2, "write_ptr");
     lua_pushcfunction(L, l_read_ptr_chain); lua_setfield(L, -2, "read_ptr_chain");
     lua_pushcfunction(L, l_nop);        lua_setfield(L, -2, "nop");
+    lua_pushcfunction(L, l_restore);    lua_setfield(L, -2, "restore");
     lua_pushcfunction(L, l_module_base);lua_setfield(L, -2, "module_base");
     lua_pushcfunction(L, l_aob);        lua_setfield(L, -2, "aob");
 

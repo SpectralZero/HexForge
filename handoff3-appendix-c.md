@@ -3990,3 +3990,47 @@ build on.
 Tests: data 2385/0 (kind-5 round-trip + refusals, 14 packager checks, 4 string
 replace checks), umf_test 662/0, admission 432/0, controller 402/0, ui-stack PASS.
 `umf_runtime.dll`, `hexforge_tool.exe`, `hexforge_trainer.exe` built.
+
+## C.68 Lua nop/restore bug fix; Hook Inspector; CT tree editor
+
+**The Lua DISABLE bug was real and had a clean cause.** A Lua cheat's ENABLE step
+NOP'd the instruction, so the DISABLE step's `umf.aob("89 41 20 ...")` could no
+longer find it: the pattern it searched for had been overwritten. The operator's
+workaround (save the address in a global) worked but was fragile.
+
+`umf.nop` now returns `true, originalBytes`, and a new `umf.restore(addr [,bytes])`
+writes the bytes back. With no argument it restores the most recent NOP at that
+address from a 64-entry per-session undo ring (guarded by the Lua exec lock, so no
+extra synchronisation). An ENABLE/DISABLE pair can now be:
+
+    -- ENABLE
+    local a = umf.aob("89 41 20 48 8B 7C 24 40", "re3.exe")
+    nop_addr, nop_orig = a, select(2, umf.nop(a, 3))
+    -- DISABLE
+    if nop_addr then umf.restore(nop_addr, nop_orig) end
+
+or simply `umf.restore(nop_addr)` if the bytes were not kept. The address global is
+still needed (the pattern is gone), but the original bytes no longer have to be
+re-derived.
+
+**Hook Inspector.** Each `umf.hook` slot records a hit count and the last four
+spilled integer arguments (RCX/RDX/R8/R9) plus the callback result. Writes happen
+on the game thread with relaxed interlocked stores read field-by-field, so the
+inspector can never block or tear the target. A `hookInspect` IPC method returns a
+snapshot; the Runtime tab renders id / target / hits / rcx / rdx / r8 / r9+result
+in a live table that refreshes 4x/second. This is the visual hook-argument
+inspection that was open. Limitation stated in the panel: XMM and stack-passed
+arguments are not captured by the stub.
+
+**CT tree editor.** `tool/ct_tree.{hpp,cpp}` is a validated tree over the entries
+from the most recent `.CT` import. Folders can be added, renamed, reordered,
+moved between parents, and deleted with their subtree; a folder cannot be moved
+under its own descendant, and an item can never be a parent. The Trainer tab draws
+it under a "CT tree editor" section. Editing only mutates the tree; a separate
+"Add to Trainer" promotes one entry, so reorganising folders can never touch a
+live patch.
+
+Tests: data 2409/0 (22 tree checks: build, move, reorder, rename, cycle refusal,
+item-as-parent refusal, subtree delete, flatten), umf_test 665/0 (nop/restore
+round-trip + undo ring; hookInspect IPC shape), admission 432/0, controller 402/0,
+ui-stack PASS. `umf_runtime.dll` relinked after RE3 exited; tool and runner built.

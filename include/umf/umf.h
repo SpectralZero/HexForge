@@ -475,6 +475,24 @@ UMF_API void umf_queue_hook_enable(UmfHookTarget* target);
 UMF_API void umf_queue_hook_disable(UmfHookTarget* target);
 UMF_API bool umf_apply_pending_batch(void);
 
+/* ── Lua hook inspection (Studio Hook Inspector) ──
+ * Each Lua `umf.hook(target, fn)` slot records the arguments and result of its
+ * most recent call. These read a snapshot for one slot; the fields are plain
+ * integers written by the game thread, so a read never blocks the target. */
+typedef struct {
+    int      id;
+    uintptr_t target;
+    long long hitCount;      /* total calls observed since the hook was made */
+    long long lastTickMsc;   /* GetTickCount64() of the last call, 0 if none   */
+    long long lastArgs[4];   /* RCX, RDX, R8, R9 as spilled by the dispatch stub */
+    long long lastResult;    /* value the callback returned on the last call   */
+} UmfLuaHookHit;
+
+/* Fills `out` for an active Lua hook slot. Returns false for an inactive slot. */
+UMF_API bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out);
+/* Number of Lua hook slots ever created this session (ids are 0..count-1). */
+UMF_API int  umf_lua_hook_active_count(void);
+
 /* ════════════════════════════════════════════════════════════════
  * §PROFILER — Per-hook call counts + timing
  *

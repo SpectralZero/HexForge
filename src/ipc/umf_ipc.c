@@ -237,6 +237,33 @@ static void handle_request(const char* line) {    char id[64];
         send_result(id, res);
         free(res);
 
+    } else if (strcmp(method, "hookInspect") == 0) {
+        /* Snapshot of each active Lua hook's most recent call (Hook Inspector).
+         * Values are passed as decimal strings so a 64-bit argument survives JSON
+         * without a floating-point round trip. */
+        int total = umf_lua_hook_active_count();
+        char* res = (char*)malloc(UMF_IPC_MAX_RESP);
+        if (!res) { send_error(id, -32603, "oom"); return; }
+        size_t off = 0;
+        off += snprintf(res + off, UMF_IPC_MAX_RESP - off, "[");
+        bool first = true;
+        for (int i = 0; i < total && off < UMF_IPC_MAX_RESP - 512; i++) {
+            UmfLuaHookHit hit;
+            if (!umf_lua_hook_inspect(i, &hit)) continue;
+            off += snprintf(res + off, UMF_IPC_MAX_RESP - off,
+                "%s{\"id\":%d,\"target\":\"%llX\",\"hits\":%lld,\"tick\":%lld,"
+                "\"args\":[\"%llX\",\"%llX\",\"%llX\",\"%llX\"],\"result\":\"%llX\"}",
+                first ? "" : ",", hit.id, (unsigned long long)hit.target,
+                hit.hitCount, hit.lastTickMsc,
+                (unsigned long long)hit.lastArgs[0], (unsigned long long)hit.lastArgs[1],
+                (unsigned long long)hit.lastArgs[2], (unsigned long long)hit.lastArgs[3],
+                (unsigned long long)hit.lastResult);
+            first = false;
+        }
+        snprintf(res + off, UMF_IPC_MAX_RESP - off, "]");
+        send_result(id, res);
+        free(res);
+
     } else if (strcmp(method, "listMods") == 0) {
         static UmfModInfo mods[128];
         int n = umf_mod_list(mods, 128);

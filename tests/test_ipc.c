@@ -135,6 +135,11 @@ void run_ipc_tests(void) {
         CHECK(q_wait_for("\"result\":[", resp, sizeof(resp), 2000),
               "listHooks returns an array");
 
+        send_line("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"hookInspect\"}");
+        CHECK(q_wait_for("\"id\":40", resp, sizeof(resp), 2000) &&
+              strstr(resp, "\"result\":["),
+              "hookInspect returns a JSON array (empty when no Lua hooks are active)");
+
         send_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"evalLua\","
                   "\"code\":\"local x = 1 + 1\"}");
         CHECK(q_wait_for("\"ok\":true", resp, sizeof(resp), 2000),

@@ -76,6 +76,7 @@ in the middle of a test.
 | 44 | A Lua scan runs in the background and can be scoped | 10 | 41 |
 | 45 | Auto-run a saved Lua script and freeze through a pointer chain | 12 | 41 |
 | 46 | Toggle a Lua cheat from the Trainer and in-game overlay | 10 | 41 |
+| 47 | Restore a NOP from Lua; CT tree editing; hook inspector | 12 | 41 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2364,6 +2365,62 @@ Step 3 observed: ___
 Step 4 observed: ___
 Step 5 observed: ___
 Step 6 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 47: Restore a NOP from Lua; CT tree editing; hook inspector
+
+**What it proves:** a Lua NOP can be undone without re-finding the (now patched)
+pattern, imported `.CT` entries can be organised into folders, and hook arguments
+are visible live.
+
+**Prerequisites:** injected runtime connected to the game.
+
+**Expected duration:** 12 minutes
+
+**Steps:**
+
+1. In the REPL, run this against a real instruction you are willing to NOP for a
+   moment:
+   ```lua
+   local a = umf.aob("89 41 20 48 8B 7C 24 40", "re3.exe")
+   nop_addr, nop_orig = a, select(2, umf.nop(a, 3))
+   umf.log(string.format("nop at %X, saved %d bytes", a, #nop_orig))
+   ```
+   Expected: the log shows the address and 3 saved bytes.
+2. Confirm the effect, then restore with the saved bytes:
+   `umf.restore(nop_addr, nop_orig)`
+   Expected: the original behaviour returns. Run `umf.nop(nop_addr, 3)` again, then
+   `umf.restore(nop_addr)` (no bytes) — also restores via the undo ring.
+3. Trainer tab: **Import .CT** a table, then open **CT tree editor** and click
+   **Build tree from last .CT import**.
+   Expected: a folder "Imported" holds the entries.
+4. Add a subfolder, right-click entries to **Move into** it, **Move up/down**,
+   **Rename**, and **Delete** a folder.
+   Expected: the tree updates; deleting a folder removes its children; the Trainer
+   cheat list is unchanged until you use "Add to Trainer".
+5. Install a hook in the REPL (`umf.hook(umf.resolve("dll!fn"), function(rcx,rdx,r8,r9) ... end)`),
+   trigger the call in-game, then open Runtime -> **Hook inspector**.
+   Expected: the row's hits increase and the four argument columns and result show
+   the last call.
+
+**PASS if:** the NOP restores without re-finding the pattern, the tree edits apply
+and never alter live cheats, and the inspector shows live arguments.
+
+**FAIL if:** restore does nothing, tree edits corrupt the Trainer list, or the
+inspector never updates.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
 Overall: PASS / FAIL / BLOCKED
 Screenshot or log path (if any): ___
 Notes: ___

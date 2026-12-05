@@ -215,6 +215,7 @@ add_executable(hexforge_tool WIN32
     tool/trainer_layout.cpp
     tool/mod_packager.cpp
     tool/string_replace.cpp
+    tool/ct_tree.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tests/test_backend.cpp
@@ -295,6 +296,7 @@ add_executable(hexforge_data_test
     tests/test_trainer_layout.cpp
     tests/test_overlay_model.cpp
     tests/test_mod_packager.cpp
+    tests/test_ct_tree.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
@@ -305,6 +307,7 @@ add_executable(hexforge_data_test
     tool/trainer_layout.cpp
     tool/mod_packager.cpp
     tool/string_replace.cpp
+    tool/ct_tree.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp
     tool/debug_controller.cpp

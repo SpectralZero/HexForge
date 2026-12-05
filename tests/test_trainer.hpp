@@ -33,3 +33,6 @@ void test_mod_packager(const std::function<void(bool, const std::string&)>& chec
 
 // Phase G: in-game overlay model (tests/test_overlay_model.cpp).
 void test_overlay_model(const std::function<void(bool, const std::string&)>& check);
+
+// Phase F: editable tree over imported .CT entries (tests/test_ct_tree.cpp).
+void test_ct_tree(const std::function<void(bool, const std::string&)>& check);

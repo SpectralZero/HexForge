@@ -1656,30 +1656,46 @@ model, not a looser byte test:
     counted). Apply rewrites exactly the reviewed addresses, verifying each still
     holds the search text first (two-pass, atomic refusal), and requires an
     equal encoded length so nothing shifts.
+  - **Nop with exact undo (`umf.restore`).** `umf.nop(addr, n)` now returns
+    `true, originalBytes`, and `umf.restore(addr [, bytes])` writes them back.
+    With no bytes it restores the most recent `umf.nop` at that address from a
+    small per-session undo ring. This fixes a real bug: a DISABLE script that
+    re-searched for the original signature found nothing, because the enable
+    step had already NOP'd it, so the bytes were never restored. A Lua cheat's
+    DISABLE chunk can now restore with `umf.restore(addr, savedBytes)` (the value
+    ENABLE kept) or `umf.restore(addr)` (the ring), independent of the pattern.
+  - **Hook Inspector.** Each Lua `umf.hook` slot records its call count and the
+    last four spilled register arguments (RCX/RDX/R8/R9) plus the callback's
+    result, read fault-free by the game thread. A `hookInspect` IPC method returns
+    a snapshot and the Runtime tab shows a live table (id, target, hits, args,
+    result). This is the visual hook-argument inspection that was open.
+  - **CT tree editor.** `tool/ct_tree.{hpp,cpp}` is a validated tree over the
+    imported `.CT` entries: folders can be added, renamed, reordered, moved
+    between parents (a folder cannot move under its own descendant), and deleted
+    with their subtree. The Trainer tab draws it; editing only changes the tree,
+    and a separate "Add to Trainer" promotes an entry, so tree edits can never
+    touch a live patch.
 - **Deliberately not done (and not stubbed).**
-  - **Visual hook argument inspection.** The Lua hook dispatch stub already spills
-    and forwards up to four integer register arguments (RCX/RDX/R8/R9) and returns
-    the callback's first result, but Studio has no visual inspector; stack and
-    floating-point arguments are not forwarded (documented limitation).
-  - **Expanded CT UI (table-tree editor).** Import covers value cheats only, with
-    pointer chains and AA scripts reported rather than executed; there is no
-    table-tree editor. The import model is ready to hang a tree on; the editor is
-    a self-contained UI milestone.
+  - **Floating-point / stack hook arguments.** The dispatch stub forwards the
+    four integer registers only; XMM and stack-passed arguments are not captured.
+    The inspector shows exactly what the stub captures and says so, rather than
+    presenting partial data as complete.
 - **Tests.** `test_lua_text.cpp`, `test_ct_import.cpp`, `test_trainer_layout.cpp`,
-  `test_mod_packager.cpp`, the trainer kind-5 round-trip and the string-replace
-  checks run in the data gate (2385/0); `test_scan.c` adds the exact-i64 checks and
-  runs in `umf_test` (662/0). Admission 432/0, controller 402/0, ui-stack PASS.
-- **Manual rows.** Tests 40 (CT import), 41 (REPL history + error line) and 42
-  (layout reaches the exported .exe) in `manual_tests.md`; the `umf.scan()` path
-  is exercised by the scanner suite rather than a manual row.
-- **Blocking.** None for the implemented parts. The two remaining Phase F items
-  (hook-argument inspector, CT table-tree editor) are self-contained UI
-  milestones; none is required by the F1/F2 exit gate, which the implemented REPL
-  plus exact typed cancellable scan satisfy.
+  `test_mod_packager.cpp`, `test_ct_tree.cpp`, the trainer kind-5 round-trip and
+  the string-replace checks run in the data gate (2409/0); `test_scan.c` adds the
+  exact-i64 checks and `test_lua_hook.c` the nop/restore + pointer checks, and
+  `test_ipc.c` the `hookInspect` shape, all in `umf_test` (665/0). Admission
+  432/0, controller 402/0, ui-stack PASS.
+- **Manual rows.** Tests 40 (CT import), 41 (REPL history + error line), 42
+  (layout reaches the exported .exe), 46 (Lua cheat toggle) and 47 (nop/restore,
+  CT tree, hook inspector) in `manual_tests.md`; the `umf.scan()` path is
+  exercised by the scanner suite rather than a manual row.
+- **Blocking.** None. Every Phase F item in the goal is implemented; the only
+  stated limitation is that the hook inspector shows the four integer registers
+  the stub captures, not XMM/stack arguments.
 - **Done looks like.** A REPL (done), a cancellable `umf.scan()` with exact typed
-  i64 results (done), and CT/layout tooling that validates before it writes
-  (done for value cheats and layout). Packaging and string replacement remain the
-  honest open items.
+  i64 results (done), validated packaging (done), scoped previewed string
+  replacement (done), an editable CT tree (done) and a hook inspector (done).
 
 ### G — Automation layer (added 2026-12-02)
 
@@ -1800,8 +1816,10 @@ the evidence, not the severity.
 | Struct codegen with `offsetof`/`sizeof` assertions | Phase E. | 9 |
 | XREFs and module+RVA annotations | Phase E. | 10 |
 | Lua REPL + cancellable typed `umf.scan()` | Phase F. | 11 |
-| Validated local mod packaging | Phase F. | 12 |
-| Full CT import (pointers/groups/scripts) | Phase F6; current model is partial. | 13 |
+| Validated local mod packaging | **DONE (Phase F)** — `.umf` packager + reader. | 12 |
+| CT tree editor over imported entries | **DONE (Phase F)** — move/rename/delete folders. | 12 |
+| Visual hook argument inspection | **DONE (Phase F)** — integer args only. | 12 |
+| Full CT import (pointer chains/AA scripts executed) | Phase F6; pointer chains and AA scripts are reported, never auto-executed by design. | 13 |
 | Cross-session pointer intersection (object-aware) | Phase B2. | 14 |
 
 ---

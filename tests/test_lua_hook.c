@@ -152,6 +152,31 @@ void run_lua_hook_tests(void) {
                  (unsigned long long)(uintptr_t)&n0, offsetof(PNode, next), offsetof(PNode, next));
         CHECK(umf_lua_run_string(E, bad_chain),
               "pointer math: a broken (null) chain link returns nil, not a fault");
+
+        /* Nop/restore: umf.nop returns the original bytes and umf.restore puts them
+         * back, so a DISABLE script still works after the pattern it searched for
+         * was NOP'd (the reported real bug). The undo ring restores without bytes. */
+        static unsigned char nop_site[8];
+        memcpy(nop_site, "\x89\x41\x20\x48\x8B\x7C\x24", 7);
+        unsigned char before[8];
+        memcpy(before, nop_site, sizeof(before));
+        char nop_script[640];
+        snprintf(nop_script, sizeof(nop_script),
+                 "local addr = 0x%llX\n"
+                 "local ok, orig = umf.nop(addr, 3)\n"
+                 "assert(ok and type(orig) == 'string' and #orig == 3, 'nop returns the original bytes')\n"
+                 "assert(umf.read_i32(addr) ~= 0, 'site is patched')\n"
+                 "assert(umf.restore(addr, orig), 'restore with the saved bytes')\n"
+                 "assert(umf.restore(addr), 'the undo ring can also restore (idempotent)')\n"
+                 "assert(umf.restore(addr) == false, 'the consumed undo slot is gone')\n"
+                 "assert(umf.nop(addr, 3), 'second nop')\n"
+                 "assert(umf.restore(addr), 'restore with no bytes uses the undo ring')\n"
+                 "assert(umf.restore(addr) == false, 'restore again finds nothing')\n",
+                 (unsigned long long)(uintptr_t)nop_site);
+        CHECK(umf_lua_run_string(E, nop_script),
+              "nop/restore: original bytes round-trip and the undo ring restores a site");
+        CHECK(memcmp(nop_site, before, 3) == 0,
+              "nop/restore: the patched site holds the exact original bytes afterwards");
     }
 
     umf_lua_destroy_sandbox(L);

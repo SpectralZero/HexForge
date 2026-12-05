@@ -15,6 +15,7 @@
 #include "signature.hpp"
 #include "recipe.hpp"
 #include "ct_import.hpp"
+#include "ct_tree.hpp"
 #include "lua_text.hpp"
 #include "mod_packager.hpp"
 #include "../tests/test_trainer.hpp"
@@ -610,6 +611,16 @@ struct App {
     char modEntryPath[MAX_PATH] = "";
     char modOutPath[MAX_PATH] = "";
     std::string modPackageStatus;
+    // Editable tree over the most recent .CT import (Phase F).
+    hx::CtImportResult ctLastImport;
+    hx::CtTreeEditor ctTree;
+    bool ctTreeBuilt = false;
+    char ctTreeRename[96] = "";
+    int ctTreeRenaming = -1;
+    // Hook inspector: last snapshot plus a slow poll so a busy hook does not cost
+    // an IPC round trip every frame.
+    std::string hookInspectJson;
+    double hookInspectAt = 0.0;
     // In-game overlay: rows are pushed to the runtime, which draws them over the
     // target; in-game toggles are polled back and applied here.
     bool overlayArmed = false;
@@ -4748,13 +4759,81 @@ static void drawRuntime(App& app) {    if (ImGui::Button("Refresh runtimes")) ap
     ImGui::SameLine();
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
-    ImGui::TextDisabled("API: read/write_*, read_ptr/write_ptr/read_ptr_chain, aob, nop, module_base,\n"
+    ImGui::TextDisabled("API: read/write_*, read_ptr/write_ptr/read_ptr_chain, aob, nop/restore, module_base,\n"
                         "resolve, hook, log, alloc/free/assemble/detour/protect, scan(type, value [, \"writable\"|module]),\n"
-                        "scan_next/scan_addr/scan_value, and on_frame/off_frame.");
+                        "scan_next/scan_addr/scan_value, on_frame/off_frame. umf.nop returns the original bytes.");
 
     ImGui::TextUnformatted("Response:");
     ImGui::BeginChild("rtresp", ImVec2(0, 110), true);
     ImGui::TextWrapped("%s", app.rtOutput.empty() ? "(no response yet)" : app.rtOutput.c_str());
+    ImGui::EndChild();
+
+    ImGui::TextUnformatted("Hook inspector:");
+    if (ImGui::Button("Refresh hooks")) app.hookInspectAt = 0.0;   // force a poll now
+    ImGui::SameLine();
+    ImGui::TextDisabled("each umf.hook slot's last four register arguments and result");
+    if (app.rt.connected() && (GetTickCount64() / 1000.0) >= app.hookInspectAt) {
+        std::string herr;
+        std::string hres = app.rt.call("hookInspect", "null", herr);
+        app.hookInspectJson = hres.empty() ? ("error: " + herr) : hres;
+        app.hookInspectAt = (GetTickCount64() / 1000.0) + 0.25;
+    }
+    ImGui::BeginChild("hookinsp", ImVec2(0, 120), true);
+    {
+        const std::string& j = app.hookInspectJson;
+        if (j.empty()) ImGui::TextDisabled("(connect to a runtime and install a umf.hook to see hits)");
+        else if (j.rfind("error:", 0) == 0) ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "%s", j.c_str());
+        else if (j == "[]") ImGui::TextDisabled("(no active Lua hooks)");
+        else {
+            /* Parse the small array the runtime returns. Each element:
+             * {"id":N,"target":"HEX","hits":N,"tick":MS,"args":["a","b","c","d"],"result":"HEX"} */
+            if (ImGui::BeginTable("hi", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
+                ImGui::TableSetupColumn("id"); ImGui::TableSetupColumn("target");
+                ImGui::TableSetupColumn("hits"); ImGui::TableSetupColumn("rcx");
+                ImGui::TableSetupColumn("rdx"); ImGui::TableSetupColumn("r8");
+                ImGui::TableSetupColumn("r9 / ret");
+                ImGui::TableHeadersRow();
+                size_t p = 0;
+                while ((p = j.find("\"id\":", p)) != std::string::npos) {
+                    auto num = [&](const char* key, long long fallback) -> long long {
+                        size_t k = j.find(key, p);
+                        if (k == std::string::npos) return fallback;
+                        k += strlen(key);
+                        return strtoll(j.c_str() + k, nullptr, 10);
+                    };
+                    auto hexfield = [&](const char* key) -> std::string {
+                        std::string pat = std::string("\"") + key + "\":\"";
+                        size_t k = j.find(pat, p);
+                        if (k == std::string::npos) return "?";
+                        k += pat.size();
+                        size_t end = j.find('"', k);
+                        return j.substr(k, end == std::string::npos ? 0 : end - k);
+                    };
+                    auto argelem = [&](int i) -> std::string {
+                        size_t k = j.find("\"args\":[", p);
+                        if (k == std::string::npos) return "?";
+                        k += 8;
+                        for (int n = 0; n < i; ++n) { k = j.find(',', k); if (k == std::string::npos) return "?"; ++k; }
+                        const size_t q1 = j.find('"', k);
+                        const size_t q2 = q1 == std::string::npos ? std::string::npos : j.find('"', q1 + 1);
+                        return q1 == std::string::npos || q2 == std::string::npos ? "?" : j.substr(q1 + 1, q2 - q1 - 1);
+                    };
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0); ImGui::Text("%lld", num("\"id\":", -1));
+                    ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(hexfield("target").c_str());
+                    ImGui::TableSetColumnIndex(2); ImGui::Text("%lld", num("\"hits\":", 0));
+                    ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(argelem(0).c_str());
+                    ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(argelem(1).c_str());
+                    ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted(argelem(2).c_str());
+                    ImGui::TableSetColumnIndex(6);
+                    ImGui::Text("%s / %s", argelem(3).c_str(), hexfield("result").c_str());
+                    size_t close = j.find('}', p);
+                    p = close == std::string::npos ? j.size() : close + 1;
+                }
+                ImGui::EndTable();
+            }
+        }
+    }
     ImGui::EndChild();
 
     ImGui::TextUnformatted("Runtime log stream:");
@@ -5252,6 +5331,7 @@ static void import_ct_table(App& app) {
         ++added;
     }
     for (const auto& note : result.notes) app.addlog("CT: " + note);
+    app.ctLastImport = result;
     app.hotkeysDirty = true;
     std::string summary = "CT import: " + std::to_string(added) + " added";
     if (unresolved) summary += ", " + std::to_string(unresolved) + " awaiting their module";
@@ -5272,6 +5352,130 @@ static bool cheat_declares_dynamic_var(const Cheat& c) {
     return hx::parse_dynamic_allocs(c.script, vars, code, error) && !vars.empty();
 }
 
+// Add one imported CT entry to the live Trainer, resolving a module-relative
+// address against the modules currently attached. Returns false (and logs) when
+// the module is not loaded yet. Tree editing itself never touches the Trainer;
+// this is the explicit promote step.
+static bool promote_ct_cheat(App& app, const hx::CtCheat& ct) {
+    uintptr_t address = ct.value;
+    if (ct.moduleRelative) {
+        address = 0;
+        std::wstring want = ct.module;
+        for (wchar_t& c : want) c = (wchar_t)towlower(c);
+        for (const auto& m : app.modules) {
+            std::wstring name = m.name;
+            for (wchar_t& c : name) c = (wchar_t)towlower(c);
+            if (name == want) { address = m.base + ct.value; break; }
+        }
+        if (!address) {
+            app.addlog("CT tree: '" + ct.description + "' waits for its module to load");
+            return false;
+        }
+    }
+    Cheat c;
+    c.kind = 0;
+    c.type = ct.type;
+    c.addr = address;
+    snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 63).c_str());
+    app.cheats.push_back(std::move(c));
+    app.hotkeysDirty = true;
+    return true;
+}
+
+// Draw one node and its subtree. Buttons live in a context menu so the tree stays
+// readable even with many entries.
+static void draw_ct_node(App& app, int id, bool* removedSelf) {
+    const hx::CtTreeNode* n = app.ctTree.find(id);
+    if (!n || n->removed) return;
+    ImGui::PushID(id);
+    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth |
+                               ImGuiTreeNodeFlags_DefaultOpen;
+    if (!n->folder) flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    const char* icon = n->folder ? "[D] " : "";
+    const bool open = ImGui::TreeNodeEx("##node", flags, "%s%s", icon, n->name.c_str());
+
+    if (ImGui::BeginPopupContextItem("##ctx")) {
+        if (ImGui::MenuItem("Rename")) {
+            app.ctTreeRenaming = id;
+            snprintf(app.ctTreeRename, sizeof(app.ctTreeRename), "%s", n->name.c_str());
+        }
+        if (ImGui::MenuItem("Move up")) app.ctTree.move_up(id);
+        if (ImGui::MenuItem("Move down")) app.ctTree.move_down(id);
+        if (n->folder && ImGui::BeginMenu("Move into")) {
+            for (int fid : app.ctTree.folders()) {
+                if (fid == id) continue;
+                const hx::CtTreeNode* f = app.ctTree.find(fid);
+                if (!f || f->removed) continue;
+                if (ImGui::MenuItem(f->name.c_str())) app.ctTree.move(id, fid, 0);
+            }
+            ImGui::EndMenu();
+        }
+        if (n->folder && ImGui::MenuItem("New subfolder"))
+            app.ctTree.add_folder(id, "New folder");
+        if (!n->folder && ImGui::MenuItem("Add to Trainer")) promote_ct_cheat(app, n->item);
+        if (ImGui::MenuItem("Delete")) {
+            app.ctTree.remove(id);
+            *removedSelf = true;
+        }
+        ImGui::EndPopup();
+    }
+
+    if (open) {
+        if (n->folder) {
+            for (int child : app.ctTree.children_of(id)) {
+                bool removed = false;
+                draw_ct_node(app, child, &removed);
+                if (removed) break;   // the child vector is stale after a removal
+            }
+            ImGui::TreePop();
+        }
+    }
+    ImGui::PopID();
+}
+
+static void draw_ct_tree(App& app) {
+    if (!ImGui::CollapsingHeader("CT tree editor")) return;
+    ImGui::TextDisabled("Group imported .CT entries into folders, then promote them to the Trainer.");
+    if (ImGui::Button("Build tree from last .CT import")) {
+        if (app.ctLastImport.cheats.empty()) app.addlog("CT tree: import a .CT file first");
+        else {
+            app.ctTree.build_from_import(app.ctLastImport, "Imported");
+            app.ctTreeBuilt = true;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Add top-level folder")) {
+        app.ctTree.add_folder(-1, "New folder");
+        app.ctTreeBuilt = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear tree")) { app.ctTree = hx::CtTreeEditor(); app.ctTreeBuilt = false; }
+    if (!app.ctTreeBuilt) { ImGui::TextDisabled("(no tree yet)"); return; }
+
+    // Rename editor is a single active field, applied on Enter or Apply.
+    if (app.ctTreeRenaming >= 0) {
+        ImGui::SetNextItemWidth(240);
+        const bool enter = ImGui::InputText("##rename", app.ctTreeRename, sizeof(app.ctTreeRename),
+                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        const bool apply = ImGui::Button("Apply");
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) app.ctTreeRenaming = -1;
+        else if (enter || apply) {
+            if (app.ctTreeRename[0]) app.ctTree.rename(app.ctTreeRenaming, app.ctTreeRename);
+            app.ctTreeRenaming = -1;
+        }
+    }
+
+    ImGui::BeginChild("cttree", ImVec2(0, 260), true);
+    for (int root : app.ctTree.children_of(-1)) {
+        bool removed = false;
+        draw_ct_node(app, root, &removed);
+        if (removed) break;
+    }
+    ImGui::EndChild();
+}
+
 static void drawTrainer(App& app) {
     bool attached = app.target.attached();
     ImGui::SetNextItemWidth(170);
@@ -5287,6 +5491,7 @@ static void drawTrainer(App& app) {
         ImGui::SetTooltip("Import value cheats from a Cheat Engine .CT table.\n"
                           "Fixed-address and module-relative entries are added;\n"
                           "pointer chains and scripts are reported, not converted.");
+    draw_ct_tree(app);
 
     if (ImGui::Button("Add blank")) { app.cheats.push_back(Cheat{}); app.hotkeysDirty = true; }
     ImGui::SameLine();
