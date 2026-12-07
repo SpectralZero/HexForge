@@ -44,8 +44,11 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 
 ```markdown
 ![Scanner](docs/images/scanner.png)
-![Auto Asm](docs/images/autoasm.png)
 ![Trainer](docs/images/trainer.png)
+![Lua](docs/images/lua1.png)
+![Lua](docs/images/lua2.png)
+![Help](docs/images/help.png)
+![Overlay](docs/images/overlay.png)
 ```
 
 ## Architecture
