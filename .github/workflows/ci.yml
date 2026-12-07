@@ -13,10 +13,9 @@ concurrency:
   cancel-in-progress: true
 
 # windows-latest can drift to a newer image whose Visual Studio / CMake mapping
-# breaks the "Visual Studio 17 2022" generator. Pin the image so the generator is
-# deterministic. (There is deliberately NO top-level `env:` block: the runner's
-# VCPKG_INSTALLATION_ROOT is only readable inside a shell step, so VCPKG_ROOT is
-# exported to GITHUB_ENV below.)
+# breaks the "Visual Studio 17 2022" generator, so pin the image. There is
+# deliberately NO top-level `env:` block: the runner's VCPKG_INSTALLATION_ROOT is
+# only readable inside a shell step, so VCPKG_ROOT is exported to GITHUB_ENV.
 jobs:
   build:
     name: Build (Windows x64, Debug)
@@ -60,8 +59,13 @@ jobs:
           restore-keys: |
             vcpkg-${{ runner.os }}-
 
-      - name: Configure (x64-debug preset)
-        run: cmake --preset x64-debug
+      # VCPKG_APPLOCAL_DEPS=OFF stops vcpkg's per-target applocal copy. On a
+      # parallel build every target ran an applocal step writing the same debug
+      # CRT DLL at once, which races to "permission denied" on MSVCP140D.dll.
+      # Disabling it makes the dependency staging deterministic (see the test
+      # job's staging step); it does not change what the targets link.
+      - name: Configure (x64-debug preset, applocal off)
+        run: cmake --preset x64-debug -DVCPKG_APPLOCAL_DEPS=OFF
 
       - name: Build
         run: cmake --build build --config Debug --parallel
@@ -107,11 +111,66 @@ jobs:
           restore-keys: |
             vcpkg-${{ runner.os }}-
 
-      - name: Configure
-        run: cmake --preset x64-debug
+      - name: Configure (applocal off)
+        run: cmake --preset x64-debug -DVCPKG_APPLOCAL_DEPS=OFF
 
-      - name: Build test targets
+      - name: Build
         run: cmake --build build --config Debug --parallel
+
+      # Because applocal is off, stage the runtime DLLs once, deterministically,
+      # into build/Debug next to the test executables:
+      #   - vcpkg dynamic deps (Zydis.dll, lua.dll)
+      #   - the Debug CRT + debug UCRT from the Visual Studio install (not
+      #     redistributable, so taken from the local toolchain, CI-only)
+      # Copying by hand replaces the racy per-target applocal step.
+      - name: Stage test runtime DLLs
+        shell: pwsh
+        run: |
+          $out = 'build\Debug'
+          if (-not (Test-Path $out)) { throw "build output not found: $out" }
+
+          # 1) Third-party runtime DLLs from the vcpkg tree (debug build => debug bin).
+          $vcpkg = 'build\vcpkg_installed\x64-windows'
+          foreach ($dll in 'Zydis.dll', 'lua.dll') {
+            $src = Join-Path $vcpkg "debug\bin\$dll"
+            if (-not (Test-Path $src)) { $src = Join-Path $vcpkg "bin\$dll" }
+            if (-not (Test-Path $src)) { throw "required runtime DLL not found in the vcpkg tree: $dll" }
+            Copy-Item $src $out -Force
+            Write-Host "staged $dll from $src"
+          }
+
+          # 2) Debug CRT (msvcp140d, vcruntime140d, ...) from the VS install.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = $null
+          if ($vs) {
+            $crt = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Recurse -Directory -Filter 'Microsoft.VC*.DebugCRT' `
+                     -ErrorAction SilentlyContinue |
+                   Where-Object { $_.FullName -match '\\debug_nonredist\\x64\\' } |
+                   Select-Object -First 1
+          }
+          if ($crt) {
+            Copy-Item (Join-Path $crt.FullName '*.dll') $out -Force
+            Write-Host "staged debug CRT from $($crt.FullName)"
+          } else {
+            Write-Warning "Visual Studio debug CRT (Microsoft.VC*.DebugCRT) not found; Debug tests may fail to load"
+          }
+
+          # 3) Debug UCRT (ucrtbased.dll) from the Windows SDK.
+          $ucrt = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Directory -ErrorAction SilentlyContinue |
+                  Sort-Object Name -Descending |
+                  ForEach-Object { Join-Path $_.FullName 'x64\ucrt' } |
+                  Where-Object { Test-Path (Join-Path $_ 'ucrtbased.dll') } |
+                  Select-Object -First 1
+          if ($ucrt) {
+            Copy-Item (Join-Path $ucrt 'ucrtbased.dll') $out -Force
+            Write-Host "staged ucrtbased.dll from $ucrt"
+          } else {
+            Write-Warning "ucrtbased.dll not found in the Windows SDK; Debug tests may fail to load"
+          }
+
+          Write-Host "--- staged DLLs in $out ---"
+          Get-ChildItem $out -Filter *.dll | Select-Object -ExpandProperty Name
 
       # Required gates: deterministic, no live game or hardware target needed.
       - name: Data / backend suite
