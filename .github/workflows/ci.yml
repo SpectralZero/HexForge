@@ -12,30 +12,50 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# windows-latest can drift to a newer image whose Visual Studio / CMake mapping
+# breaks the "Visual Studio 17 2022" generator. Pin the image so the generator is
+# deterministic. (There is deliberately NO top-level `env:` block: the runner's
+# VCPKG_INSTALLATION_ROOT is only readable inside a shell step, so VCPKG_ROOT is
+# exported to GITHUB_ENV below.)
 jobs:
   build:
     name: Build (Windows x64, Debug)
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # The Windows runner ships vcpkg; expose it to the CMake preset as
-      # VCPKG_ROOT for all later steps. (Runners set VCPKG_INSTALLATION_ROOT in
-      # the shell environment, not in the workflow `env` expression.)
-      - name: Point CMake at vcpkg
+      - name: Set VCPKG_ROOT from the runner
         shell: pwsh
         run: |
-          if (-not $env:VCPKG_ROOT) {
-            "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root -or -not (Test-Path $root)) { $root = 'C:\vcpkg' }
+          if (-not (Test-Path "$root\scripts\buildsystems\vcpkg.cmake")) {
+            Write-Error "vcpkg toolchain not found under '$root' (VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT)"
+            exit 1
+          }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "VCPKG_ROOT=$root"
+
+      - name: Environment diagnostics
+        shell: pwsh
+        run: |
+          cmake --version
+          Write-Host "--- available Visual Studio (vswhere) ---"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+              -property installationVersion,displayName 2>$null
+          } else {
+            Write-Host "vswhere not found"
           }
 
-      - name: Cache vcpkg binary cache
+      - name: Cache vcpkg
         uses: actions/cache@v4
         with:
           path: |
+            ${{ github.workspace }}/build/vcpkg_installed
             ${{ github.workspace }}/vcpkg_installed
-            ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-${{ runner.os }}-
@@ -61,24 +81,28 @@ jobs:
   test:
     name: Tests (headless gates)
     needs: build
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Point CMake at vcpkg
+      - name: Set VCPKG_ROOT from the runner
         shell: pwsh
         run: |
-          if (-not $env:VCPKG_ROOT) {
-            "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root -or -not (Test-Path $root)) { $root = 'C:\vcpkg' }
+          if (-not (Test-Path "$root\scripts\buildsystems\vcpkg.cmake")) {
+            Write-Error "vcpkg toolchain not found under '$root' (VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT)"
+            exit 1
           }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Cache vcpkg binary cache
+      - name: Cache vcpkg
         uses: actions/cache@v4
         with:
           path: |
+            ${{ github.workspace }}/build/vcpkg_installed
             ${{ github.workspace }}/vcpkg_installed
-            ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-${{ runner.os }}-
