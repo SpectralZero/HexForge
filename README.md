@@ -1,0 +1,221 @@
+# HexForge
+
+**A native, extensible Windows memory toolkit and trainer framework — scanner, Zydis-powered auto-assembler, trampoline hook engine, hardware "find what writes", struct dissector, DX11 in-game overlay, and an async Lua engine.**
+
+![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)
+![language](https://img.shields.io/badge/language-C%20%2F%20C%2B%2B-00599C?style=flat-square)
+![build](https://img.shields.io/badge/build-CMake%20%2B%20vcpkg-064F8C?style=flat-square)
+![runtime](https://img.shields.io/badge/runtime-DirectX%2011-107C10?style=flat-square)
+![status](https://img.shields.io/badge/status-actively%20developed-7D5CFF?style=flat-square)
+![license](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)
+
+> Built by **[SpectralZero](https://github.com/SpectralZero)**. HexForge keeps evolving —
+> if you find a bug, open an issue; if you have a fix, send a pull request.
+
+---
+
+## Why HexForge
+
+Most "trainer" tools stop at reading and writing memory. HexForge is a full reverse-engineering
+workbench: it finds a value, traces the code that writes it, assembles a safe code cave, installs
+a relocated trampoline hook, and lets you script the whole thing in a sandboxed Lua runtime that
+lives **inside** the target process — then freezes it from an in-game overlay.
+
+Everything is fail-closed: a patch is only written after its boundaries are decoded and certified,
+writes happen while the target is thread-stopped, and every byte can be undone exactly.
+
+## Highlights
+
+| Area | What you get |
+|---|---|
+| **Scanner** | Typed value scans (i8–i64, float, double) with AVX2 fast paths, unknown-value scans, AOB and text scoping. |
+| **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address (opt-in; see [Known limitations](#known-limitations)). |
+| **Disassembly** | Zydis decode, jump/call following, module+RVA navigation, persistent annotations. |
+| **Auto Asm** | Cheat-Engine-style scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. |
+| **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites. |
+| **Lua engine** | Injected async sandbox: `read/write`, `aob`, `nop`/`restore`, pointer chains, typed cancellable `scan`, `hook`, per-frame `on_frame`, and an experimental monotonic speedhack. |
+| **Trainer** | Value, AOB-NOP, pointer-chain and Lua cheats with in-game overlay toggles; exports a standalone `.exe` that re-resolves its targets each session. |
+| **Structs** | ReClass-style object dissector with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
+| **Overlay** | DirectX 11 in-game overlay that mirrors the trainer list and hotkeys. |
+
+## Screenshots
+
+> Add screenshots to `docs/images/` (see that folder's README for exact names), then embed them here:
+
+```markdown
+![Scanner](docs/images/scanner.png)
+![Auto Asm](docs/images/autoasm.png)
+![Trainer](docs/images/trainer.png)
+```
+
+## Architecture
+
+HexForge is two programs over one core:
+
+```mermaid
+flowchart LR
+  subgraph Tool["hexforge_tool.exe (Studio)"]
+    UI[Dear ImGui + DX11]
+    SCAN[Scanner / Pointer / Struct]
+    AUTO[Auto Asm + Admission]
+    DBG[Debugger / Find Writes]
+  end
+  subgraph Target["Target process"]
+    RT[umf_runtime.dll]
+    LUA[Lua sandbox]
+    HK[Hook + trampoline engine]
+    OVL[DX11 overlay + Present hook]
+    IPC[(\\\\.\\pipe\\umf-studio-PID)]
+  end
+  UI <-->|JSON-RPC| IPC
+  IPC <--> RT
+  RT --> LUA
+  RT --> HK
+  RT --> OVL
+  AUTO -->|thread-stopped writes| Target
+  DBG -->|hardware breakpoints| Target
+```
+
+- **`hexforge_tool.exe`** — the Studio: scanning, disassembly, patching, trainer authoring, export.
+- **`umf_runtime.dll`** — injected runtime: Lua sandbox, hook/trampoline engine, overlay, IPC server.
+- **`hexforge_trainer.exe`** — the template an exported trainer is built from (embeds the document).
+
+## Build
+
+### Prerequisites
+
+- Windows 10/11 x64
+- Visual Studio 2022 (Build Tools or full IDE) with the **Desktop development with C++** workload
+- [CMake](https://cmake.org/) ≥ 3.21
+- [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set
+
+Dependencies (Zydis, Lua 5.4, Dear ImGui with DX11/Win32 backends) are pinned in
+`vcpkg.json` and fetched by the manifest on first configure.
+
+### Configure & build (Debug)
+
+```powershell
+$env:VCPKG_ROOT = "C:\path\to\vcpkg"
+cmake --preset x64-debug
+cmake --build build --config Debug
+```
+
+### Build (Release)
+
+```powershell
+cmake --preset x64-release
+cmake --build build --config RelWithDebInfo
+```
+
+Primary artifacts land in `build\Debug\` (or `build\RelWithDebInfo\`):
+
+- `hexforge_tool.exe` — the Studio
+- `umf_runtime.dll` — the injectable runtime
+- `hexforge_trainer.exe` — trainer template used by **Export Trainer**
+
+> Tip: build the Studio and the trainer template before exporting, so the exporter can embed
+> your document into a current `hexforge_trainer.exe`.
+
+## Quick start
+
+1. Launch `hexforge_tool.exe` (run elevated for targets that require it).
+2. **TARGETS** → pick a process → **Attach**.
+3. **Scanner** → choose a type (start with `int32`) → enter the in-game value → **First Scan**.
+   Change the value in-game → **Next Scan** → repeat until a few remain.
+4. Right-click a result → **Add to Trainer** → set a **Value** → tick **Freeze**
+   (or **Toggle** + assign a hotkey) for infinite ammo/health.
+5. For code-level cheats: **Find Writes** on the address → **Disasm** the writer →
+   right-click → **NOP** or **Create code cave here** → **Auto Asm** → **Enable**.
+6. **Export Trainer (.exe)** to share a standalone trainer that re-resolves its targets.
+
+To use Lua hooks, the overlay and the async engine, click **Inject runtime** first; the
+**Runtime** tab then exposes the sandbox, a REPL, and a live log.
+
+## Lua API (injected sandbox)
+
+```lua
+-- memory
+umf.read_i32(addr)  umf.write_i32(addr, 30)  umf.read_bytes / umf.write_bytes
+umf.read_ptr(addr)  umf.write_ptr(addr, v)   umf.read_ptr_chain(base, off1, off2, ...)
+
+-- pattern / patching (nop returns the original bytes; restore puts them back)
+local a = umf.aob("89 41 20 48 8B 7C 24 40", "re3.exe")
+nop_addr, nop_orig = a, select(2, umf.nop(a, 3))
+umf.restore(nop_addr, nop_orig)   -- or umf.restore(nop_addr) via the undo ring
+
+-- typed, cancellable, scoped scan (type 0..5 = i8,i16,i32,i64,f32,f64)
+h = umf.scan(2, 30, "writable")   -- or "re3.exe" or {base=0x..., size=N}
+umf.scan_next(h, 3, 30)           -- 3 = decreased
+umf.scan_addr(h, 0)               -- the address to write
+
+-- per-frame tick (no code detour needed) and hooks
+id = umf.on_frame(function() if umf.read_i32(addr) < 30 then umf.write_i32(addr, 30) end end)
+umf.off_frame(id)
+
+-- hook a function or any instruction; detour is the safe default
+umf.hook(target, function(rcx, rdx, r8, r9) ... end)                     -- observe + run original
+umf.hook(target, function() return 0 end, { mode = 'return', allow_any = true })  -- force-return (advanced)
+
+-- experimental, Expert-gated reversible clock scaling
+umf.speed(2.0)   umf.speed_off()
+```
+
+The runtime is asynchronous: a long `umf.scan` runs on a worker, so the Studio never freezes or
+times out. Per-frame callbacks are ticked by the same Present hook that draws the overlay.
+
+## Safety model
+
+- **Certified admission** — a patch site is decoded with Zydis; boundary checks, a stopped
+  expected-byte recheck, and (for caves) a restricted entry form must all pass before any write.
+- **Thread-stopped writes** — code is only written while the target's threads are suspended, then
+  atomically restored on undo.
+- **Exact byte undo** — every patch snapshots the original bytes; `Disable` restores them exactly.
+- **Retained caves** — a published cave's memory is never freed under a running target; it is
+  released only when that exact target exits. This is deliberate and enforced by tests.
+- **Fail-closed** — if anything cannot be proven, the operation is refused and nothing is written.
+
+## Testing
+
+The repository ships an extensive headless test suite (no game required):
+
+```powershell
+# full data/backend suite (scanner, trainer, admission, packager, CT, hooks model, etc.)
+.\build\Debug\hexforge_data_test.exe
+
+# runtime suite (Lua, hooks, scan, IPC, net)
+.\build\Debug\umf_test.exe
+```
+
+Additional gates: `hexforge_patch_admission_test`, `hexforge_controller_test`,
+`hexforge_ui_stack_test`, `hexforge_debugger_native_test`, plus the code-write and 32-bit probes.
+See `CONTRIBUTING.md` for the full matrix.
+
+## Known limitations
+
+- **A3 debugger detach window.** Find Writes uses Windows hardware breakpoints. During debugger
+  detach under heavy thread churn, Windows can deliver a breakpoint exception after detach and
+  terminate the target (an upstream OS/API limitation, not a HexForge write). HexForge fails
+  closed; Find Writes is opt-in with a measured warning.
+- **Partial `.CT` import.** Cheat Engine tables import fixed-address and module-relative value
+  cheats; pointer chains and AA scripts are reported, never auto-executed.
+- **Wide cave bodies.** The publisher admits a narrow, proven cave body by design. Widening it is
+  gated on a full flag/stack/continuation effect model.
+- **Speedhack** perturbs the process clock; audio/physics can desync. Expert-gated, off by default.
+
+## Contributing
+
+Contributions are welcome — bug reports, fixes, docs, tests, and new Lua snippets. Please read
+**[CONTRIBUTING.md](CONTRIBUTING.md)** and open an issue before large changes so we can agree on
+the approach. The project is under active development; small, tested pull requests are easiest to
+land.
+
+- **Author:** [SpectralZero](https://github.com/SpectralZero)
+- **Repository:** https://github.com/SpectralZero/Falcon_Hock
+- **Community:** a Discord server is being prepared and will be linked here.
+
+## License & disclaimer
+
+Released under the [MIT License](LICENSE). HexForge is intended for **educational research,
+reverse engineering, and single-player modding on software you own or are authorized to test**.
+You are responsible for how you use it. Do not use it to cheat in online/multiplayer games or to
+violate any agreement or law.

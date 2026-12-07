@@ -19,6 +19,7 @@
 #include "hook_expr.hpp"
 #include "lua_text.hpp"
 #include "mod_packager.hpp"
+#include "brand.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -636,9 +637,9 @@ struct App {
     std::string trainerTarget;       // loaded table identity, independent of the current attachment
     char trainerFile[64] = "cheats.hexforge";
     char trainerTitle[64] = "My Trainer";
-    char trainerGithub[160] = "";
+    char trainerGithub[160] = "https://github.com/SpectralZero/Falcon_Hock";
     char trainerDiscord[160] = "";
-    char trainerAuthor[64] = "";
+    char trainerAuthor[64] = "SpectralZero";
     char trainerVersion[24] = "1.0";
     char trainerImage[300] = "";   // path to a cover image (png/jpg) to embed
     std::string exportStatus;
@@ -5047,10 +5048,13 @@ static bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error 
         staged.title = title.empty() ? "Hexforge Trainer" : std::string(title);
         staged.target = !app.trainerTarget.empty() ? app.trainerTarget :
                         !app.attachedName.empty() ? app.attachedName : app.selectedName;
-        staged.github.assign(github);
+        std::string gh(github), au(author), av(version);
+        // Never ship an exported trainer without credit/community links: fall back
+        // to the project identity when the author left branding empty.
+        staged.github = gh.empty() ? std::string(hx::kRepoUrl) : gh;
         staged.discord.assign(discord);
-        staged.author.assign(author);
-        staged.version.assign(version);
+        staged.author = au.empty() ? std::string(hx::kAuthor) : au;
+        staged.version = av.empty() ? std::string(hx::kVersion) : av;
         staged.cheats = app.cheats;
         // Attach the window layout only if it is valid for this cheat list; an
         // invalid layout is saved as default rather than baked broken into an .exe.
@@ -6244,8 +6248,33 @@ static void drawSettings(App& app) {
 
     ImGui::Separator();
     ImGui::TextUnformatted("About");
-    ImGui::TextDisabled("Hexforge - native memory + injection toolkit. Scanner, trainer export, pointer/AOB,");
-    ImGui::TextDisabled("disasm+patch, find-what-writes, struct dissector, and an injectable Lua engine.");
+    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s v%s", hx::kBrandName, hx::kVersion);
+    ImGui::TextDisabled("Native memory scanner, Zydis auto-assembler + trampoline hooks, hardware");
+    ImGui::TextDisabled("Find Writes, struct dissector, DX11 in-game overlay, and an async Lua engine.");
+    ImGui::TextDisabled("By %s - actively developed; issues and pull requests welcome.", hx::kAuthor);
+    ImGui::Separator();
+
+    // Community / support: real, clickable links so the repo is discoverable from
+    // inside the tool. ShellExecute avoids any dependency on the host framework.
+    auto open_url = [](const char* url) {
+        if (!url || !url[0]) return;
+        int n = MultiByteToWideChar(CP_UTF8, 0, url, -1, nullptr, 0);
+        std::wstring w(n, 0);
+        MultiByteToWideChar(CP_UTF8, 0, url, -1, w.data(), n);
+        if (!w.empty() && w.back() == L'\0') w.pop_back();
+        ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    };
+    if (ImGui::Button("GitHub repository", ImVec2(180, 0))) open_url(hx::kRepoUrl);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hx::kRepoUrl);
+    if (hx::kDiscordUrl[0]) {
+        ImGui::SameLine();
+        if (ImGui::Button("Discord community", ImVec2(180, 0))) open_url(hx::kDiscordUrl);
+    } else {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Discord community: coming soon");
+    }
+    ImGui::TextDisabled("Report bugs and track the roadmap on GitHub. HexForge keeps evolving:");
+    ImGui::TextDisabled("found a problem? open an issue; have a fix? send a pull request.");
 }
 
 static void drawToasts(App& app) {
@@ -6375,7 +6404,7 @@ static void drawUI(App& app) {
     ImGui::SetWindowFontScale(1.0f);
     ImGui::PopStyleColor();
     ImGui::SameLine();
-    ImGui::TextDisabled("native memory + injection tool");
+    ImGui::TextDisabled("%s  |  by %s", hx::kTagline, hx::kAuthor);
     ImGui::SameLine(ImGui::GetContentRegionAvail().x - 240);
     ImGui::TextColored(hx::is_elevated() ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1, 0.71f, 0.33f, 1),
                        hx::is_elevated() ? "ADMIN" : "not elevated");

@@ -20,9 +20,18 @@ vcpkg_installed/
 
 # ── Runtime artifacts ──
 *.log
+*.dmp
+hexforge-runtime-log.txt
+hexforge-selftest.txt
 
 # ── OS cruft ──
 Thumbs.db
 Desktop.ini
 .DS_Store
 imgui.ini
+
+# ── Local engineering notes / handoff archive (kept on disk, not published) ──
+/arch/
+
+# ── Local tooling state (Agent Manager, worktrees) ──
+.kilo/

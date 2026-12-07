@@ -1,0 +1,40 @@
+# .ignore — keep editors and search tools (ripgrep, VS Code search, Cursor, etc.)
+# out of build output, generated files and the local-only engineering archive.
+# This is separate from .gitignore on purpose: those paths are not part of the
+# published repository, but they do exist on a developer's disk.
+
+# Build & dependency trees
+build/
+out/
+cmake-build-*/
+vcpkg_installed/
+.vs/
+
+# Compiled / generated artifacts
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.lib
+*.exe
+*.dll
+*.dmp
+
+# Runtime output
+*.log
+logs/
+imgui.ini
+hexforge-selftest.txt
+hexforge-runtime-log.txt
+
+# Local engineering notes & handoff archive (author-only)
+arch/
+
+# Local tooling state
+.kilo/
+
+# OS cruft
+Thumbs.db
+Desktop.ini
+.DS_Store

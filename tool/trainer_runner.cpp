@@ -11,6 +11,7 @@
 
 #include "backend.hpp"
 #include "trainer.hpp"
+#include "brand.hpp"
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -622,14 +623,22 @@ static void draw(Runner& r) {
         if (remainH > totalBtnH + 4)
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + remainH - totalBtnH - 4);
 
-        // GitHub + Discord: use the author's URLs baked into the trainer.
-        DrawLinkButton("##gh", "GitHub", r.doc.github, LINK_GITHUB,
+        // GitHub + Discord: use the author's links baked into the trainer. The
+        // Discord button is hidden until a community URL exists, rather than
+        // showing a dead button.
+        const std::string githubUrl = r.doc.github.empty() ? std::string(hx::kRepoUrl) : r.doc.github;
+        DrawLinkButton("##gh", "GitHub", githubUrl, LINK_GITHUB,
                        IM_COL32(22, 27, 38, 255), IM_COL32(35, 42, 58, 255),
                        IM_COL32(60, 65, 90, 255), panelW, btnH);
-        ImGui::Spacing();
-        DrawLinkButton("##dc", "Discord", r.doc.discord, LINK_DISCORD,
-                       IM_COL32(40, 28, 80, 255), IM_COL32(58, 42, 110, 255),
-                       IM_COL32(88, 70, 150, 255), panelW, btnH);
+        if (!r.doc.discord.empty()) {
+            ImGui::Spacing();
+            DrawLinkButton("##dc", "Discord", r.doc.discord, LINK_DISCORD,
+                           IM_COL32(40, 28, 80, 255), IM_COL32(58, 42, 110, 255),
+                           IM_COL32(88, 70, 150, 255), panelW, btnH);
+        } else {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Community links on GitHub");
+        }
     }
     ImGui::EndChild();
 
@@ -733,10 +742,11 @@ static void draw(Runner& r) {
         ImGui::TextDisabled("Toggle: freeze locks the value every frame (infinite). Set once: writes the value now. Hotkeys work in-game.");
         ImGui::TextDisabled("Published code caves stay retained until game exit; closing may wait for that exact target to exit.");
         {
-            std::string credit = "Made with Hexforge";
-            if (!r.doc.author.empty()) credit += "  -  by " + r.doc.author;
+            std::string credit = std::string("Made with ") + hx::kBrandName;
+            credit += "  -  by " + (r.doc.author.empty() ? std::string(hx::kAuthor) : r.doc.author);
             if (!r.doc.version.empty()) credit += "  v" + r.doc.version;
             ImGui::TextDisabled("%s", credit.c_str());
+            ImGui::TextDisabled("Actively developed - issues and contributions welcome on GitHub.");
         }
     }
     ImGui::EndChild();
