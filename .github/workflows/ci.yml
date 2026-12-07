@@ -126,6 +126,9 @@ jobs:
       - name: UI stack suite
         run: .\build\Debug\hexforge_ui_stack_test.exe
 
+      - name: Injection ownership suite
+        run: .\build\Debug\hexforge_injection_test.exe
+
       - name: Code-write probe
         run: .\build\Debug\hexforge_code_write_probe.exe
 

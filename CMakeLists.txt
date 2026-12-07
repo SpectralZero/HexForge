@@ -411,6 +411,7 @@ add_executable(hexforge_injection_test
     tool/ct_import.cpp
     tool/lua_text.cpp
     tool/trainer_layout.cpp
+    tool/string_replace.cpp
     src/mem/umf_asm.c
 )
 target_include_directories(hexforge_injection_test PRIVATE include)
