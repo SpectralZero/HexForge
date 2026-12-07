@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (Windows x64, Debug)
+    runs-on: windows-latest
+    env:
+      # GitHub's Windows image ships vcpkg at this location.
+      VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg_installed
+            ${{ env.VCPKG_INSTALLATION_ROOT }}/downloads
+            ${{ env.VCPKG_INSTALLATION_ROOT }}/buildtrees
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Configure (x64-debug preset)
+        run: cmake --preset x64-debug
+
+      - name: Build
+        run: cmake --build build --config Debug --parallel
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hexforge-windows-x64-debug
+          if-no-files-found: warn
+          path: |
+            build/Debug/hexforge_tool.exe
+            build/Debug/umf_runtime.dll
+            build/Debug/hexforge_trainer.exe
+            build/Debug/hexforge_data_test.exe
+            build/Debug/umf_test.exe
+
+  test:
+    name: Tests (headless gates)
+    needs: build
+    runs-on: windows-latest
+    env:
+      VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg_installed
+            ${{ env.VCPKG_INSTALLATION_ROOT }}/downloads
+            ${{ env.VCPKG_INSTALLATION_ROOT }}/buildtrees
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Configure
+        run: cmake --preset x64-debug
+
+      - name: Build test targets
+        run: cmake --build build --config Debug --parallel
+
+      # Required gates: deterministic, no live game or hardware target needed.
+      - name: Data / backend suite
+        run: .\build\Debug\hexforge_data_test.exe
+
+      - name: Patch admission suite
+        run: .\build\Debug\hexforge_patch_admission_test.exe
+
+      - name: Controller suite
+        run: .\build\Debug\hexforge_controller_test.exe
+
+      - name: UI stack suite
+        run: .\build\Debug\hexforge_ui_stack_test.exe
+
+      - name: Code-write probe
+        run: .\build\Debug\hexforge_code_write_probe.exe
+
+      - name: 32-bit detection probe
+        run: .\build\Debug\hexforge_32bit_probe.exe
+
+      - name: Scan benchmark / equivalence
+        run: .\build\Debug\hexforge_scan_bench.exe
+
+      # Advisory: the runtime suite includes debugger/hardware-breakpoint and
+      # timing checks that depend on the runner environment. We run it for signal
+      # but do not fail the build on a known environment-dependent flake.
+      - name: Runtime suite (advisory)
+        continue-on-error: true
+        run: .\build\Debug\umf_test.exe

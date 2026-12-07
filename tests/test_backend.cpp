@@ -3179,6 +3179,33 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
             check(false, "aobscan: could not attach to self: " + error);
         }
     }
+    // Diagnostic + regression: an Auto Asm script whose origin is a RAW ABSOLUTE
+    // address in a real loaded image must reach the same admission path as the
+    // equivalent module+offset form. It must not be refused with a PE-section
+    // parse error for the address alone; any refusal must be about the patch
+    // shape. (The image here is our own test exe, a genuine PE.)
+    {
+        hx::Target self;
+        std::string error;
+        if (self.attach(static_cast<unsigned int>(GetCurrentProcessId()), error)) {
+            const uintptr_t origin = reinterpret_cast<uintptr_t>(&test_backend);
+            char source[512];
+            std::snprintf(source, sizeof(source),
+                "[ENABLE]\nalloc(newmem,16,0x%llX)\nnewmem:\ndb B8 01 00 00 00\njmp returnhere\n"
+                "0x%llX:\njmp newmem\nreturnhere:\n[DISABLE]\n",
+                (unsigned long long)origin, (unsigned long long)origin);
+            hx::ActiveScript act;
+            hx::AsmResult res;
+            (void)hx::asm_enable(self, source, "abs origin diag", act, res, /*dry=*/true);
+            const bool pe_ok = res.error.find("malformed/overlapping PE section") == std::string::npos;
+            check(pe_ok,
+                  "asm: a raw absolute origin in a real image is parsed by admission (not a PE-section refusal): " +
+                      res.error);
+            self.detach(&error);
+        } else {
+            check(false, "asm absolute origin: could not attach to self: " + error);
+        }
+    }
     // Regression: an unreadable committed page inside the module no longer aborts
     // the whole scan (the old "AOB module includes an unreadable committed range"
     // behaviour). The pattern lives in .text; .rdata is made NOACCESS.

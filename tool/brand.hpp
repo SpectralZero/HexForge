@@ -9,8 +9,8 @@ namespace hx {
 inline constexpr const char* kBrandName  = "HexForge";
 inline constexpr const char* kTagline    = "native memory & injection toolkit";
 inline constexpr const char* kAuthor     = "SpectralZero";
-inline constexpr const char* kRepoUrl    = "https://github.com/SpectralZero/Falcon_Hock";
-inline constexpr const char* kRepoLabel  = "GitHub - SpectralZero/Falcon_Hock";
+inline constexpr const char* kRepoUrl    = "https://github.com/SpectralZero/HexForge";
+inline constexpr const char* kRepoLabel  = "GitHub - SpectralZero/HexForge";
 // Community server is being set up; leave empty so the trainer hides the link
 // rather than showing a dead button. Fill this in when it exists.
 inline constexpr const char* kDiscordUrl = "";

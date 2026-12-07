@@ -637,7 +637,7 @@ struct App {
     std::string trainerTarget;       // loaded table identity, independent of the current attachment
     char trainerFile[64] = "cheats.hexforge";
     char trainerTitle[64] = "My Trainer";
-    char trainerGithub[160] = "https://github.com/SpectralZero/Falcon_Hock";
+    char trainerGithub[160] = "https://github.com/SpectralZero/HexForge";
     char trainerDiscord[160] = "";
     char trainerAuthor[64] = "SpectralZero";
     char trainerVersion[24] = "1.0";
@@ -2869,7 +2869,7 @@ static void drawDisasm(App& app) {
                 snprintf(app.replaceAddr, sizeof(app.replaceAddr), "%llX", (unsigned long long)ia);
                 app.addlog("edit the 'Replace instruction with code' box under the address bar");
             }
-            if (ImGui::MenuItem("Copy cave script (advanced)")) {
+            if (ImGui::MenuItem("Create code cave here")) {
                 // The script publisher only admits one exact leaf body, so this is
                 // offered as an editable template, not a one-click apply.
                 int total = ilen;
@@ -2887,9 +2887,15 @@ static void drawDisasm(App& app) {
                     std::string tpl = hx::asm_cave_template(ia, total, body, site);
                     char name[64];
                     snprintf(name, sizeof(name), "cave %llX", (unsigned long long)ia);
+                    const bool hadText = app.aaCode[0] != '\0';
                     if (import_aa_editor(app, tpl, name)) {
                         app.pendingTab = "Auto Asm";
-                        app.toast("cave script copied for editing");
+                        // Say explicitly that the editor was (re)written, so it is
+                        // never a silent no-op when the box already had text.
+                        app.addlog(std::string("cave script ") + (hadText ? "replaced the editor" : "opened") +
+                                   " for " + std::string(app.aaName) + " (" + std::to_string(tpl.size()) +
+                                   " bytes). Review it, then Check / Enable.");
+                        app.toast(hadText ? "cave script replaced the editor" : "cave script opened");
                     }
                 } else {
                     app.addlog("code cave: could not read the instruction bytes");

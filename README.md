@@ -217,6 +217,7 @@ land.
 
 - **Author:** [SpectralZero](https://github.com/SpectralZero)
 - **Repository:** https://github.com/SpectralZero/HexForge
+- **Accessibility:** see [ACCESSIBILITY.md](ACCESSIBILITY.md) (and report barriers with an `[a11y]` issue).
 - **Community:** a Discord server is being prepared and will be linked here.
 
 ## License & disclaimer

@@ -98,7 +98,7 @@ scanner improvements, UI polish and documentation are all welcome.
 ## Community
 
 - Author: [SpectralZero](https://github.com/SpectralZero)
-- Repository: https://github.com/SpectralZero/Falcon_Hock
+- Repository: https://github.com/SpectralZero/HexForge
 - A Discord community server is being prepared and will be linked here.
 
 Thank you for helping make HexForge better.

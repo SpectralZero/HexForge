@@ -1,0 +1,28 @@
+# CODEOWNERS — who is asked to review changes to each area.
+# Docs: https://docs.github.com/repos/github/using-git/about-code-owners
+#
+# With a single maintainer everything is owned by @SpectralZero. When the project
+# grows, split these by area so the right reviewer is requested automatically.
+
+# Default owner for everything not matched below.
+*                               @SpectralZero
+
+# Injected runtime and public API.
+/include/umf/                   @SpectralZero
+/src/                           @SpectralZero
+
+# Studio, trainer runner, and the hook/trampoline + auto-asm tooling.
+/tool/                          @SpectralZero
+
+# Tests and fixtures — treat as protected; changes here affect every gate.
+/tests/                         @SpectralZero
+
+# Build system and dependencies.
+/CMakeLists.txt                 @SpectralZero
+/CMakePresets.json              @SpectralZero
+/vcpkg.json                     @SpectralZero
+
+# Repository policy, CI, and security-sensitive docs.
+/.github/                       @SpectralZero
+/SECURITY.md                    @SpectralZero
+/LICENSE                        @SpectralZero
