@@ -12,13 +12,15 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# windows-latest can drift to a newer image whose Visual Studio / CMake mapping
-# breaks the "Visual Studio 17 2022" generator, so pin the image. There is
-# deliberately NO top-level `env:` block: the runner's VCPKG_INSTALLATION_ROOT is
-# only readable inside a shell step, so VCPKG_ROOT is exported to GITHUB_ENV.
+# Tests run in the RelWithDebInfo configuration. Release builds link the release
+# CRT (MSVCP140/VCRUNTIME140), which is present in System32 on the runner, so no
+# non-redistributable Debug CRT (msvcp140d/ucrtbased) has to be located on CI.
+# windows-2022 is pinned so the Visual Studio 17 2022 generator is deterministic.
+# There is deliberately NO top-level `env:` block: VCPKG_INSTALLATION_ROOT is only
+# readable inside a shell step, so VCPKG_ROOT is exported to GITHUB_ENV.
 jobs:
   build:
-    name: Build (Windows x64, Debug)
+    name: Build (Windows x64, RelWithDebInfo)
     runs-on: windows-2022
     steps:
       - name: Checkout
@@ -40,7 +42,6 @@ jobs:
         shell: pwsh
         run: |
           cmake --version
-          Write-Host "--- available Visual Studio (vswhere) ---"
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (Test-Path $vswhere) {
             & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
@@ -59,31 +60,29 @@ jobs:
           restore-keys: |
             vcpkg-${{ runner.os }}-
 
-      # VCPKG_APPLOCAL_DEPS=OFF stops vcpkg's per-target applocal copy. On a
-      # parallel build every target ran an applocal step writing the same debug
-      # CRT DLL at once, which races to "permission denied" on MSVCP140D.dll.
-      # Disabling it makes the dependency staging deterministic (see the test
-      # job's staging step); it does not change what the targets link.
-      - name: Configure (x64-debug preset, applocal off)
-        run: cmake --preset x64-debug -DVCPKG_APPLOCAL_DEPS=OFF
+      # VCPKG_APPLOCAL_DEPS=OFF stops vcpkg's per-target applocal copy, which
+      # otherwise races on the same DLL under a parallel build (the earlier
+      # MSVCP140D permission-denied failure).
+      - name: Configure (x64-release preset, applocal off)
+        run: cmake --preset x64-release -DVCPKG_APPLOCAL_DEPS=OFF
 
       - name: Build
-        run: cmake --build build --config Debug --parallel
+        run: cmake --build build --config RelWithDebInfo --parallel
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hexforge-windows-x64-debug
+          name: hexforge-windows-x64-relwithdebinfo
           if-no-files-found: warn
           path: |
-            build/Debug/hexforge_tool.exe
-            build/Debug/umf_runtime.dll
-            build/Debug/hexforge_trainer.exe
-            build/Debug/hexforge_data_test.exe
-            build/Debug/umf_test.exe
+            build/RelWithDebInfo/hexforge_tool.exe
+            build/RelWithDebInfo/umf_runtime.dll
+            build/RelWithDebInfo/hexforge_trainer.exe
+            build/RelWithDebInfo/hexforge_data_test.exe
+            build/RelWithDebInfo/umf_test.exe
 
   test:
-    name: Tests (headless gates)
+    name: Tests (headless gates, RelWithDebInfo)
     needs: build
     runs-on: windows-2022
     steps:
@@ -96,7 +95,7 @@ jobs:
           $root = $env:VCPKG_INSTALLATION_ROOT
           if (-not $root -or -not (Test-Path $root)) { $root = 'C:\vcpkg' }
           if (-not (Test-Path "$root\scripts\buildsystems\vcpkg.cmake")) {
-            Write-Error "vcpkg toolchain not found under '$root' (VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT)"
+            Write-Error "vcpkg toolchain not found under '$root'"
             exit 1
           }
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -112,94 +111,56 @@ jobs:
             vcpkg-${{ runner.os }}-
 
       - name: Configure (applocal off)
-        run: cmake --preset x64-debug -DVCPKG_APPLOCAL_DEPS=OFF
+        run: cmake --preset x64-release -DVCPKG_APPLOCAL_DEPS=OFF
 
       - name: Build
-        run: cmake --build build --config Debug --parallel
+        run: cmake --build build --config RelWithDebInfo --parallel
 
-      # Because applocal is off, stage the runtime DLLs once, deterministically,
-      # into build/Debug next to the test executables:
-      #   - vcpkg dynamic deps (Zydis.dll, lua.dll)
-      #   - the Debug CRT + debug UCRT from the Visual Studio install (not
-      #     redistributable, so taken from the local toolchain, CI-only)
-      # Copying by hand replaces the racy per-target applocal step.
+      # applocal is off, so stage the two third-party runtime DLLs next to the
+      # tests. This is the whole requirement in RelWithDebInfo: the release CRT is
+      # already in System32. Fail loudly if a DLL is missing -- never skip.
       - name: Stage test runtime DLLs
         shell: pwsh
         run: |
-          $out = 'build\Debug'
+          $out = 'build\RelWithDebInfo'
           if (-not (Test-Path $out)) { throw "build output not found: $out" }
-
-          # 1) Third-party runtime DLLs from the vcpkg tree (debug build => debug bin).
-          $vcpkg = 'build\vcpkg_installed\x64-windows'
+          $vcpkg = 'build\vcpkg_installed\x64-windows\bin'
           foreach ($dll in 'Zydis.dll', 'lua.dll') {
-            $src = Join-Path $vcpkg "debug\bin\$dll"
-            if (-not (Test-Path $src)) { $src = Join-Path $vcpkg "bin\$dll" }
-            if (-not (Test-Path $src)) { throw "required runtime DLL not found in the vcpkg tree: $dll" }
+            $src = Join-Path $vcpkg $dll
+            if (-not (Test-Path $src)) { throw "required runtime DLL not found: $src" }
             Copy-Item $src $out -Force
-            Write-Host "staged $dll from $src"
+            Write-Host "staged $dll"
           }
-
-          # 2) Debug CRT (msvcp140d, vcruntime140d, ...) from the VS install.
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $crt = $null
-          if ($vs) {
-            $crt = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Recurse -Directory -Filter 'Microsoft.VC*.DebugCRT' `
-                     -ErrorAction SilentlyContinue |
-                   Where-Object { $_.FullName -match '\\debug_nonredist\\x64\\' } |
-                   Select-Object -First 1
-          }
-          if ($crt) {
-            Copy-Item (Join-Path $crt.FullName '*.dll') $out -Force
-            Write-Host "staged debug CRT from $($crt.FullName)"
-          } else {
-            Write-Warning "Visual Studio debug CRT (Microsoft.VC*.DebugCRT) not found; Debug tests may fail to load"
-          }
-
-          # 3) Debug UCRT (ucrtbased.dll) from the Windows SDK.
-          $ucrt = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Directory -ErrorAction SilentlyContinue |
-                  Sort-Object Name -Descending |
-                  ForEach-Object { Join-Path $_.FullName 'x64\ucrt' } |
-                  Where-Object { Test-Path (Join-Path $_ 'ucrtbased.dll') } |
-                  Select-Object -First 1
-          if ($ucrt) {
-            Copy-Item (Join-Path $ucrt 'ucrtbased.dll') $out -Force
-            Write-Host "staged ucrtbased.dll from $ucrt"
-          } else {
-            Write-Warning "ucrtbased.dll not found in the Windows SDK; Debug tests may fail to load"
-          }
-
-          Write-Host "--- staged DLLs in $out ---"
           Get-ChildItem $out -Filter *.dll | Select-Object -ExpandProperty Name
 
       # Required gates: deterministic, no live game or hardware target needed.
       - name: Data / backend suite
-        run: .\build\Debug\hexforge_data_test.exe
+        run: .\build\RelWithDebInfo\hexforge_data_test.exe
 
       - name: Patch admission suite
-        run: .\build\Debug\hexforge_patch_admission_test.exe
+        run: .\build\RelWithDebInfo\hexforge_patch_admission_test.exe
 
       - name: Controller suite
-        run: .\build\Debug\hexforge_controller_test.exe
+        run: .\build\RelWithDebInfo\hexforge_controller_test.exe
 
       - name: UI stack suite
-        run: .\build\Debug\hexforge_ui_stack_test.exe
+        run: .\build\RelWithDebInfo\hexforge_ui_stack_test.exe
 
       - name: Injection ownership suite
-        run: .\build\Debug\hexforge_injection_test.exe
+        run: .\build\RelWithDebInfo\hexforge_injection_test.exe
 
       - name: Code-write probe
-        run: .\build\Debug\hexforge_code_write_probe.exe
+        run: .\build\RelWithDebInfo\hexforge_code_write_probe.exe
 
       - name: 32-bit detection probe
-        run: .\build\Debug\hexforge_32bit_probe.exe
+        run: .\build\RelWithDebInfo\hexforge_32bit_probe.exe
 
       - name: Scan benchmark / equivalence
-        run: .\build\Debug\hexforge_scan_bench.exe
+        run: .\build\RelWithDebInfo\hexforge_scan_bench.exe
 
       # Advisory: the runtime suite includes debugger/hardware-breakpoint and
       # timing checks that depend on the runner environment. We run it for signal
       # but do not fail the build on a known environment-dependent flake.
       - name: Runtime suite (advisory)
         continue-on-error: true
-        run: .\build\Debug\umf_test.exe
+        run: .\build\RelWithDebInfo\umf_test.exe
