@@ -16,20 +16,26 @@ jobs:
   build:
     name: Build (Windows x64, Debug)
     runs-on: windows-latest
-    env:
-      # GitHub's Windows image ships vcpkg at this location.
-      VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # The Windows runner ships vcpkg; expose it to the CMake preset as
+      # VCPKG_ROOT for all later steps. (Runners set VCPKG_INSTALLATION_ROOT in
+      # the shell environment, not in the workflow `env` expression.)
+      - name: Point CMake at vcpkg
+        shell: pwsh
+        run: |
+          if (-not $env:VCPKG_ROOT) {
+            "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
 
       - name: Cache vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: |
             ${{ github.workspace }}/vcpkg_installed
-            ${{ env.VCPKG_INSTALLATION_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLATION_ROOT }}/buildtrees
+            ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-${{ runner.os }}-
@@ -56,19 +62,23 @@ jobs:
     name: Tests (headless gates)
     needs: build
     runs-on: windows-latest
-    env:
-      VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Point CMake at vcpkg
+        shell: pwsh
+        run: |
+          if (-not $env:VCPKG_ROOT) {
+            "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
 
       - name: Cache vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: |
             ${{ github.workspace }}/vcpkg_installed
-            ${{ env.VCPKG_INSTALLATION_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLATION_ROOT }}/buildtrees
+            ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-${{ runner.os }}-
