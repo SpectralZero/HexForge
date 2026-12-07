@@ -216,7 +216,7 @@ the approach. The project is under active development; small, tested pull reques
 land.
 
 - **Author:** [SpectralZero](https://github.com/SpectralZero)
-- **Repository:** https://github.com/SpectralZero/Falcon_Hock
+- **Repository:** https://github.com/SpectralZero/HexForge
 - **Community:** a Discord server is being prepared and will be linked here.
 
 ## License & disclaimer
