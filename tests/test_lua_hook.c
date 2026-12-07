@@ -35,6 +35,14 @@ static double measure_sleep_qpc_ms(long long freq) {
     return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)freq;
 }
 
+/* Records what the detour stub passes the dispatcher (rcx = args[0], id = rdx). */
+static volatile uint64_t g_detour_rcx = 0, g_detour_id = 0;
+static uint64_t test_detour_dispatch(uint64_t* args, uint64_t id) {
+    g_detour_rcx = args[0];
+    g_detour_id = id;
+    return 0;
+}
+
 void run_lua_hook_tests(void) {
     if (!umf_init()) { CHECK(0, "umf_init for lua hook"); return; }
 
@@ -79,7 +87,9 @@ void run_lua_hook_tests(void) {
     CHECK(umf_lua_run_string(L, script), "run Lua hook script (replace/return mode)");
 
     int r = (int)call(2, 3);
-    CHECK(r == 105, "C call redirected through Lua (replace mode: orig 5 + 100)");
+    char rmsg[96];
+    snprintf(rmsg, sizeof(rmsg), "C call redirected through Lua (replace mode: expected 105, got %d)", r);
+    CHECK(r == 105, rmsg);
 
     /* Second call: confirm the hook persists and stays correct. */
     CHECK((int)call(10, 20) == 130, "Lua hook stable across calls (replace mode)");
@@ -258,6 +268,73 @@ void run_lua_hook_tests(void) {
         snprintf(adbg, sizeof(adbg),
                  "speed: after speed_off the clock advances at a real rate (after=%.1fms over a 30ms sleep)", afterMs);
         CHECK(afterMs > 8.0 && afterMs < 120.0, adbg);
+    }
+
+    /* ── detour stub at a MISALIGNED entry (RSP%16==0): the mid-function case
+     * that crashed. The stub must realign RSP for the C call and restore RCX so
+     * the trampoline sees the original argument. We build the stub directly,
+     * point its relay cell at a fake trampoline (`mov rax,rcx; ret`), and call it
+     * through a thunk that enters the stub with RSP%16==0. */
+    {
+        extern size_t umf_lua_write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode);
+        g_detour_rcx = g_detour_id = 0;
+
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        size_t pg = si.dwPageSize;
+        uint8_t* stub = (uint8_t*)VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint8_t* trap = (uint8_t*)VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint8_t* thunk = (uint8_t*)VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(stub && trap && thunk, "detour stub: allocate RWX test pages");
+
+        if (stub && trap && thunk) {
+            /* fake trampoline: mov rax, rcx ; ret */
+            const uint8_t trapBytes[4] = {0x48, 0x89, 0xC8, 0xC3};
+            memcpy(trap, trapBytes, sizeof(trapBytes));
+
+            /* Build the detour stub (mode 0) with a dispatcher that records rcx. */
+            uint64_t (*disp)(uint64_t*, uint64_t) = test_detour_dispatch;
+            size_t n = umf_lua_write_stub(stub, 0xC0DE, (void*)disp, 0);
+            CHECK(n > 0 && n < 0x400, "detour stub: builds and fits before its relay cell");
+
+            /* relay cell at stub + 0x400 points at the fake trampoline */
+            *(void**)(stub + 0x400) = trap;
+
+            /* thunk: mov rax, imm64(stub) ; call rax ; ret. Entered normally the
+             * thunk's `call` makes the stub see RSP%16==0 (misaligned). */
+            size_t t = 0;
+            thunk[t++] = 0x48; thunk[t++] = 0xB8; { uint64_t a = (uint64_t)(uintptr_t)stub; memcpy(thunk + t, &a, 8); t += 8; }
+            thunk[t++] = 0xFF; thunk[t++] = 0xD0;  /* call rax */
+            thunk[t++] = 0xC3;                     /* ret */
+            FlushInstructionCache(GetCurrentProcess(), stub, pg);
+            FlushInstructionCache(GetCurrentProcess(), trap, pg);
+            FlushInstructionCache(GetCurrentProcess(), thunk, pg);
+
+            typedef uint64_t (*fn1)(uint64_t);
+            fn1 direct = (fn1)(void*)stub;
+            fn1 go = (fn1)(void*)thunk;
+
+            /* Standard (aligned) entry: the callback gets the real RCX and the
+             * trampoline returns it. Calling the stub directly avoids the thunk's
+             * `mov rax,stub` polluting RAX before marshaling. */
+            g_detour_rcx = 0;
+            const uint64_t RET0 = direct(0xABCDEFULL);
+            char amsg[128];
+            snprintf(amsg, sizeof(amsg), "detour stub: callback RCX=0x%llX (want 0xABCDEF)",
+                     (unsigned long long)g_detour_rcx);
+            CHECK(g_detour_rcx == 0xABCDEFULL, amsg);
+            CHECK(RET0 == 0xABCDEFULL,
+                  "detour stub: RCX reaches the trampoline (aligned entry)");
+
+            /* Misaligned entry (RSP%16==0), the mid-function case that crashed:
+             * must not fault and must still deliver RCX to the trampoline. */
+            const uint64_t RET = go(0x1234567890ULL);
+            CHECK(RET == 0x1234567890ULL,
+                  "detour stub: misaligned entry does not corrupt RCX (the crash case)");
+            CHECK(g_detour_id == 0xC0DE, "detour stub: the callback gets its id");
+        }
+        if (stub) VirtualFree(stub, 0, MEM_RELEASE);
+        if (trap) VirtualFree(trap, 0, MEM_RELEASE);
+        if (thunk) VirtualFree(thunk, 0, MEM_RELEASE);
     }
 
     umf_lua_destroy_sandbox(L);

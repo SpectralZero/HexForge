@@ -169,66 +169,149 @@ int umf_lua_hook_active_count(void) { return g_lua_hook_count; }
 
 /* ── Generate the x64 dispatch stub ──
  *
- * Saves the four integer argument registers and the low 64 bits of XMM0..XMM3 so
- * the callback can be observed and the original can be replayed with its float
- * arguments intact.
+ * The stub may be entered at a FUNCTION ENTRY (RSP%16==8 after the caller's
+ * call) or at a MID-FUNCTION instruction (RSP%16 arbitrary). It therefore:
+ *   - saves every volatile integer register, XMM0..XMM5 and RFLAGS,
+ *   - REALIGNS RSP to 16 before calling the C dispatcher (Lua/CRT use SSE and
+ *     fault on a misaligned movaps), and
+ *   - returns RSP to its exact entry value before continuing, so the original
+ *     stack frame and return address are untouched.
  *
- * mode 0 (detour, the safe default): run the callback, restore the integer AND
- *   XMM argument registers, then jmp to the trampoline so the original prologue
- *   runs. Valid at ANY address, including a mid-function instruction.
- * mode 1 (force return): run the callback and ret its value, skipping the
- *   original. Valid only at a function entry, where a return address is on the
- *   stack; at a mid-function instruction the `ret` pops a non-return address and
- *   crashes the target (the reported Quick Hook crash).
+ * After the callback runs, the saved volatile state is restored (so the stolen
+ * instruction and the rest of the function see the exact registers they had), and
+ * control transfers to the trampoline with a REGISTER-FREE `jmp [rip+relay]`.
+ * Using a relay cell (not `mov rax,cell; jmp [rax]`) means RAX still holds the
+ * value the stolen `mov [rcx+0x20], eax` is about to store. A mid-function detour
+ * MUST `jmp` (not `call`) the trampoline, because [rsp] there is not a return
+ * address.
  *
- * Stack: sub rsp,0x68 keeps 16-byte alignment (0x68+8 return == 0 mod 16) and
- * gives 0x20 shadow + 4 qword int args (0x20..0x3F) + 4 qword XMM (0x40..0x5F). */
-static size_t write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode,
-                         void** originalCell) {
+ * mode 0 (detour): replay the original via the trampoline, as above.
+ * mode 1 (force return): call the dispatcher and `ret` its value, skipping the
+ *   original. Only valid at a function entry (a return address must be on the
+ *   stack); a mid-function site is refused before this stub is built.
+ *
+ * The 8-byte relay cell lives at p + UMF_LUA_RELAY_OFF and is filled by the hook
+ * installer before the target is patched (see umf_register_hook_addr_relay). */
+#define UMF_LUA_RELAY_OFF 0x400u
+
+size_t umf_lua_write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode) {
+    uint8_t* const base = p;
     size_t o = 0;
-    /* sub rsp, 0x68 */
-    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x68;
-    /* save integer args */
-    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20; /* rcx */
-    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28; /* rdx */
-    p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30; /* r8  */
-    p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38; /* r9  */
-    /* save XMM0..3 low 64 bits (movq) */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x40; /* xmm0 */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x48; /* xmm1 */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x50; /* xmm2 */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0xD6; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x58; /* xmm3 */
-    /* lea rcx, [rsp+0x20]  (args block: 4 int + 4 xmm) */
-    p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20;
-    /* mov rdx, imm64 id */
-    p[o++] = 0x48; p[o++] = 0xBA; memcpy(p + o, &id, 8); o += 8;
-    /* mov rax, imm64 dispatch */
-    uint64_t d = (uint64_t)(uintptr_t)dispatch;
-    p[o++] = 0x48; p[o++] = 0xB8; memcpy(p + o, &d, 8); o += 8;
-    /* call rax */
-    p[o++] = 0xFF; p[o++] = 0xD0;
+    const uint64_t disp64 = (uint64_t)(uintptr_t)dispatch;
+
+    #define E1(x)        (p[o++] = (uint8_t)(x))
+    #define EN(ptr, n)   (memcpy(p + o, (ptr), (n)), o += (n))
+    #define IMM64(v)     do { uint64_t _v = (uint64_t)(v); memcpy(p + o, &_v, 8); o += 8; } while (0)
+    #define MOV_RBP_D32(op, d32) do { \
+        p[o++] = 0x48; p[o++] = (op); p[o++] = 0x85; \
+        uint32_t _u = (uint32_t)(int32_t)(d32); memcpy(p + o, &_u, 4); o += 4; } while (0)
 
     if (mode == 1) {
-        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;  /* add rsp,0x68 */
-        p[o++] = 0xC3;                                                /* ret */
+        /* Force return: entry-only (refused at a non-entry site), so RSP%16 is the
+         * standard 8 on entry and a fixed 0x68 frame keeps the C call aligned. The
+         * dispatcher gets rcx/rdx/r8/r9 + xmm0..3 at [rsp+0x20..], returns in rax,
+         * and we `ret` that value to the caller, skipping the original entirely. */
+        E1(0x48); E1(0x83); E1(0xEC); E1(0x68);                    /* sub rsp,0x68 */
+        E1(0x48); E1(0x89); E1(0x4C); E1(0x24); E1(0x20);          /* [rsp+20]=rcx */
+        E1(0x48); E1(0x89); E1(0x54); E1(0x24); E1(0x28);          /* [rsp+28]=rdx */
+        E1(0x4C); E1(0x89); E1(0x44); E1(0x24); E1(0x30);          /* [rsp+30]=r8  */
+        E1(0x4C); E1(0x89); E1(0x4C); E1(0x24); E1(0x38);          /* [rsp+38]=r9  */
+        E1(0x66); E1(0x0F); E1(0xD6); E1(0x44); E1(0x24); E1(0x40);/* [rsp+40]=xmm0 */
+        E1(0x66); E1(0x0F); E1(0xD6); E1(0x4C); E1(0x24); E1(0x48);/* xmm1 */
+        E1(0x66); E1(0x0F); E1(0xD6); E1(0x54); E1(0x24); E1(0x50);/* xmm2 */
+        E1(0x66); E1(0x0F); E1(0xD6); E1(0x5C); E1(0x24); E1(0x58);/* xmm3 */
+        E1(0x48); E1(0x8D); E1(0x4C); E1(0x24); E1(0x20);          /* lea rcx,[rsp+20] */
+        E1(0x48); E1(0xBA); IMM64(id);                             /* mov rdx,id */
+        E1(0x48); E1(0xB8); IMM64(disp64);                         /* mov rax,dispatch */
+        E1(0xFF); E1(0xD0);                                        /* call rax */
+        E1(0x48); E1(0x83); E1(0xC4); E1(0x68);                    /* add rsp,0x68 */
+        E1(0xC3);                                                  /* ret */
         return o;
     }
 
-    /* detour: restore integer args, then XMM0..3, drop our frame, jmp original. */
-    p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x20; /* rcx */
-    p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28; /* rdx */
-    p[o++] = 0x4C; p[o++] = 0x8B; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30; /* r8  */
-    p[o++] = 0x4C; p[o++] = 0x8B; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38; /* r9  */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x40; /* xmm0 */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x48; /* xmm1 */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x50; /* xmm2 */
-    p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x6E; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x58; /* xmm3 */
-    /* add rsp, 0x68 */
-    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;
-    /* mov rax, imm64 originalCell ; jmp [rax] */
-    uint64_t cell = (uint64_t)(uintptr_t)originalCell;
-    p[o++] = 0x48; p[o++] = 0xB8; memcpy(p + o, &cell, 8); o += 8;
-    p[o++] = 0xFF; p[o++] = 0x20;    /* jmp qword ptr [rax] */
+    /* ── detour mode ── */
+    /* push rbp; mov rbp,rsp  (anchor; rbp preserved across the C dispatcher) */
+    E1(0x55); E1(0x48); E1(0x89); E1(0xE5);
+    /* save volatile GP registers and flags */
+    E1(0x50);                                   /* push rax */
+    E1(0x51);                                   /* push rcx */
+    E1(0x52);                                   /* push rdx */
+    E1(0x41); E1(0x50);                         /* push r8  */
+    E1(0x41); E1(0x51);                         /* push r9  */
+    E1(0x41); E1(0x52);                         /* push r10 */
+    E1(0x41); E1(0x53);                         /* push r11 */
+    E1(0x9C);                                   /* pushfq */
+    /* sub rsp,0x60 ; save xmm0..5 at [rsp+0..0x50] */
+    E1(0x48); E1(0x83); E1(0xEC); E1(0x60);
+    { static const uint8_t sv[6][6] = {
+        {0xF3,0x0F,0x7F,0x44,0x24,0x00}, {0xF3,0x0F,0x7F,0x4C,0x24,0x10},
+        {0xF3,0x0F,0x7F,0x54,0x24,0x20}, {0xF3,0x0F,0x7F,0x5C,0x24,0x30},
+        {0xF3,0x0F,0x7F,0x64,0x24,0x40}, {0xF3,0x0F,0x7F,0x6C,0x24,0x50} };
+      for (int i = 0; i < 6; ++i) EN(sv[i], 6); }
+
+    /* realign for the C call; reserve 0x100 so the args block is below every
+     * saved slot (0x60 collided with them and clobbered the saved registers) */
+    E1(0x48); E1(0x89); E1(0xEC);               /* mov rsp,rbp */
+    E1(0x48); E1(0x83); E1(0xE4); E1(0xF0);     /* and rsp,-16 */
+    E1(0x48); E1(0x81); E1(0xEC); E1(0x40); E1(0x01); E1(0x00); E1(0x00); /* sub rsp,0x140 */
+
+    /* Args block at [rsp+0x20] (ABOVE the 32-byte shadow space the callee may use
+     * to spill rcx/rdx/r8/r9 — putting it at [rsp] let the callee clobber it):
+     * args[0..3] = rcx,rdx,r8,r9 ; args[4..7] = xmm0..3.
+     * Saved GP: rcx rbp-0x10, rdx -0x18, r8 -0x20, r9 -0x28. Saved XMM at
+     * rbp-0xA0..-0x50. */
+    MOV_RBP_D32(0x8B, -0x10); E1(0x48); E1(0x89); E1(0x44); E1(0x24); E1(0x20);
+    MOV_RBP_D32(0x8B, -0x18); E1(0x48); E1(0x89); E1(0x44); E1(0x24); E1(0x28);
+    MOV_RBP_D32(0x8B, -0x20); E1(0x48); E1(0x89); E1(0x44); E1(0x24); E1(0x30);
+    MOV_RBP_D32(0x8B, -0x28); E1(0x48); E1(0x89); E1(0x44); E1(0x24); E1(0x38);
+    { static const int src[4] = {-0xA0,-0x90,-0x80,-0x70};
+      static const uint8_t st[4][6] = {
+        {0xF3,0x0F,0x7F,0x44,0x24,0x40}, {0xF3,0x0F,0x7F,0x44,0x24,0x50},
+        {0xF3,0x0F,0x7F,0x44,0x24,0x60}, {0xF3,0x0F,0x7F,0x44,0x24,0x70} };
+      for (int i = 0; i < 4; ++i) {
+        p[o++] = 0xF3; p[o++] = 0x0F; p[o++] = 0x6F; p[o++] = 0x85;
+        uint32_t _u = (uint32_t)(int32_t)src[i]; memcpy(p + o, &_u, 4); o += 4;
+        EN(st[i], 6);
+      } }
+
+    /* call dispatch(rsp+0x20,id) */
+    E1(0x48); E1(0x8D); E1(0x4C); E1(0x24); E1(0x20); /* lea rcx,[rsp+0x20] */
+    E1(0x48); E1(0xBA); IMM64(id);              /* mov rdx,id  */
+    E1(0x48); E1(0xB8); IMM64(disp64);          /* mov rax,dispatch */
+    E1(0xFF); E1(0xD0);                         /* call rax */
+
+    /* restore: drop rsp below every saved slot so reads never sit under sp */
+    E1(0x48); E1(0x8D); E1(0xA5); { uint32_t _u = 0xFFFFFF40u; memcpy(p + o, &_u, 4); o += 4; } /* lea rsp,[rbp-0xC0] */
+    /* restore xmm0..5 */
+    { static const int src[6] = {-0xA0,-0x90,-0x80,-0x70,-0x60,-0x50};
+      for (int i = 0; i < 6; ++i) {
+        p[o++] = 0xF3; p[o++] = 0x0F; p[o++] = 0x6F; p[o++] = 0x85;
+        uint32_t _u = (uint32_t)(int32_t)src[i]; memcpy(p + o, &_u, 4); o += 4;
+      } }
+    /* restore GP via rax scratch: r11,r10,r9,r8,rdx,rcx */
+    MOV_RBP_D32(0x8B, -0x38); E1(0x49); E1(0x89); E1(0xC3);   /* rax=[rbp-38]; r11=rax */
+    MOV_RBP_D32(0x8B, -0x30); E1(0x49); E1(0x89); E1(0xC2);   /* r10 */
+    MOV_RBP_D32(0x8B, -0x28); E1(0x49); E1(0x89); E1(0xC1);   /* r9  */
+    MOV_RBP_D32(0x8B, -0x20); E1(0x49); E1(0x89); E1(0xC0);   /* r8  */
+    MOV_RBP_D32(0x8B, -0x18); E1(0x48); E1(0x89); E1(0xC2);   /* rdx */
+    MOV_RBP_D32(0x8B, -0x10); E1(0x48); E1(0x89); E1(0xC1);   /* rcx */
+    /* restore rflags */
+    E1(0xFF); E1(0x75); E1(0xC0);               /* push qword [rbp-0x40] */
+    E1(0x9D);                                   /* popfq */
+    /* restore rax last */
+    MOV_RBP_D32(0x8B, -0x08);
+    /* rsp = entry value; restore rbp; register-free jump to the trampoline. */
+    E1(0x48); E1(0x89); E1(0xEC);               /* mov rsp,rbp */
+    E1(0x5D);                                   /* pop rbp -> rsp = entry */
+    E1(0xFF); E1(0x25);                         /* jmp qword [rip+disp32] */
+    { const size_t dispPos = o; uint32_t disp = (uint32_t)(UMF_LUA_RELAY_OFF - (dispPos + 4));
+      memcpy(p + o, &disp, 4); o += 4; }
+
+    (void)base;
+    #undef E1
+    #undef EN
+    #undef IMM64
+    #undef MOV_RBP_D32
     return o;
 }
 
@@ -339,21 +422,26 @@ static int l_umf_hook(lua_State* L) {
     lua_rawseti(L, -2, (lua_Integer)id + 1);
     lua_pop(L, 1);
 
-    /* Allocate + build the dispatch stub. The detour stub reads h->original at
-     * call time, so it is valid before the trampoline address is known. */
+    /* Allocate + build the dispatch stub. A detour stub jumps to the trampoline
+     * through a relay cell (p + UMF_LUA_RELAY_OFF), which the installer fills
+     * before the target is patched, so the stub never needs the trampoline
+     * address at build time and never clobbers a register to reach it. */
     h->stub_slot = umf_trampoline_pool_allocate_near(
         &g_trampoline_pool, target, UMF_TRAMPOLINE_SLOT_SIZE);
     if (!h->stub_slot) return luaL_error(L, "umf.hook: no trampoline slot");
 
     h->stub = h->stub_slot->code;
-    size_t stubLen = write_stub(h->stub, (uint64_t)id, (void*)&lua_dispatch, mode,
-                                (void**)&h->original);
+    size_t stubLen = umf_lua_write_stub(h->stub, (uint64_t)id, (void*)&lua_dispatch, mode);
+    if (stubLen >= UMF_LUA_RELAY_OFF)
+        return luaL_error(L, "umf.hook: stub overlaps its relay cell");
+    void** relay_cell = (void**)(h->stub + UMF_LUA_RELAY_OFF);
+    *relay_cell = NULL;   // filled by the installer before the target is patched
     h->stub_slot->used_size = stubLen;
     if (!umf_trampoline_finalize(h->stub_slot, stubLen, false))
         return luaL_error(L, "umf.hook: finalize stub failed");
 
-    if (!umf_register_hook_addr(target, "lua_hook", (void*)h->stub,
-                                priority, mod, (void**)&h->original)) {
+    if (!umf_register_hook_addr_relay(target, "lua_hook", (void*)h->stub,
+                                      priority, mod, (void**)&h->original, relay_cell)) {
         umf_trampoline_pool_release(&g_trampoline_pool, h->stub_slot);
         h->stub_slot = NULL;
         return luaL_error(L, "umf.hook: register failed");

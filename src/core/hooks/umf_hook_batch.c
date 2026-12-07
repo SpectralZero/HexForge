@@ -259,6 +259,22 @@ static bool prepare_hook(UmfHookTarget* target, PreparedHook* out) {
             /* A detour stub reads its user slot right after the call; pointing it at
              * the trampoline during the window is always a valid "run the original". */
             if (e->user_original_slot) *(void**)e->user_original_slot = out->trampoline->code;
+            /* The stub's register-free `jmp [rip+relay]` reads this cell; it must be
+             * a valid trampoline pointer before any thread can reach the stub. The
+             * cell lives in the (already finalized, RX) stub page, so flip that page
+             * writable just long enough to store the pointer. No thread executes the
+             * stub yet (the target is patched in phase 2), so the brief RW window is
+             * safe. */
+            if (e->relay_cell) {
+                DWORD oldp = 0;
+                if (VirtualProtect(e->relay_cell, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldp)) {
+                    *(void**)e->relay_cell = out->trampoline->code;
+                    DWORD d = 0;
+                    VirtualProtect(e->relay_cell, sizeof(void*), oldp, &d);
+                } else {
+                    *(void**)e->relay_cell = out->trampoline->code;
+                }
+            }
             if (!e->next) e->original_func = out->trampoline->code;
         }
         ReleaseSRWLockShared(&target->chain_lock);

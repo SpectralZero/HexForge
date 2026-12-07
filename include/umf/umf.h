@@ -391,6 +391,10 @@ struct UmfHookEntry {
     bool              skip_original;
     bool              call_original_requested;
     void**            user_original_slot; /* Mod's "call original" pointer  */
+    void**            relay_cell;       /* inline slot the detour stub jumps through;
+                                         * prepare_hook writes the trampoline here before
+                                         * the target is patched, so the stub's register-
+                                         * free jump is always valid.                     */
     UmfHookEntry*     next;             /* Next in priority chain          */
 };
 
@@ -444,6 +448,16 @@ UMF_API bool           umf_register_hook_addr(void* target_addr,
                                               const char* name,
                                               void* hook_func, int priority,
                                               UmfMod* mod, void** original_out);
+
+/* Like umf_register_hook_addr, plus `relay_cell`: an 8-byte writable slot (in the
+ * hook's own stub page) that the inline install fills with the trampoline address
+ * BEFORE the target is patched. A detour stub uses it to jump to the original with
+ * a register-free `jmp [rip+cell]`, so it preserves every register and flag. */
+UMF_API bool           umf_register_hook_addr_relay(void* target_addr,
+                                                    const char* name,
+                                                    void* hook_func, int priority,
+                                                    UmfMod* mod, void** original_out,
+                                                    void** relay_cell);
 
 /* Enumerate installed hook targets (for the inspector / IPC). */
 typedef struct {
@@ -1200,6 +1214,12 @@ UMF_API bool umf_lua_run_string(struct lua_State* L, const char* chunk);
 /* Message of the last failure on this thread, or "" if the last run succeeded.
  * Valid until the next umf_lua_run_string on the same thread. */
 UMF_API const char* umf_lua_last_error(void);
+
+/* Generate the x64 dispatch stub for a Lua hook. `mode` 0 = detour (replay the
+ * original via the trampoline), 1 = force return. The caller places the 8-byte
+ * relay cell at code + UMF_LUA_RELAY_OFF (0x400) and fills it with the trampoline
+ * before the target is patched. Exposed for the stub unit test. */
+UMF_API size_t umf_lua_write_stub(uint8_t* code, uint64_t id, void* dispatch, int mode);
 
 /* Persistent sandbox for interactive eval (Runtime tab / IPC evalLua). Lazily
  * created and kept alive so hooks installed from a script keep working after

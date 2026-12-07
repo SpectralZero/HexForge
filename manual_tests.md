@@ -78,6 +78,7 @@ in the middle of a test.
 | 46 | Toggle a Lua cheat from the Trainer and in-game overlay | 10 | 41 |
 | 47 | Restore a NOP from Lua; CT tree editing; hook inspector | 12 | 41 |
 | 48 | Hooking a mid-function instruction does not crash; speedhack | 12 | 42 |
+| 49 | Detour hook on a 3-byte setter keeps the original RAX (no crash) | 10 | 42 |
 
 "Runs after" means that test must be done first, because it sets something up.
 
@@ -2463,6 +2464,49 @@ the inspector shows hits/args, and speed changes and restores.
 
 **FAIL if:** hooking a mid-function instruction crashes, Disasm clears to 0, or the
 clock does not restore with Reset clock.
+
+**Record your result here:**
+```
+Step 1 observed: ___
+Step 2 observed: ___
+Step 3 observed: ___
+Step 4 observed: ___
+Step 5 observed: ___
+Overall: PASS / FAIL / BLOCKED
+Screenshot or log path (if any): ___
+Notes: ___
+```
+
+---
+
+# TEST 49: Detour hook on a 3-byte setter keeps the original RAX (no crash)
+
+**What it proves:** a default detour hook on the exact site that crashed
+(`mov [rcx+0x20], eax`, 3 bytes) runs the callback, then replays the stolen
+instruction with RAX/RCX/RDX/R8/R9/RFLAGS and XMM intact, so the game keeps running.
+
+**Prerequisites:** injected runtime (the freshly rebuilt umf_runtime.dll); Expert
+mode not required for detour mode.
+
+**Expected duration:** 10 minutes
+
+**Steps:**
+
+1. Rebuild/reinject, launch the game, attach, connect the runtime.
+2. Runtime tab -> Quick hook: paste `re3.exe+<offset of the 3-byte mov [rcx+0x20],eax>`
+   (or the absolute address), leave **force return** UNCHECKED, click Install.
+   Expected: log says `detour hook at ...`; no error.
+3. Play: fire a bullet, walk, take damage.
+   Expected: the game keeps running (no crash), and the value that instruction
+   writes still updates normally (the original ran).
+4. Hook inspector: the row's hits increase and rcx/rdx show the game's values.
+5. In-game, confirm ammo/health/etc. behave normally (the detour did not change
+   behaviour, it only observed).
+
+**PASS if:** the game does not crash and the hooked instruction still does its job.
+
+**FAIL if:** the game crashes on the first call, or the value stops updating
+(original not replayed).
 
 **Record your result here:**
 ```

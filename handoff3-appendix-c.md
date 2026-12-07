@@ -4130,3 +4130,43 @@ speed_off a real ~44ms; the scaled clock is monotonic.
 Tests: data 2443/0 (13 timer-scale checks, 6 address-resolver checks), umf_test
 674/0 (detour-mode passthrough, replace-mode still works, XMM capture path, live
 speedhack). Admission 432/0, controller 402/0, ui-stack PASS.
+
+## C.71 Detour crash root-caused and fixed (trampoline was correct)
+
+The trampoline builder was never the problem: it relocates the prologue (Zydis),
+rebases RIP-relative operands, lifts branches/calls to absolute forms, and jumps
+back to the exact continuation boundary. The crash was in the hand-written detour
+stub, with two concrete defects:
+
+1. **Args block sat in the shadow space.** The stub wrote the 4 GP + 4 XMM args at
+   `[rsp]` and passed `rsp` as the args pointer. But `[rsp..rsp+0x20]` is the Win64
+   home/shadow space the C dispatcher is free to spill RCX/RDX/R8/R9 into, so the
+   callee overwrote `args[0..3]` with (args-ptr, id, ...) before reading them. The
+   callback saw a pointer instead of the game's RCX. The force-return path had used
+   `[rsp+0x20]` (above the shadow) and worked, which is why only the detour broke.
+   Fixed: the args block now lives at `[rsp+0x20]`, above the shadow space.
+2. **No dynamic stack realignment.** A mid-function hook entry has an unknown
+   `RSP%16`. The stub did `sub rsp,0x68; call`, which at a mid-function site left
+   RSP misaligned and would fault the CRT/Lua SSE (`movaps`) inside the dispatcher.
+   Fixed: `push rbp; mov rbp,rsp`, then `mov rsp,rbp; and rsp,-16; sub rsp,0x140`
+   before the call, and `mov rsp,rbp` after, so the call is always 16-aligned and
+   the original stack/return address is restored exactly.
+
+Additionally hardened while there: the detour stub now saves/restores the full
+volatile set (RAX, RCX, RDX, R8, R9, R10, R11, RFLAGS, XMM0..5) so the stolen
+instruction and the rest of the function see exactly the registers they had, and
+it jumps to the trampoline with a register-free `jmp [rip+relay]` (an 8-byte relay
+cell in the stub page, filled by the installer before the target is patched) so
+RAX still holds the value a `mov [rcx+0x20], eax` is about to store. That relay is
+why the jump preserves every register; `mov rax,cell; jmp [rax]` would clobber RAX
+and flags.
+
+Tests: a new direct stub test builds the detour stub, points its relay at a fake
+trampoline, and proves (a) the callback sees the real RCX at a normal entry, (b)
+RCX reaches the trampoline, and (c) a MISALIGNED entry (RSP%16==0, the mid-function
+case) neither faults nor corrupts RCX. Lua hook suite 36/0; full umf_test 680/0;
+data 2443/0; admission 432/0; controller 402/0; ui-stack PASS. Runtime DLL, tool,
+and trainer rebuilt.
+
+Note: this is exercised in-process by the stub unit test; a live re-test on RE3
+(a detour hook on the 3-byte setter, then fire) is the confirming manual step.

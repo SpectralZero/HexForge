@@ -219,6 +219,13 @@ bool umf_register_hook_ex(const char* dll, const char* func,
 bool umf_register_hook_addr(void* real_addr, const char* name,
                              void* hook_func, int priority, UmfMod* mod,
                              void** original_out) {
+    return umf_register_hook_addr_relay(real_addr, name, hook_func, priority, mod,
+                                        original_out, NULL);
+}
+
+bool umf_register_hook_addr_relay(void* real_addr, const char* name,
+                             void* hook_func, int priority, UmfMod* mod,
+                             void** original_out, void** relay_cell) {
     if (!real_addr || !hook_func) return false;
 
     /* Capability gate: a named mod must hold UMF_CAP_HOOK. An anonymous
@@ -264,6 +271,7 @@ bool umf_register_hook_addr(void* real_addr, const char* name,
     entry->skip_original          = false;
     entry->call_original_requested = false;
     entry->user_original_slot     = original_out;
+    entry->relay_cell             = relay_cell;
     snprintf(entry->debug_name, sizeof(entry->debug_name),
              "%s hook by %s", target->canonical_name,
              mod ? mod->name : "anonymous");
