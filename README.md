@@ -40,13 +40,18 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 
 ## Screenshots
 
+### Memory Scanner
+![HexForge Memory Scanner Interface](docs/images/scanner.png)
 
-(docs/images/scanner.png)
-(docs/images/trainer.png)
-(docs/images/lua1.png)
-(docs/images/lua2.png)
-(docs/images/help.png)
-(docs/images/overlay.png)
+### Trainer & Cheat Table
+![HexForge Trainer Interface](docs/images/trainer.png)
+
+### In-Game Overlay
+![HexForge DX11 In-Game Overlay](docs/images/overlay.png)
+
+### Lua Engine
+![HexForge Lua REPL and Hook Inspector](docs/images/lua1.png)
+![HexForge Lua Scripting](docs/images/lua2.png)
 
 
 ## Architecture
