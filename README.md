@@ -41,12 +41,12 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 ## Screenshots
 
 
-![Scanner](docs/images/scanner.png)
-![Trainer](docs/images/trainer.png)
-![Lua](docs/images/lua1.png)
-![Lua](docs/images/lua2.png)
-![Help](docs/images/help.png)
-![Overlay](docs/images/overlay.png)
+(docs/images/scanner.png)
+(docs/images/trainer.png)
+(docs/images/lua1.png)
+(docs/images/lua2.png)
+(docs/images/help.png)
+(docs/images/overlay.png)
 
 
 ## Architecture
