@@ -8,6 +8,9 @@
 *.cpp    text eol=crlf
 *.hpp    text eol=crlf
 
+# The generator emits LF, and the golden header is compared byte-for-byte.
+/tests/generated/player_sample_golden.h text eol=lf
+
 # Build & project files
 *.cmake        text eol=crlf
 CMakeLists.txt text eol=crlf
