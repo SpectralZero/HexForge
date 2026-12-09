@@ -119,11 +119,17 @@ jobs:
       # applocal is off, so stage the two third-party runtime DLLs next to the
       # tests. This is the whole requirement in RelWithDebInfo: the release CRT is
       # already in System32. Fail loudly if a DLL is missing -- never skip.
-      - name: Stage test runtime DLLs
+      - name: Stage test runtime DLLs and verify fixture
         shell: pwsh
         run: |
           $out = 'build\RelWithDebInfo'
           if (-not (Test-Path $out)) { throw "build output not found: $out" }
+          # CMake builds the data suite's fixture directly into this directory.
+          $fixture = Join-Path $out 'hexforge_patch_fixture.exe'
+          if (-not (Test-Path -LiteralPath $fixture -PathType Leaf)) {
+            throw "Required test fixture missing: $fixture (CMake target: hexforge_patch_fixture)"
+          }
+          Write-Host "Found test fixture: $fixture"
           $vcpkg = 'build\vcpkg_installed\x64-windows\bin'
           foreach ($dll in 'Zydis.dll', 'lua.dll') {
             $src = Join-Path $vcpkg $dll
@@ -133,9 +139,21 @@ jobs:
           }
           Get-ChildItem $out -Filter *.dll | Select-Object -ExpandProperty Name
 
-      # Required gates: deterministic, no live game or hardware target needed.
+      # Required gates use test fixtures; no live game is needed.
       - name: Data / backend suite
-        run: .\build\RelWithDebInfo\hexforge_data_test.exe
+        env:
+          HX_DATA_TEST_QUIET: '1'
+        shell: pwsh
+        run: |
+          & .\build\RelWithDebInfo\hexforge_data_test.exe | ForEach-Object {
+            if ($_ -match '^\[FAIL\] ') {
+              $message = $_.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host "::error title=Data / backend assertion::$message"
+            } else {
+              Write-Host $_
+            }
+          }
+          exit $LASTEXITCODE
 
       - name: Patch admission suite
         run: .\build\RelWithDebInfo\hexforge_patch_admission_test.exe
