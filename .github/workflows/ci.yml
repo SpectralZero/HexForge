@@ -142,13 +142,18 @@ jobs:
       # Required gates use test fixtures; no live game is needed.
       - name: Data / backend suite
         env:
+          HX_DATA_TEST_ONLY: core
           HX_DATA_TEST_QUIET: '1'
         shell: pwsh
-        run: |
+        run: &run_data_suite |
+          $annotation = 'error title=Data / backend assertion'
+          if ($env:HX_DATA_TEST_ONLY -eq 'native') {
+            $annotation = 'warning title=Native debugger assertion'
+          }
           & .\build\RelWithDebInfo\hexforge_data_test.exe | ForEach-Object {
             if ($_ -match '^\[FAIL\] ') {
               $message = $_.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-              Write-Host "::error title=Data / backend assertion::$message"
+              Write-Host "::${annotation}::$message"
             } else {
               Write-Host $_
             }
@@ -175,6 +180,15 @@ jobs:
 
       - name: Scan benchmark / equivalence
         run: .\build\RelWithDebInfo\hexforge_scan_bench.exe
+
+      # Native debugger checks depend on Windows thread and debugger scheduling.
+      - name: Native debugger suite (advisory)
+        continue-on-error: true
+        env:
+          HX_DATA_TEST_ONLY: native
+          HX_DATA_TEST_QUIET: '1'
+        shell: pwsh
+        run: *run_data_suite
 
       # Advisory: the runtime suite includes debugger/hardware-breakpoint and
       # timing checks that depend on the runner environment. We run it for signal

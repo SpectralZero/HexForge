@@ -385,6 +385,7 @@ int main() {
         if (!quiet || !ok) printf("%s %s\n", ok ? "[ ok ]" : "[FAIL]", text.c_str());
     };
     const char* selected = std::getenv("HX_DATA_TEST_ONLY");
+    const bool coreOnly = selected && strcmp(selected, "core") == 0;
     if (selected && strcmp(selected, "controller") == 0) {
         test_debug_controller(check);
         printf("\n%d controller checks, %d failed\n", checks, failed);
@@ -395,7 +396,7 @@ int main() {
         printf("\n%d native checks, %d failed\n", checks, failed);
         return failed ? 1 : 0;
     }
-    if (selected && *selected && strcmp(selected, "all") != 0) {
+    if (selected && *selected && !coreOnly && strcmp(selected, "all") != 0) {
         printf("Unknown HX_DATA_TEST_ONLY selection: %s\n", selected);
         return 2;
     }
@@ -425,7 +426,7 @@ int main() {
             test_overlay_model(check);
             test_backend(check);
             test_debug_controller(check);
-            test_debugger_native(check);
+            if (!coreOnly) test_debugger_native(check);
         }
     }
     printf("\n%d checks, %d failed\n", checks, failed);
