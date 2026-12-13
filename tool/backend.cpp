@@ -1,5 +1,6 @@
 // backend.cpp — Win32 implementation of the Hexforge native tool backend.
 #include "backend.hpp"
+#include "umf/umf_ptrmath.h"
 
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -3421,33 +3422,39 @@ std::vector<PtrChain> Target::pointer_scan(uintptr_t target, int max_level,
     return chains;
 }
 
+namespace {
+/* Single source of truth for the target's pointer width (0 = unknown/failure). */
+size_t detect_pointer_width(const TargetState& s) {
+    BOOL wow64 = FALSE;
+    if (!s.ops->is_wow64 || !s.ops->is_wow64(s.ops->context.get(), s.handle, &wow64)) return 0;
+    return wow64 ? 4 : 8;
+}
+
+/* Case-insensitive module lookup over an already-enumerated snapshot. */
+const ModuleEntry* find_module_by_name(const std::vector<ModuleEntry>& modules,
+                                       const std::wstring& name) {
+    for (const auto& m : modules)
+        if (_wcsicmp(m.name.c_str(), name.c_str()) == 0) return &m;
+    return nullptr;
+}
+} // namespace
+
 uintptr_t Target::resolve_chain(const PtrChain& c) const {
     auto s = session_lease();
     if (!s || c.module.empty() || c.offsets.empty() || c.offsets.size() > 16) return 0;
-    BOOL wow64 = FALSE;
-    if (!s->ops->is_wow64(s->ops->context.get(), s->handle, &wow64)) return 0;
-    const size_t width = wow64 ? 4 : 8;
-    uintptr_t base = 0;
-    for (const auto& m : modules_unlocked(*s)) {
-        if (_wcsicmp(m.name.c_str(), c.module.c_str()) != 0) continue;
-        if (m.size < width || c.module_offset > m.size - width) return 0;
-        base = m.base;
-        break;
-    }
-    if (!base) return 0;
-    if (c.module_offset > UINTPTR_MAX - base) return 0;
-    uintptr_t cursor = base + c.module_offset;
+    const size_t width = detect_pointer_width(*s);
+    if (!width) return 0;
+    const std::vector<ModuleEntry> modules = modules_unlocked(*s);
+    const ModuleEntry* module = find_module_by_name(modules, c.module);
+    if (!module || module->size < width || c.module_offset > module->size - width) return 0;
+    if (c.module_offset > UINTPTR_MAX - module->base) return 0;
+    uintptr_t cursor = module->base + c.module_offset;
     for (int64_t off : c.offsets) {
         uint64_t p = 0;
-        if (!read_unlocked(*s, cursor, &p, width) || !p || p > UINTPTR_MAX) return 0;
-        uint64_t magnitude = off < 0 ? 0ull - (uint64_t)off : (uint64_t)off;
-        if (off < 0) {
-            if (magnitude >= p) return 0;
-            cursor = (uintptr_t)(p - magnitude);
-        } else {
-            if (magnitude > UINTPTR_MAX - p) return 0;
-            cursor = (uintptr_t)(p + magnitude);
-        }
+        if (!read_unlocked(*s, cursor, &p, width) || !p) return 0;
+        uintptr_t next = 0;
+        if (!umf_ptr_add_signed((uintptr_t)p, off, &next) || !next) return 0;
+        cursor = next;
     }
     uint8_t probe;
     return read_unlocked(*s, cursor, &probe, 1) ? cursor : 0;
@@ -3486,13 +3493,12 @@ RevalidateReport Target::revalidate_chains(const std::vector<PtrChain>& chains, 
     report.pid = s->pid;
     report.sessionID = s->recoveryID;
 
-    BOOL wow64 = FALSE;
-    if (!s->ops->is_wow64 || !s->ops->is_wow64(s->ops->context.get(), s->handle, &wow64)) {
+    const size_t width = detect_pointer_width(*s);
+    if (!width) {
         report.reason = RevalidateReason::Error;
         report.error = "could not determine the target pointer width";
         return report;
     }
-    const size_t width = wow64 ? 4 : 8;
 
     // One module snapshot for the whole job: resolving each chain separately
     // would re-enumerate every module per chain.
@@ -3518,25 +3524,18 @@ RevalidateReport Target::revalidate_chains(const std::vector<PtrChain>& chains, 
         uintptr_t value = 0;
         if (!c.module.empty() && !c.offsets.empty() && c.offsets.size() <= 16) {
             uintptr_t base = 0;
-            for (const auto& m : modules) {
-                if (_wcsicmp(m.name.c_str(), c.module.c_str()) != 0) continue;
-                if (m.size >= width && c.module_offset <= m.size - width) base = m.base;
-                break;
-            }
+            if (const ModuleEntry* module = find_module_by_name(modules, c.module))
+                if (module->size >= width && c.module_offset <= module->size - width)
+                    base = module->base;
             if (base && c.module_offset <= UINTPTR_MAX - base) {
                 uintptr_t cursor = base + c.module_offset;
                 bool ok = true;
                 for (int64_t off : c.offsets) {
                     uint64_t pointer = 0;
-                    if (!read_unlocked(*s, cursor, &pointer, width) || !pointer || pointer > UINTPTR_MAX) { ok = false; break; }
-                    const uint64_t magnitude = off < 0 ? 0ull - static_cast<uint64_t>(off) : static_cast<uint64_t>(off);
-                    if (off < 0) {
-                        if (magnitude >= pointer) { ok = false; break; }
-                        cursor = static_cast<uintptr_t>(pointer - magnitude);
-                    } else {
-                        if (magnitude > UINTPTR_MAX - pointer) { ok = false; break; }
-                        cursor = static_cast<uintptr_t>(pointer + magnitude);
-                    }
+                    if (!read_unlocked(*s, cursor, &pointer, width) || !pointer) { ok = false; break; }
+                    uintptr_t next = 0;
+                    if (!umf_ptr_add_signed((uintptr_t)pointer, off, &next) || !next) { ok = false; break; }
+                    cursor = next;
                 }
                 if (ok) {
                     uint8_t probe = 0;

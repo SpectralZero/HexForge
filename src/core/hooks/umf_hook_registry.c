@@ -294,6 +294,55 @@ bool umf_register_hook(const char* dll, const char* func,
     return umf_register_hook_ex(dll, func, hook_func, priority, mod, NULL);
 }
 
+bool umf_unregister_hook_entry(void* target_addr, void* hook_func) {
+    if (!target_addr || !hook_func) return false;
+
+    UmfHookEntry*  removed = NULL;
+    bool           chain_empty = false;
+    UmfHookTarget* target = NULL;
+
+    /* Unlink under the registry + chain locks. Reads of the chain in the batch
+     * path copy every value they need (hook_func / relay_cell) under chain_lock;
+     * once unlinked the entry cannot be observed again, so it is safe to free
+     * after the locks drop. */
+    AcquireSRWLockExclusive(&g_registry_lock);
+    target = umf_hook_registry_find(target_addr);
+    if (target) {
+        AcquireSRWLockExclusive(&target->chain_lock);
+        UmfHookEntry** link = &target->chain_head;
+        while (*link && (*link)->hook_func != hook_func) link = &(*link)->next;
+        if (*link) {
+            removed = *link;
+            *link = removed->next;
+        }
+        chain_empty = (target->chain_head == NULL);
+        ReleaseSRWLockExclusive(&target->chain_lock);
+    }
+    ReleaseSRWLockExclusive(&g_registry_lock);
+
+    if (!removed) return false;
+    free(removed);
+
+    /* Queue exactly one adjustment for the target: pass through the new head if
+     * hooks remain, otherwise restore the original bytes. The caller decides
+     * when to run umf_apply_pending_batch(). Queueing after dropping the
+     * registry lock keeps the lock order (registry -> chain -> batch). */
+    if (target) {
+        if (chain_empty) umf_queue_hook_disable(target);
+        else             umf_queue_hook_enable(target);
+    }
+    return true;
+}
+
+bool umf_hook_target_installed(void* target_addr) {
+    bool installed = false;
+    AcquireSRWLockShared(&g_registry_lock);
+    UmfHookTarget* target = umf_hook_registry_find(target_addr);
+    installed = (target && target->trampoline != NULL);
+    ReleaseSRWLockShared(&g_registry_lock);
+    return installed;
+}
+
 int umf_hook_list(UmfHookInfo* out, int max) {
     if (!out || max <= 0) return 0;
 

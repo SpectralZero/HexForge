@@ -241,13 +241,15 @@ static void handle_request(const char* line) {    char id[64];
         /* Snapshot of each active Lua hook's most recent call (Hook Inspector).
          * Values are passed as decimal strings so a 64-bit argument survives JSON
          * without a floating-point round trip. */
-        int total = umf_lua_hook_active_count();
+        /* Ids are allocated slots and can become sparse after a hot-reload
+         * releases a hook, so scan the whole table; inspect() skips inactive
+         * slots. */
         char* res = (char*)malloc(UMF_IPC_MAX_RESP);
         if (!res) { send_error(id, -32603, "oom"); return; }
         size_t off = 0;
         off += snprintf(res + off, UMF_IPC_MAX_RESP - off, "[");
         bool first = true;
-        for (int i = 0; i < total && off < UMF_IPC_MAX_RESP - 512; i++) {
+        for (int i = 0; i < UMF_MAX_LUA_HOOKS && off < UMF_IPC_MAX_RESP - 512; i++) {
             UmfLuaHookHit hit;
             if (!umf_lua_hook_inspect(i, &hit)) continue;
             off += snprintf(res + off, UMF_IPC_MAX_RESP - off,

@@ -26,6 +26,20 @@ static uint64_t __declspec(noinline) lua_target_sum(uint64_t a, uint64_t b) {
     return r;
 }
 
+/* Target + small helper for the hot-reload teardown test (C1). */
+static volatile int g_reload_hits = 0;
+static void __declspec(noinline) lua_reload_target(void) { g_reload_hits++; }
+
+static void write_text_file(const char* path, const char* text) {
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(h, text, (DWORD)strlen(text), &w, NULL);
+        CloseHandle(h);
+    }
+}
+
 /* QPC delta (ms) across a fixed real Sleep, used to probe the clock hook. */
 static double measure_sleep_qpc_ms(long long freq) {
     LARGE_INTEGER a, b;
@@ -61,6 +75,10 @@ void run_lua_hook_tests(void) {
     if (!L) { umf_shutdown(); return; }
     umf_lua_setup_api(L, NULL);
 
+    /* ── M1: budgeted allocator math (fresh alloc ignores the type tag; grow is
+     * budget-checked; shrink never OOMs and cannot wrap the counter). ── */
+    CHECK(umf_lua_alloc_selftest(), "alloc: grow/shrink/free accounting invariants hold");
+
     CHECK(umf_lua_run_string(L,
           "local b,e = umf.assemble('mov eax, 1\\nret', 0x140001000)\n"
           "assert(b and #b == 6 and e == nil)\n"), "Lua assemble returns a complete valid byte string");
@@ -69,6 +87,20 @@ void run_lua_hook_tests(void) {
           "  local b,e = umf.assemble(s, 0x140001000)\n"
           "  assert(b == nil and type(e) == 'string' and #e > 0)\n"
           "end\n"), "Lua assemble refuses far branches and invalid memory/REX operands");
+
+    /* ── M3: a source line longer than the 512-byte line buffer is a hard error,
+     * not a silent truncation. ── */
+    {
+        char longline[700];
+        memset(longline, ' ', sizeof(longline) - 1);
+        longline[sizeof(longline) - 1] = '\0';
+        char script[860];
+        snprintf(script, sizeof(script),
+                 "local b,e = umf.assemble([==[%s]==], 0x140001000)\n"
+                 "assert(b == nil and type(e) == 'string' and e:find('exceeds') ~= nil)\n",
+                 longline);
+        CHECK(umf_lua_run_string(L, script), "assemble: an over-long source line is a hard error");
+    }
 
     /* Expose the C target to the script. */
     lua_pushlightuserdata(L, (void*)&lua_target_add);
@@ -331,11 +363,133 @@ void run_lua_hook_tests(void) {
             CHECK(RET == 0x1234567890ULL,
                   "detour stub: misaligned entry does not corrupt RCX (the crash case)");
             CHECK(g_detour_id == 0xC0DE, "detour stub: the callback gets its id");
+
+            /* ── red-zone preservation (H3) ──
+             * Enter the stub with a JMP (no return address pushed into the red
+             * zone), place a sentinel at [entry_rsp-0x40], set R11 to a
+             * distinctive value (the old stub saved R11 there), and prove the
+             * sentinel survives and is what the thunk returns. */
+            {
+                const uint64_t SENTINEL = 0x1234ABCDULL;
+                size_t r = 0;
+                /* sub rsp,0x200  -> E = R-0x200 */
+                thunk[r++] = 0x48; thunk[r++] = 0x81; thunk[r++] = 0xEC;
+                thunk[r++] = 0x00; thunk[r++] = 0x02; thunk[r++] = 0x00; thunk[r++] = 0x00;
+                /* mov qword [rsp-0x40], SENTINEL  (inside the red zone) */
+                thunk[r++] = 0x48; thunk[r++] = 0xC7; thunk[r++] = 0x44;
+                thunk[r++] = 0x24; thunk[r++] = 0xC0;
+                { uint32_t s = (uint32_t)SENTINEL; memcpy(thunk + r, &s, 4); r += 4; }
+                /* mov rax, back   (patched once `back` is known) */
+                thunk[r++] = 0x48; thunk[r++] = 0xB8;
+                const size_t backImm = r; memset(thunk + r, 0, 8); r += 8;
+                /* mov [rsp], rax  (return target for the fake trampoline's `ret`) */
+                thunk[r++] = 0x48; thunk[r++] = 0x89; thunk[r++] = 0x04; thunk[r++] = 0x24;
+                /* mov r11, 0xDEAD */
+                thunk[r++] = 0x49; thunk[r++] = 0xBB;
+                { uint64_t v = 0xDEADULL; memcpy(thunk + r, &v, 8); r += 8; }
+                /* mov rax, stub ; jmp rax */
+                thunk[r++] = 0x48; thunk[r++] = 0xB8;
+                { uint64_t a = (uint64_t)(uintptr_t)stub; memcpy(thunk + r, &a, 8); r += 8; }
+                thunk[r++] = 0xFF; thunk[r++] = 0xE0;
+                /* back: patched address must be exactly here. */
+                { uint64_t a = (uint64_t)(uintptr_t)(thunk + r); memcpy(thunk + backImm, &a, 8); }
+                /* mov rax, [rsp-0x48]  (== sentinel at E-0x40 after the ret popped [E]) */
+                thunk[r++] = 0x48; thunk[r++] = 0x8B; thunk[r++] = 0x44;
+                thunk[r++] = 0x24; thunk[r++] = 0xB8;
+                /* add rsp, 0x1F8  (E+8 -> R) ; ret */
+                thunk[r++] = 0x48; thunk[r++] = 0x81; thunk[r++] = 0xC4;
+                thunk[r++] = 0xF8; thunk[r++] = 0x01; thunk[r++] = 0x00; thunk[r++] = 0x00;
+                thunk[r++] = 0xC3;
+                FlushInstructionCache(GetCurrentProcess(), thunk, pg);
+
+                const uint64_t got = go(0x5566ULL);
+                char zmsg[160];
+                snprintf(zmsg, sizeof(zmsg),
+                         "detour stub: mid-function red zone is intact (got 0x%llX, want 0x%llX)",
+                         (unsigned long long)got, (unsigned long long)SENTINEL);
+                CHECK(got == SENTINEL, zmsg);
+            }
         }
         if (stub) VirtualFree(stub, 0, MEM_RELEASE);
         if (trap) VirtualFree(trap, 0, MEM_RELEASE);
         if (thunk) VirtualFree(thunk, 0, MEM_RELEASE);
     }
+
+    /* ── C1: a hot-reload must remove the old state's hooks, never leave them
+     * dangling. Install a hook from a *reloader-owned* sandbox, force a reload
+     * to a script with no hook, then prove the old hook is gone and the target
+     * (whose next call would dispatch into freed Lua if teardown failed) still
+     * runs its original. ── */
+    {
+        char tmp[MAX_PATH], path[MAX_PATH];
+        GetTempPathA(MAX_PATH, tmp);
+        snprintf(path, sizeof(path), "%sumf_hook_reload_test.lua", tmp);
+
+        char install[256];
+        snprintf(install, sizeof(install), "umf.hook(0x%llX, function() end)\n",
+                 (unsigned long long)(uintptr_t)&lua_reload_target);
+        write_text_file(path, install);
+
+        const int base_active = umf_lua_hook_active_count();
+        UmfLuaReloader* rr = umf_lua_reload_create(path, NULL);
+        CHECK(rr != NULL, "reload: create hook reloader");
+        if (rr) {
+            CHECK(umf_lua_reload_force(rr) == 1, "reload: script installs a hook");
+            CHECK(umf_lua_hook_active_count() == base_active + 1, "reload: hook is live");
+            CHECK(umf_hook_target_installed((void*)&lua_reload_target), "reload: target is patched");
+
+            int before = g_reload_hits;
+            lua_reload_target();
+            CHECK(g_reload_hits == before + 1, "reload: hooked target still runs its original");
+
+            write_text_file(path, "VALUE = 1\n");   /* reloads with no hook */
+            CHECK(umf_lua_reload_force(rr) == 1, "reload: no-hook script loads");
+            CHECK(umf_lua_hook_active_count() == base_active, "reload: old hook released");
+            CHECK(!umf_hook_target_installed((void*)&lua_reload_target), "reload: target restored");
+
+            before = g_reload_hits;
+            lua_reload_target();   /* UAF if the hook still pointed at the freed state */
+            CHECK(g_reload_hits == before + 1, "reload: next call after teardown is clean");
+            umf_lua_reload_destroy(rr);
+        }
+        DeleteFileA(path);
+    }
+
+    /* ── M1: aggressive grow/shrink of tables and strings under the 64MB budget
+     * must never falsely OOM and never wrap the accounting counter. ── */
+    {
+        lua_State* M = umf_lua_create_sandbox();
+        CHECK(M != NULL, "alloc: create stress sandbox");
+        if (M) {
+            const size_t limit = 64u * 1024u * 1024u;
+            const size_t base = umf_lua_memory_used(M);
+            bool ok = true;
+            for (int rep = 0; rep < 5 && ok; ++rep) {
+                if (!umf_lua_run_string(M,
+                        "local t = {}\n"
+                        "for i = 1, 80000 do t[i] = i end\n"      /* grow the array part */
+                        "for i = 80000, 1, -1 do t[i] = nil end\n"
+                        "t = nil\n"
+                        "local s = ''\n"
+                        "for i = 1, 1200 do s = s .. i end\n"      /* grow the string heap */
+                        "s = nil\n"
+                        "collectgarbage('collect')\n")) { ok = false; break; }
+                const size_t used = umf_lua_memory_used(M);
+                if (used > limit || used > (size_t)(SIZE_MAX / 2)) { ok = false; break; }
+            }
+            CHECK(ok, "alloc: repeated grow/shrink never OOMs or wraps the counter");
+            CHECK(umf_lua_memory_used(M) <= limit, "alloc: accounted memory stays within the 64MB budget");
+            CHECK(umf_lua_memory_used(M) <= base + (16u * 1024u * 1024u),
+                  "alloc: accounting returns near baseline after GC");
+            umf_lua_destroy_sandbox(M);
+        }
+    }
+
+    /* ── detach_state releases every hook the sandbox still owns. ── */
+    umf_lua_hook_detach_state(L);
+    CHECK(umf_lua_hook_active_count() == 0, "detach_state releases every hook of the state");
+    CHECK(!umf_hook_target_installed(taddr), "detach_state restores the target");
+    CHECK((int)call(2, 3) == 5, "target usable after detach_state");
 
     umf_lua_destroy_sandbox(L);
     umf_shutdown();

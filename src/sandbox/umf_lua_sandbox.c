@@ -129,22 +129,76 @@ static void* lua_budget_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
     UmfLuaAllocState* state = (UmfLuaAllocState*)ud;
 
     if (nsize == 0) {
-        /* Free */
-        state->current -= osize;
+        /* Free: subtract the block's real size, clamped so a stray/oversized
+         * osize can never wrap the counter below zero. A NULL block debits
+         * nothing (Lua may pass a type tag in osize there). */
+        if (ptr) state->current = (osize <= state->current) ? state->current - osize : 0;
         free(ptr);
         return NULL;
     }
 
-    size_t delta = nsize - osize;
-    if (state->current + delta > state->limit) {
-        return NULL;  /* Allocation refused — triggers Lua memory error */
+    /* When `ptr` is NULL this is a fresh allocation and Lua passes the object's
+     * type tag in `osize`, not a byte count — ignore it. Otherwise `osize` is the
+     * real size of the existing block. */
+    const size_t base = ptr ? osize : 0;
+
+    if (nsize > base) {
+        const size_t delta = nsize - base;
+        if (state->current > state->limit || delta > state->limit - state->current)
+            return NULL;                 /* would exceed the budget */
+        void* new_ptr = realloc(ptr, nsize);
+        if (new_ptr) state->current += delta;
+        return new_ptr;
     }
 
+    /* Shrink (or same size): never an out-of-memory. Reallocate first, then
+     * subtract the released bytes — the old `nsize - osize` underflowed on a
+     * shrink and either misfired the OOM check or wrapped the counter. */
+    const size_t freed = base - nsize;
     void* new_ptr = realloc(ptr, nsize);
-    if (new_ptr) {
-        state->current += delta;
-    }
+    if (new_ptr) state->current = (freed <= state->current) ? state->current - freed : 0;
     return new_ptr;
+}
+
+size_t umf_lua_memory_used(struct lua_State* L) {
+    if (!L) return 0;
+    void* ud = NULL;
+    lua_getallocf(L, &ud);
+    return ud ? ((UmfLuaAllocState*)ud)->current : 0;
+}
+
+bool umf_lua_alloc_selftest(void) {
+    UmfLuaAllocState st;
+    memset(&st, 0, sizeof(st));
+    st.limit = UMF_LUA_MEMORY_LIMIT;
+    bool ok = true;
+
+    /* Fresh allocation: osize is a type tag and must be ignored. */
+    void* p = lua_budget_alloc(&st, NULL, (size_t)LUA_TSTRING, 1024);
+    ok = ok && p && st.current == 1024;
+
+    /* Grow. */
+    void* q = lua_budget_alloc(&st, p, 1024, 4096);
+    ok = ok && q && st.current == 4096;
+
+    /* Shrink (nsize < osize): must succeed, not OOM, and reduce accounting. */
+    void* r = lua_budget_alloc(&st, q, 4096, 16);
+    ok = ok && r && st.current == 16;
+
+    /* Free. */
+    (void)lua_budget_alloc(&st, r, 16, 0);
+    ok = ok && st.current == 0;
+
+    /* An over-budget grow is refused and leaves the counter untouched. */
+    void* big = lua_budget_alloc(&st, NULL, 0, UMF_LUA_MEMORY_LIMIT + 1);
+    ok = ok && !big && st.current == 0;
+
+    /* Free at zero accounting never underflows. */
+    void* s = lua_budget_alloc(&st, NULL, 0, 64);
+    ok = ok && s && st.current == 64;
+    (void)lua_budget_alloc(&st, s, 64, 0);
+    ok = ok && st.current == 0;
+    return ok;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -206,6 +260,11 @@ lua_State* umf_lua_create_sandbox(void) {
 
 void umf_lua_destroy_sandbox(lua_State* L) {
     if (!L) return;
+
+    /* Belt-and-suspenders: never free a state that still owns live hooks. This
+     * is a no-op when the state has none, so it is safe on every destroy path
+     * (reload, mod unload, tests) even if a caller forgot to detach first. */
+    umf_lua_hook_detach_state(L);
 
     /* Retrieve and free the allocator state */
     void* ud = NULL;

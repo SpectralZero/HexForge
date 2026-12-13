@@ -14,6 +14,7 @@
 #include "patch_admission.hpp"
 #include "code_effects.hpp"
 #include "umf/umf_asm.h"
+#include "umf/umf_ptrmath.h"
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
@@ -366,9 +367,15 @@ bool fold_arith(const std::string& line, std::string& out, std::string& err) {
         Env numeric;
         Integer v;
         if (!resolve_expr(numeric, t, v, err, false, true)) {
-            // A space-separated data list is not one expression. Let the
-            // encoder validate every token; do not lose `DQ 0x10 + 1` support.
-            if (data) { err.clear(); continue; }
+            // A space-separated data list ("db 1 2 3") is not one expression; the
+            // encoder validates each token, so pass it through. But a genuine
+            // arithmetic overflow/underflow in a data expression is a hard error:
+            // the old code cleared every data error and silently handed the
+            // overflowing text to the encoder.
+            const bool arithmetic_overflow =
+                err.find(" overflow in expression") != std::string::npos ||
+                err.find("underflow") != std::string::npos;
+            if (data && !arithmetic_overflow) { err.clear(); continue; }
             return false;
         }
         o = std::string(v.negative ? "-0x" : "0x") + hexs(v.magnitude);
@@ -1085,11 +1092,7 @@ bool relative_target(uintptr_t instruction, size_t length, const uint8_t* displa
     int32_t offset = 0;
     std::memcpy(&offset, displacement, sizeof(offset));
     if (instruction > UINTPTR_MAX - length) return false;
-    const uintptr_t after = instruction + length;
-    const uint64_t magnitude = offset < 0 ? uint64_t(0) - (uint64_t)(int64_t)offset : (uint64_t)offset;
-    if (offset < 0) { if (magnitude > after) return false; target = after - magnitude; }
-    else { if (magnitude > UINTPTR_MAX - after) return false; target = after + magnitude; }
-    return true;
+    return add_signed(instruction + length, (int64_t)offset, target);
 }
 
 bool verify_leaf_cave(const ScriptPreparedCave& cave, uintptr_t returnAddress, std::string& error) {
@@ -1440,7 +1443,17 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             }
             if (phase == 0) {
                 // Resolve only: no target memory is touched until ownership passes.
-                uint64_t placeholder = placeholderBase + 0x10000000ull + static_cast<uint64_t>(pendingCaves.size()) * page;
+                // Placeholder addresses only order the layout pass (replaced with
+                // real allocations in phase 1). Guard the addition so a hostile or
+                // huge origin cannot wrap the layout cursor.
+                const uint64_t caveSpan =
+                    static_cast<uint64_t>(pendingCaves.size()) * static_cast<uint64_t>(page);
+                const uint64_t head = 0x10000000ull + caveSpan;   /* small; cannot overflow */
+                if (placeholderBase > UINT64_MAX - head) {
+                    res.error = "cave placeholder address overflows";
+                    res.line = L.no; fail_cleanup(); return false;
+                }
+                uint64_t placeholder = placeholderBase + head;
                 pendingCaves.push_back({key, size, span, nearAddr.magnitude, L.no});
                 env.sym[key] = {placeholder};
                 act.notes.push_back("alloc " + a[0] + " (" + std::to_string(size) + " bytes)");

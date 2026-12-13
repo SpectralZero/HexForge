@@ -489,10 +489,26 @@ UMF_API void umf_queue_hook_enable(UmfHookTarget* target);
 UMF_API void umf_queue_hook_disable(UmfHookTarget* target);
 UMF_API bool umf_apply_pending_batch(void);
 
+/* Remove ONE hook entry from a target's chain, matched by the `hook_func`
+ * pointer that was registered (for a Lua hook, its dispatch stub). The entry is
+ * unlinked and freed; if the chain still has entries the target is re-pointed at
+ * the new head, otherwise the target's original bytes are restored. The caller
+ * drives timing with umf_apply_pending_batch(). Returns true if an entry was
+ * removed. Used by the Lua hot-reload teardown so a reloaded script never leaves
+ * a chain entry pointing at a freed stub page. */
+UMF_API bool umf_unregister_hook_entry(void* target_addr, void* hook_func);
+
+/* True while the target still has an installed trampoline (dispatches through
+ * the hook chain). Read under the registry lock so a caller can tell whether an
+ * unhook actually restored the original bytes before reusing/freeing a stub. */
+UMF_API bool umf_hook_target_installed(void* target_addr);
+
 /* ── Lua hook inspection (Studio Hook Inspector) ──
  * Each Lua `umf.hook(target, fn)` slot records the arguments and result of its
  * most recent call. These read a snapshot for one slot; the fields are plain
  * integers written by the game thread, so a read never blocks the target. */
+#define UMF_MAX_LUA_HOOKS 32
+
 typedef struct {
     int      id;
     uintptr_t target;
@@ -503,9 +519,12 @@ typedef struct {
     long long lastResult;    /* value the callback returned on the last call   */
 } UmfLuaHookHit;
 
-/* Fills `out` for an active Lua hook slot. Returns false for an inactive slot. */
+/* Fills `out` for an active Lua hook slot. Returns false for an inactive slot.
+ * Iterate ids 0..UMF_MAX_LUA_HOOKS-1: ids are allocated slots and may become
+ * sparse after a hook is released (hot-reload), so the *active* count is not a
+ * contiguous id bound. */
 UMF_API bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out);
-/* Number of Lua hook slots ever created this session (ids are 0..count-1). */
+/* Number of currently ACTIVE Lua hook slots (0 after every hook is released). */
 UMF_API int  umf_lua_hook_active_count(void);
 
 /* ════════════════════════════════════════════════════════════════
@@ -1195,6 +1214,12 @@ struct lua_State;
 
 UMF_API struct lua_State* umf_lua_create_sandbox(void);
 UMF_API void              umf_lua_destroy_sandbox(struct lua_State* L);
+/* Bytes currently accounted to the sandbox's budgeted allocator. */
+UMF_API size_t            umf_lua_memory_used(struct lua_State* L);
+/* Test-support: exercises the budgeted allocator's grow/shrink/free math
+ * directly (fresh alloc ignores the type-tag osize; shrink never OOMs; the
+ * counter cannot wrap). Returns true if every invariant held. */
+UMF_API bool              umf_lua_alloc_selftest(void);
 UMF_API int               umf_lua_sandboxed_pcall(struct lua_State* L,
                                                    int nargs, int nresults,
                                                    int errfunc);
@@ -1216,10 +1241,12 @@ UMF_API bool umf_lua_run_string(struct lua_State* L, const char* chunk);
 UMF_API const char* umf_lua_last_error(void);
 
 /* Generate the x64 dispatch stub for a Lua hook. `mode` 0 = detour (replay the
- * original via the trampoline), 1 = force return. The caller places the 8-byte
+ * original via the trampoline), 1 = force return. `tag` is the opaque dispatch
+ * token the C dispatcher receives (the Lua hook passes low byte = slot id,
+ * higher bits = allocation generation). The caller places the 8-byte
  * relay cell at code + UMF_LUA_RELAY_OFF (0x400) and fills it with the trampoline
  * before the target is patched. Exposed for the stub unit test. */
-UMF_API size_t umf_lua_write_stub(uint8_t* code, uint64_t id, void* dispatch, int mode);
+UMF_API size_t umf_lua_write_stub(uint8_t* code, uint64_t tag, void* dispatch, int mode);
 
 /* Persistent sandbox for interactive eval (Runtime tab / IPC evalLua). Lazily
  * created and kept alive so hooks installed from a script keep working after
@@ -1239,6 +1266,22 @@ UMF_API bool umf_lua_exec_try_lock(void);
  * register a frame callback, so a destroyed mod state can never be ticked. */
 UMF_API void umf_lua_frame_tick(void);
 
+/* Release every Lua hook owned by `L` before its lua_State is destroyed.
+ *
+ * A hook installed by `umf.hook` stores the calling lua_State and stays in the
+ * global hook engine until removed. Hot-reload destroys the old sandbox, so
+ * without this teardown the next hit would dispatch into freed Lua memory (a
+ * use-after-free). This marks each owned hook inactive (so a game thread that is
+ * already past the entry check re-reads `active` and returns without touching
+ * `L`), clears its registry callback, removes its chain entry, restores the
+ * target or re-points the chain, and releases the dispatch-stub slot once the
+ * target no longer dispatches through it. New hooks are then allocated fresh
+ * from reclaimed ids. Call it while `L` is still alive, before
+ * umf_lua_destroy_sandbox. Safe to call on a state that owns no hooks. */
+UMF_API void umf_lua_hook_detach_state(struct lua_State* L);
+/* Alias describing the same operation from the caller's point of view. */
+UMF_API void umf_lua_release_hooks(struct lua_State* L);
+
 /* ════════════════════════════════════════════════════════════════
  * §LUARELOAD — Lua script hot-reload
  *
@@ -1248,9 +1291,10 @@ UMF_API void umf_lua_frame_tick(void);
  * sandbox live and records the error, so a bad save never takes the mod down.
  * Change detection is edge-triggered on last-write time and size.
  *
- * Note: reloading swaps the Lua state only; hooks a script installed live in
- * the global registry, so a mod that re-installs hooks on reload should tear
- * its old hooks down first (the mod manager's job, not this watcher's).
+ * Note: reloading swaps the Lua state. Before the old state is destroyed the
+ * watcher calls umf_lua_hook_detach_state(), so hooks the script installed are
+ * removed completely (chain entry, registry callback and stub slot) instead of
+ * being left dangling. The new script re-registers its hooks from scratch.
  * ════════════════════════════════════════════════════════════════ */
 
 typedef struct UmfLuaReloader UmfLuaReloader;

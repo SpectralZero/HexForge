@@ -16,22 +16,25 @@
 
 #include "umf/umf.h"
 #include "umf/umf_asm.h"
+#include "umf/umf_ptrmath.h"
 
 #include <lua.h>
 #include <lualib.h>
 #include <lauxlib.h>
 #include <string.h>
 
-#define UMF_MAX_LUA_HOOKS 32
+/* UMF_MAX_LUA_HOOKS lives in umf.h so the IPC inspector can bound its scan. */
 
 typedef struct {
     int          id;
-    lua_State*   L;
+    lua_State* volatile L;     /* atomic pointer; NULL once the state is torn down */
     void*        original;     /* trampoline (call original)       */
     void*        target;       /* hooked address                   */
     uint8_t*     stub;         /* dispatch stub code               */
     UmfTrampolineSlot* stub_slot;
-    bool         active;
+    volatile LONG active;      /* atomic flag; 1 = dispatch may run the callback */
+    volatile LONG64 generation;/* per-allocation token baked into the stub's id, so a
+                                * dispatch from a released/reused slot is rejected */
     int          mode;         /* 0 = detour (run callback then original), 1 = force return */
     /* Observability for the Studio Hook Inspector. Written in the dispatcher on
      * the game thread, read over IPC on the pipe thread; every field is a plain
@@ -45,9 +48,30 @@ typedef struct {
 } LuaHook;
 
 static LuaHook   g_lua_hooks[UMF_MAX_LUA_HOOKS];
-static int       g_lua_hook_count = 0;
+static int       g_lua_hook_count = 0;      /* high-water id count (ids 0..count-1) */
+static int       g_lua_free_ids[UMF_MAX_LUA_HOOKS];
+static int       g_lua_free_count = 0;      /* ids safe to hand out again */
+static volatile LONG64 g_lua_generation = 0;/* monotonically increasing slot token */
 static SRWLOCK   g_lua_lock = SRWLOCK_INIT;
 static __declspec(thread) int t_current_hook = -1;
+
+/* ── Atomic field accessors ──
+ * A game thread runs the dispatcher (reads `active`/`L`) while the pipe/reload
+ * thread registers or tears down a hook. Every read/write goes through these so
+ * neither observes a torn or stale value: the release stores that publish a hook
+ * and that clear L are paired with acquire reads here. */
+static LONG lh_active(LuaHook* h) {
+    return InterlockedCompareExchange(&h->active, 0, 0);
+}
+static lua_State* lh_state(LuaHook* h) {
+    return (lua_State*)InterlockedCompareExchangePointer((PVOID volatile*)&h->L, NULL, NULL);
+}
+static void lh_set_active(LuaHook* h, LONG value) {
+    InterlockedExchange(&h->active, value);
+}
+static void lh_set_state(LuaHook* h, lua_State* L) {
+    InterlockedExchangePointer((PVOID volatile*)&h->L, (PVOID)L);
+}
 
 /* Per-frame callbacks registered by Lua `umf.on_frame(fn)`. Only the persistent
  * eval sandbox may register one, so a mod state that is later destroyed can
@@ -100,13 +124,44 @@ static void push_hooks_table(lua_State* L) {
     luaL_getsubtable(L, LUA_REGISTRYINDEX, UMF_LUA_HOOKS_TABLE);
 }
 
+/* Undo a hook slot whose installation failed before it was ever published (the
+ * stub never became a live chain target). Clearing the registry entry here is
+ * safe because the id cannot be dispatched until it is active, and the id may be
+ * handed out again immediately. */
+static void lua_hook_rollback(int id) {
+    if (id < 0 || id >= UMF_MAX_LUA_HOOKS) return;
+    LuaHook* h = &g_lua_hooks[id];
+    lua_State* L = lh_state(h);
+    if (h->stub_slot) {
+        umf_trampoline_pool_release(&g_trampoline_pool, h->stub_slot);
+        h->stub_slot = NULL;
+    }
+    h->stub = NULL;
+    if (L) {
+        push_hooks_table(L);
+        lua_pushnil(L);
+        lua_rawseti(L, -2, (lua_Integer)id + 1);
+        lua_pop(L, 1);
+    }
+    AcquireSRWLockExclusive(&g_lua_lock);
+    memset(h, 0, sizeof(*h));
+    if (g_lua_free_count < UMF_MAX_LUA_HOOKS) g_lua_free_ids[g_lua_free_count++] = id;
+    ReleaseSRWLockExclusive(&g_lua_lock);
+}
+
 /* ── C dispatcher invoked by the generated stub ──
  * `args` points at the stub's 8-qword block: [0..3] = RCX/RDX/R8/R9,
- * [4..7] = low 64 bits of XMM0..XMM3. */
-static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
-    if (id >= (uint64_t)UMF_MAX_LUA_HOOKS) return 0;
-    LuaHook* h = &g_lua_hooks[id];
-    if (!h->active || !h->L) return 0;
+ * [4..7] = low 64 bits of XMM0..XMM3. `tag` is the opaque slot token baked into
+ * the stub: low 8 bits = slot id, upper bits = the slot's allocation generation.
+ * A slot id can be reused after a hot-reload, so the generation lets a dispatch
+ * from a released stub (already in flight when the id was reused) be rejected
+ * instead of running the new owner's callback with stale arguments. */
+static uint64_t lua_dispatch(uint64_t* args, uint64_t tag) {
+    const unsigned slot = (unsigned)(tag & 0xFFu);
+    const uint64_t gen  = tag >> 8;
+    if (slot >= (unsigned)UMF_MAX_LUA_HOOKS) return 0;
+    LuaHook* h = &g_lua_hooks[slot];
+    if (!lh_active(h)) return 0;   /* acquire-load; torn/stale reads impossible */
 
     /* Record the call for the Hook Inspector before running the callback, so a
      * callback that errors still leaves evidence of the arguments it saw. */
@@ -118,9 +173,17 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
     }
 
     umf_lua_exec_lock();   // serialize with interactive eval / other hooks
-    lua_State* L = h->L;
+    /* Re-check under the exec lock. Teardown clears `active` and `L` while
+     * holding this same lock, so a hot-reload can never destroy the state between
+     * the first check above and the callback below. The generation check rejects
+     * a dispatch whose slot was concurrently released and reused. */
+    lua_State* L = lh_state(h);
+    if (!lh_active(h) || !L || (uint64_t)h->generation != gen) {
+        umf_lua_exec_unlock();
+        return 0;
+    }
     push_hooks_table(L);
-    lua_rawgeti(L, -1, (lua_Integer)id + 1);
+    lua_rawgeti(L, -1, (lua_Integer)slot + 1);
     lua_remove(L, -2);
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); umf_lua_exec_unlock(); return 0; }
 
@@ -128,14 +191,13 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
         lua_pushinteger(L, (lua_Integer)args[i]);
 
     int prev = t_current_hook;
-    t_current_hook = (int)id;
+    t_current_hook = (int)slot;
     int rc = umf_lua_sandboxed_pcall(L, 4, 1, 0);
     t_current_hook = prev;
 
     if (rc != LUA_OK) {
         const char* err = lua_tostring(L, -1);
-        UMF_ERROR("Lua hook %llu error: %s", (unsigned long long)id,
-                  err ? err : "?");
+        UMF_ERROR("Lua hook %u error: %s", slot, err ? err : "?");
         lua_pop(L, 1);
         umf_lua_exec_unlock();
         return 0;
@@ -152,7 +214,7 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t id) {
 bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out) {
     if (!out || id < 0 || id >= UMF_MAX_LUA_HOOKS) return false;
     LuaHook* h = &g_lua_hooks[id];
-    if (!h->active) return false;
+    if (!lh_active(h)) return false;
     out->id = id;
     out->target = (uintptr_t)h->target;
     out->hitCount = (long long)InterlockedCompareExchange(&h->hitCount, 0, 0);
@@ -165,12 +227,110 @@ bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out) {
     return true;
 }
 
-int umf_lua_hook_active_count(void) { return g_lua_hook_count; }
+int umf_lua_hook_active_count(void) {
+    int count = 0;
+    for (int i = 0; i < UMF_MAX_LUA_HOOKS; ++i)
+        if (lh_active(&g_lua_hooks[i])) ++count;
+    return count;
+}
+
+/* ── Tear down every hook owned by one lua_State ──
+ *
+ * Called on hot-reload just before the old sandbox is destroyed. Without it a
+ * hook keeps h->L pointing at freed Lua memory and the next game-thread hit is a
+ * use-after-free.
+ *
+ * Phase A unpublishes each owned hook while holding the Lua exec lock: setting
+ * active = 0 makes a dispatcher that is already past its entry check fail the
+ * post-lock recheck, and clearing L means it can never touch the state again.
+ * The exec lock guarantees no dispatcher is *inside* Lua on this state at that
+ * moment, so the callback entries can be cleared and the state is safe to
+ * destroy once this function returns.
+ *
+ * Phase B removes the chain entries and applies the batch once. Phase C releases
+ * each dispatch stub only when its target no longer dispatches through it (the
+ * original bytes were verified restored); otherwise the stub is left mapped and
+ * the id reserved, so a late in-flight hit still lands on valid code rather than
+ * a freed page. */
+void umf_lua_hook_detach_state(struct lua_State* state) {
+    if (!state) return;
+
+    int                ids[UMF_MAX_LUA_HOOKS];
+    void*              targets[UMF_MAX_LUA_HOOKS];
+    void*              stubs[UMF_MAX_LUA_HOOKS];
+    UmfTrampolineSlot* slots[UMF_MAX_LUA_HOOKS];
+    int count = 0;
+
+    umf_lua_exec_lock();
+
+    /* Phase A: unpublish every hook owned by `state` and capture what we need. */
+    AcquireSRWLockExclusive(&g_lua_lock);
+    for (int i = 0; i < UMF_MAX_LUA_HOOKS && count < UMF_MAX_LUA_HOOKS; ++i) {
+        LuaHook* h = &g_lua_hooks[i];
+        if (!lh_active(h) || lh_state(h) != state) continue;
+        lh_set_active(h, 0);
+        lh_set_state(h, NULL);
+        ids[count]     = i;
+        targets[count] = h->target;
+        stubs[count]   = (void*)h->stub;
+        slots[count]   = h->stub_slot;
+        ++count;
+    }
+    ReleaseSRWLockExclusive(&g_lua_lock);
+
+    /* Clear the callbacks from the still-live state (the exec lock excludes every
+     * other Lua user, so this is safe). */
+    for (int k = 0; k < count; ++k) {
+        push_hooks_table(state);
+        lua_pushnil(state);
+        lua_rawseti(state, -2, (lua_Integer)ids[k] + 1);
+        lua_pop(state, 1);
+    }
+
+    umf_lua_exec_unlock();
+
+    if (count == 0) return;
+
+    /* Phase B: remove each stub's chain entry, then apply once. */
+    for (int k = 0; k < count; ++k)
+        if (targets[k] && stubs[k]) umf_unregister_hook_entry(targets[k], stubs[k]);
+    umf_apply_pending_batch();
+
+    /* Phase C: reclaim ids and release unreachable stub slots. */
+    for (int k = 0; k < count; ++k) {
+        const bool restored = targets[k] ? !umf_hook_target_installed(targets[k]) : true;
+
+        AcquireSRWLockExclusive(&g_lua_lock);
+        LuaHook* h = &g_lua_hooks[ids[k]];
+        if (restored && slots[k]) {
+            umf_trampoline_pool_release(&g_trampoline_pool, slots[k]);
+            h->stub_slot = NULL;
+            h->stub = NULL;
+            if (g_lua_free_count < UMF_MAX_LUA_HOOKS)
+                g_lua_free_ids[g_lua_free_count++] = ids[k];
+        }
+        h->target = NULL;
+        h->original = NULL;
+        ReleaseSRWLockExclusive(&g_lua_lock);
+    }
+
+    /* Reclaim any PENDING_FREE slot whose owner has drained; the GC defers a slot
+     * that any thread is still executing. */
+    umf_trampoline_gc(&g_trampoline_pool);
+}
+
+void umf_lua_release_hooks(struct lua_State* state) {
+    umf_lua_hook_detach_state(state);
+}
+
 
 /* ── Generate the x64 dispatch stub ──
  *
  * The stub may be entered at a FUNCTION ENTRY (RSP%16==8 after the caller's
  * call) or at a MID-FUNCTION instruction (RSP%16 arbitrary). It therefore:
+ *   - reserves the 128-byte red zone below the entry RSP before touching the
+ *     stack, so a mid-function detour never clobbers the interrupted function's
+ *     live red-zone scratch (entry detours are unaffected),
  *   - saves every volatile integer register, XMM0..XMM5 and RFLAGS,
  *   - REALIGNS RSP to 16 before calling the C dispatcher (Lua/CRT use SSE and
  *     fault on a misaligned movaps), and
@@ -229,7 +389,13 @@ size_t umf_lua_write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode) {
         return o;
     }
 
-    /* ── detour mode ── */
+    /* ── detour mode ──
+     * Skip the 128-byte red zone FIRST. At a mid-function site the interrupted
+     * function may keep live scratch in [rsp-128, rsp) with no frame of its own;
+     * subtracting 0x80 before the first push keeps every save below that window,
+     * so the red zone is never overwritten. rbp anchors 0x80 lower and every
+     * rbp-relative offset below is therefore unchanged. */
+    E1(0x48); E1(0x81); E1(0xEC); E1(0x80); E1(0x00); E1(0x00); E1(0x00); /* sub rsp,0x80 */
     /* push rbp; mov rbp,rsp  (anchor; rbp preserved across the C dispatcher) */
     E1(0x55); E1(0x48); E1(0x89); E1(0xE5);
     /* save volatile GP registers and flags */
@@ -302,7 +468,8 @@ size_t umf_lua_write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode) {
     MOV_RBP_D32(0x8B, -0x08);
     /* rsp = entry value; restore rbp; register-free jump to the trampoline. */
     E1(0x48); E1(0x89); E1(0xEC);               /* mov rsp,rbp */
-    E1(0x5D);                                   /* pop rbp -> rsp = entry */
+    E1(0x5D);                                   /* pop rbp -> rsp = entry - 0x80 */
+    E1(0x48); E1(0x81); E1(0xC4); E1(0x80); E1(0x00); E1(0x00); E1(0x00); /* add rsp,0x80 -> entry */
     E1(0xFF); E1(0x25);                         /* jmp qword [rip+disp32] */
     { const size_t dispPos = o; uint32_t disp = (uint32_t)(UMF_LUA_RELAY_OFF - (dispPos + 4));
       memcpy(p + o, &disp, 4); o += 4; }
@@ -404,17 +571,33 @@ static int l_umf_hook(lua_State* L) {
                               "mode, or pass {allow_any=true} if you are certain", target);
     }
 
+    /* Allocate a slot id. Reuse a reclaimed id first so repeated hot-reloads do
+     * not exhaust the fixed table; otherwise take the next fresh id. */
+    LONG64 gen;
+    int id;
     AcquireSRWLockExclusive(&g_lua_lock);
-    if (g_lua_hook_count >= UMF_MAX_LUA_HOOKS) {
+    if (g_lua_free_count > 0) {
+        id = g_lua_free_ids[--g_lua_free_count];
+    } else if (g_lua_hook_count < UMF_MAX_LUA_HOOKS) {
+        id = g_lua_hook_count++;
+    } else {
         ReleaseSRWLockExclusive(&g_lua_lock);
         return luaL_error(L, "too many Lua hooks");
     }
-    int id = g_lua_hook_count++;
     LuaHook* h = &g_lua_hooks[id];
     memset(h, 0, sizeof(*h));
-    h->id = id; h->L = L; h->target = target; h->mode = mode;
-    h->active = true;
+    h->id = id;
+    gen = InterlockedIncrement64(&g_lua_generation);
+    h->generation = gen;
+    lh_set_state(h, L);       /* stored now; dispatch is still gated by active == 0 */
+    h->target = target;
+    h->mode = mode;
     ReleaseSRWLockExclusive(&g_lua_lock);
+
+    /* Opaque dispatch token baked into the stub: slot id in the low byte, the
+     * allocation generation above it. A stubbed-in dispatch from a reused slot
+     * carries the old generation and is rejected by lua_dispatch. */
+    const uint64_t tag = ((uint64_t)gen << 8) | (uint64_t)(unsigned)id;
 
     /* Persist the callback in the registry anchor table, keyed by id. */
     push_hooks_table(L);
@@ -425,27 +608,36 @@ static int l_umf_hook(lua_State* L) {
     /* Allocate + build the dispatch stub. A detour stub jumps to the trampoline
      * through a relay cell (p + UMF_LUA_RELAY_OFF), which the installer fills
      * before the target is patched, so the stub never needs the trampoline
-     * address at build time and never clobbers a register to reach it. */
+     * address at build time and never clobbers a register to reach it. Every
+     * failure below rolls the slot back: the id is reclaimed and the registry
+     * callback cleared, so a failed umf.hook() never consumes a slot. */
     h->stub_slot = umf_trampoline_pool_allocate_near(
         &g_trampoline_pool, target, UMF_TRAMPOLINE_SLOT_SIZE);
-    if (!h->stub_slot) return luaL_error(L, "umf.hook: no trampoline slot");
+    if (!h->stub_slot) { lua_hook_rollback(id); return luaL_error(L, "umf.hook: no trampoline slot"); }
 
     h->stub = h->stub_slot->code;
-    size_t stubLen = umf_lua_write_stub(h->stub, (uint64_t)id, (void*)&lua_dispatch, mode);
-    if (stubLen >= UMF_LUA_RELAY_OFF)
+    size_t stubLen = umf_lua_write_stub(h->stub, tag, (void*)&lua_dispatch, mode);
+    if (stubLen >= UMF_LUA_RELAY_OFF) {
+        lua_hook_rollback(id);
         return luaL_error(L, "umf.hook: stub overlaps its relay cell");
+    }
     void** relay_cell = (void**)(h->stub + UMF_LUA_RELAY_OFF);
     *relay_cell = NULL;   // filled by the installer before the target is patched
     h->stub_slot->used_size = stubLen;
-    if (!umf_trampoline_finalize(h->stub_slot, stubLen, false))
+    if (!umf_trampoline_finalize(h->stub_slot, stubLen, false)) {
+        lua_hook_rollback(id);
         return luaL_error(L, "umf.hook: finalize stub failed");
+    }
 
     if (!umf_register_hook_addr_relay(target, "lua_hook", (void*)h->stub,
                                       priority, mod, (void**)&h->original, relay_cell)) {
-        umf_trampoline_pool_release(&g_trampoline_pool, h->stub_slot);
-        h->stub_slot = NULL;
+        lua_hook_rollback(id);
         return luaL_error(L, "umf.hook: register failed");
     }
+    /* Publish only now. A reachable hook must have a live chain entry, a
+     * finalized stub and a stored callback; anything short of that rolled back
+     * above rather than leaving a phantom active slot. */
+    lh_set_active(h, 1);
     umf_apply_pending_batch();
 
     lua_pushinteger(L, id);
@@ -573,16 +765,7 @@ static int l_write_bytes(lua_State* L) {
  * link ends the chain with nil, so a bad chain can never crash the worker.
  * Offsets are signed, so a negative offset is a real backward travel. */
 static bool lua_offset(uintptr_t addr, lua_Integer off, uintptr_t* out) {
-    if (off >= 0) {
-        const uint64_t add = (uint64_t)off;
-        if (add > UINTPTR_MAX - addr) return false;
-        *out = addr + (uintptr_t)add;
-    } else {
-        const uint64_t mag = (uint64_t)0 - (uint64_t)(int64_t)off;
-        if (mag > addr) return false;
-        *out = addr - (uintptr_t)mag;
-    }
-    return true;
+    return umf_ptr_add_signed(addr, (int64_t)off, out);
 }
 
 static int l_read_ptr(lua_State* L) {
@@ -810,6 +993,15 @@ static int l_assemble(lua_State* L) {
         while (*p && *p != '\n' && k < sizeof(line) - 1) line[k++] = *p++;
         line[k] = 0;
         lineno++;
+        /* The copy stops one short of the buffer; if the next char is still part
+         * of the line (not a newline or the terminator) the source line exceeded
+         * the buffer. Refuse it instead of silently assembling a truncated line. */
+        if (*p && *p != '\n') {
+            lua_pushnil(L);
+            lua_pushfstring(L, "line %d: source line exceeds %d bytes", lineno,
+                            (int)sizeof(line) - 1);
+            return 2;
+        }
         err[0] = 0;
         size_t n = umf_asm_encode(line, rip + total, out + total,
                                   sizeof(out) - total, err, sizeof(err));
@@ -1307,20 +1499,29 @@ static __declspec(thread) char t_lua_error[512];
 const char* umf_lua_last_error(void) { return t_lua_error; }
 
 bool umf_lua_run_string(lua_State* L, const char* chunk) {
+    /* Serialize every entry point that runs Lua against game-thread callbacks.
+     * Without this, a REPL/reload chunk could interleave with a hook dispatcher
+     * on the same state and corrupt the shared Lua stack. The dispatcher,
+     * frame_tick and this function all hold the lock, so a background callback
+     * can never run while a chunk executes. */
+    umf_lua_exec_lock();
     t_lua_error[0] = '\0';
+
+    bool ok = false;
     if (luaL_loadstring(L, chunk) != LUA_OK) {
         const char* e = lua_tostring(L, -1);
         snprintf(t_lua_error, sizeof(t_lua_error), "%s", e ? e : "load error");
         UMF_ERROR("Lua load error: %s", t_lua_error);
         lua_pop(L, 1);
-        return false;
-    }
-    if (umf_lua_sandboxed_pcall(L, 0, 0, 0) != LUA_OK) {
+    } else if (umf_lua_sandboxed_pcall(L, 0, 0, 0) != LUA_OK) {
         const char* e = lua_tostring(L, -1);
         snprintf(t_lua_error, sizeof(t_lua_error), "%s", e ? e : "runtime error");
         UMF_ERROR("Lua runtime error: %s", t_lua_error);
         lua_pop(L, 1);
-        return false;
+    } else {
+        ok = true;
     }
-    return true;
+
+    umf_lua_exec_unlock();
+    return ok;
 }

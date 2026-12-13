@@ -75,7 +75,12 @@ UmfLuaReloader* umf_lua_reload_create(const char* script_path, UmfMod* owner) {
 
 void umf_lua_reload_destroy(UmfLuaReloader* r) {
     if (!r) return;
-    if (r->L) umf_lua_destroy_sandbox(r->L);
+    if (r->L) {
+        /* Remove every hook the script installed before its state is freed, so
+         * no game-thread dispatch can land in freed Lua memory. */
+        umf_lua_hook_detach_state(r->L);
+        umf_lua_destroy_sandbox(r->L);
+    }
     free(r);
 }
 
@@ -111,13 +116,22 @@ int umf_lua_reload_force(UmfLuaReloader* r) {
     stamp(r);   /* edge-trigger: record the stamp whether or not it ran */
 
     if (!ok) {
+        /* A chunk can install a hook and then fail later in the same run; tear
+         * those hooks down before the failed state is destroyed. */
+        umf_lua_hook_detach_state(nl);
         umf_lua_destroy_sandbox(nl);
         snprintf(r->err, sizeof(r->err),
                  "script '%s' failed to compile or run", r->path);
         return -1;
     }
 
-    if (r->L) umf_lua_destroy_sandbox(r->L);   /* retire the old one on success */
+    if (r->L) {
+        /* Retire the old hooks (chain entries, callbacks, stub slots) while the
+         * old state is still alive, then destroy it. The new script re-registers
+         * from scratch, so nothing can point at the freed state. */
+        umf_lua_hook_detach_state(r->L);
+        umf_lua_destroy_sandbox(r->L);
+    }
     r->L = nl;
     r->loaded = true;
     r->generation++;
