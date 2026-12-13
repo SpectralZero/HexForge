@@ -20,6 +20,8 @@
 #include "lua_text.hpp"
 #include "mod_packager.hpp"
 #include "brand.hpp"
+#include "app_state.hpp"
+#include "ui_tabs.hpp"
 #include "../tests/test_trainer.hpp"
 #include "../tests/test_backend.hpp"
 #include "../tests/test_debug_controller.hpp"
@@ -352,329 +354,25 @@ static bool struct_trainer_type(int type, int& out, std::string* error = nullptr
                               kFieldTypes[type].name);
 }
 
-struct StructField {
-    int offset = 0;
-    int type = 0;            // index into kFieldTypes
-    char name[48] = "";
-};
+void App::addlog(const std::string& s) {
+    time_t t = time(nullptr);
+    struct tm lt;
+    localtime_s(&lt, &t);
+    char ts[16];
+    snprintf(ts, sizeof(ts), "[%02d:%02d:%02d] ", lt.tm_hour, lt.tm_min, lt.tm_sec);
+    log.push_back(std::string(ts) + s);
+    log_line(s);
+    if (log.size() > 500) log.erase(log.begin(), log.begin() + (log.size() - 500));
+}
 
-struct App {
-    hx::Target target;
-    std::vector<hx::ProcEntry> procs;
-    char procFilter[128] = "";
-    uint32_t selectedPid = 0;
-    std::string selectedName;
-    std::string attachedName;   // exe name of the currently attached target
-
-    std::vector<hx::ModuleEntry> modules;
-    std::vector<hx::RegionEntry> regions;
-
-    int scanType = 2;        // int32
-    int scanCompare = 0;     // exact
-    int scanKind = 0;        // 0 value, 1 AOB pattern, 2 string
-    char scanValue[64] = "";
-    char setValue[64] = "";
-    char aobText[256] = "";
-    char strText[128] = "";
-    bool strUtf16 = false;
-    bool writableOnly = true;
-    std::string scanStatus = "no scan yet";
-    // Worker threads must not touch scanStatus (a std::string the UI reads every
-    // frame): that is a heap race that can abort the process. Workers publish the
-    // count here; the UI thread formats the status from it.
-    std::atomic<size_t> scanResultCount{0};
-    std::atomic<bool> scanResultCancelled{false};
-    std::atomic<bool> scanJustFinished{false};   // UI thread formats the status
-    bool hasScanned = false;
-
-    // live single-address write (poke) opened from a scanner result
-    uintptr_t editAddr = 0;
-    hx::ScanType editType = hx::ScanType::I32;
-    uint32_t editPid = 0;
-    char editBuf[64] = "";
-    bool wantEditPopup = false;
-
-    // background scan worker
-    std::thread scanThread;
-    std::atomic<bool> scanning{false};
-    std::atomic<bool> scanCancel{false};
-    std::atomic<float> scanProgress{0.0f};
-    size_t scanPage = 0;         // result paging (500 per page)
-
-    char hexAddr[32] = "";
-    uint8_t hexBuf[4096] = {};
-    uint8_t hexPrev[4096] = {};
-    bool hexRowOk[256] = {};     // readability per 16-byte row
-    bool hexHasPrev = false;
-    bool hexAuto = false;
-    bool hexValid = false;
-    int hexBytes = 512;          // bytes shown (multiple of 16)
-    int hexSel = -1;             // selected byte offset for editing
-    char hexEditByte[8] = "";
-    uintptr_t hexBase = 0;       // base address currently shown
-
-    // pointer scanner
-    char ptrAddr[32] = "";
-    int ptrLevels = 3;
-    int64_t ptrMaxOff = 0x1000;
-    std::vector<hx::PtrChain> ptrChains;
-    std::string ptrStatus = "no pointer scan yet";
-    // Background worker: a deep scan on a big game takes 30-60s, which used to
-    // freeze the whole window.
-    std::thread ptrThread;
-    std::atomic<bool> ptrScanning{false};
-    std::atomic<bool> ptrCancel{false};
-    std::atomic<float> ptrProgress{0.0f};
-    std::vector<hx::PtrChain> ptrPending;      // worker output, moved under ptrMtx
-    std::mutex ptrMtx;
-    std::atomic<bool> ptrDone{false};           // worker publication flag
-    int ptrMaxResults = 5000;
-    // Resolution is cached, not recomputed every frame: with thousands of chains
-    // that would be thousands of ReadProcessMemory calls per frame.
-    std::vector<uintptr_t> ptrResolved;
-    // Revalidation job: pinned session, cancellable, explicit outcome. Separate
-    // from the scan worker so a scan and a revalidation cannot both own the UI.
-    std::thread ptrRevalThread;
-    std::atomic<bool> ptrRevalidating{false};
-    std::atomic<bool> ptrRevalCancel{false};
-    std::atomic<float> ptrRevalProgress{0.0f};
-    std::mutex ptrRevalMtx;
-    std::vector<uintptr_t> ptrRevalPending;
-    hx::RevalidateReport ptrRevalReport;
-    std::atomic<bool> ptrRevalDone{false};
-    bool ptrOnlyWorking = false;
-    int ptrCheatType = 2;
-    uintptr_t ptrScanTarget = 0;
-
-    // disassembler
-    char disasmAddr[32] = "";
-    std::vector<std::string> disasmLines;
-    std::vector<std::pair<uintptr_t, int>> disasmMeta;   // (addr, length) per line
-    std::vector<uintptr_t> disasmTarget;                 // branch target per line (0 = none)
-    std::vector<std::string> disasmHistory;              // back-navigation stack
-    uintptr_t disasmLast = 0;                            // last address disassembled
-
-    // code patches (for revert)
-    struct Patch { uintptr_t addr; std::vector<uint8_t> orig; std::string desc;
-                   std::vector<uint32_t> boundaries; uintptr_t cave = 0; };
-    std::vector<Patch> patches;
-
-
-    // auto assembler (code caves)
-    // auto assembler (code caves). 64 KB: a real multi-hook script with pushad
-    // blocks and several caves outgrows a few KB quickly. Every use goes through
-    // sizeof(), so this is the only place the limit is defined.
-    char aaName[64] = "cheat 1";
-    char aaCode[65536] =
-        "// Auto Assembler - allocate a code cave and redirect game code into it.\n"
-        "// Fastest way in: Find Writes -> Disasm -> right-click -> \"Create code cave here\".\n"
-        "// That fills this box with a working script for the real instruction.\n"
-        "//\n"
-        "// Manual example (replace the module/offset and the original bytes):\n"
-        "//\n"
-        "// [ENABLE]\n"
-        "// alloc(newmem, 256, \"game.exe\"+1A2B3C)\n"
-        "// label(returnhere)\n"
-        "//\n"
-        "// newmem:\n"
-        "//   mov [rcx+14], 999        // your logic (offsets hex, values decimal)\n"
-        "//   db 29 41 40              // the original instruction\n"
-        "//   jmp returnhere\n"
-        "//\n"
-        "// \"game.exe\"+1A2B3C:\n"
-        "//   jmp newmem\n"
-        "//   nop                      // pad to the original length\n"
-        "//\n"
-        "// returnhere:\n"
-        "// [DISABLE]\n";
-    std::vector<hx::ActiveScript> aaActive;
-    std::string aaStatus = "no script run yet";
-    std::vector<std::string> aaNotes;
-    int aaErrLine = 0;
-    bool aaErr = false;
-
-    // Auto Asm runs its AOB/template work on this worker so a large module scan
-    // cannot freeze the UI. The UI polls aaDone and publishes the result.
-    std::thread aaThread;
-    std::atomic<bool> aaRunning{false};
-    std::atomic<bool> aaCancel{false};
-    std::atomic<float> aaProgress{0.0f};
-    std::mutex aaMtx;
-    std::atomic<bool> aaDone{false};
-    bool aaJobDry = false;
-    bool aaJobOk = false;
-    int aaJobLine = 0;
-    std::string aaJobError;
-    std::vector<std::string> aaJobNotes;
-    hx::ActiveScript aaJobScript;
-
-    // struct dissector
-    char structAddr[32] = "";
-    int structRows = 16;             // rows produced by Analyze
-    int structStep = 8;              // bytes per analyzed row (4 or 8)
-    std::vector<StructField> structFields;
-    std::vector<uintptr_t> structBack;   // follow-pointer history
-    std::string structClass;             // RTTI class name, when detectable
-    std::string structStatus;
-    int structEdit = -1;                 // field index being value-edited
-    uintptr_t structEditBase = 0;
-    uintptr_t structEditAddr = 0;
-    int structEditOffset = 0;
-    int structEditType = -1;
-    uint32_t structEditPid = 0;
-    char structEditBuf[128] = "";
-
-    // Trainer window layout editor (Phase F). Column count, button size, accent,
-    // and per-cheat order/visibility for the exported trainer UI.
-    hx::TrainerLayout layout;
-    int layoutCheat = 0;
-    bool layoutDirty = false;
-
-    // Replace-instruction editor (Disasm tab). Safe mode analyses flags/stack;
-    // advanced bypasses the analysis but still uses thread-stopped writes.
-    char replaceAddr[32] = "";
-    char replaceCode[512] = "";
-    bool replaceAdvanced = false;
-
-    // Module+RVA annotations (labels/comments). Persisted per target executable
-    // name so a layout of one game does not leak into another.
-    hx::XrefStore xrefs;
-    std::vector<std::wstring> xrefStale;   // modules whose recorded build differs
-    bool xrefLoaded = false;
-    bool xrefAutoLoad = false;   // attach happened; load on next Disasm frame
-    char xrefText[hx::XrefStore::kMaxText + 1] = "";
-
-
-    // modules: selected module + its exports
-    uintptr_t modSel = 0;
-    std::string modSelName;
-    std::vector<hx::Target::ExportEntry> modExports;
-    char modFilter[64] = "";
-
-    // find-what-writes
-    hx::DebugWatch watch;
-    char watchAddr[32] = "";
-    int watchSize = 4;
-    bool watchWrite = true;
-    // Find Writes is the only feature that arms a CPU hardware breakpoint (DR0)
-    // and therefore the only one exposed to the Windows debug-detach window
-    // (LLVM PR #115712). It is opt-in: the operator must acknowledge the
-    // documented failure mode before a watch can start.
-    bool watchRiskAck = false;
-    // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
-    bool autoTrackArmed = false;
-    // Game values (health, ammo) live in heap memory, not inside the main module.
-    // Scoping Auto-Track to the module made the first scan miss the value entirely,
-    // so a 'decreased' step dropped the candidate set to zero. Scan the whole
-    // process's writable memory by default, which is where the values are.
-    bool autoTrackMainModule = false;
-
-    // quick watch list (live, not exported)
-    std::vector<Cheat> watches;
-
-    // settings
-    int accent = 0;              // 0 violet, 1 teal, 2 amber, 3 crimson
-    bool settingsLoaded = false;
-    // Expert mode: the operator accepted the one-time risk acknowledgement, so
-    // newly created advanced features are pre-acknowledged instead of blocked.
-    bool expertMode = false;
-    bool expertPromptOpen = false;
-
-    // toast notifications
-    struct Toast { std::string text; double expire; };
-    std::vector<Toast> toasts;
-    void toast(const std::string& s) { toasts.push_back({s, (double)GetTickCount64() / 1000.0 + 3.0}); }
-
-    // runtime (injected engine over IPC)
-    hx::RuntimeClient rt;
-    char luaCode[4096] =
-        "local p = umf.resolve(\"kernel32.dll\", \"GetProcAddress\")\n"
-        "umf.log(\"GetProcAddress @ \" .. tostring(p))\n";
-    std::string rtOutput;
-    int luaSnippet = 0;
-    // Interactive Lua REPL: one-line prompt with history, and a running transcript.
-    char luaPrompt[1024] = "";
-    std::vector<std::string> luaHistory;
-    int luaHistoryIndex = -1;
-    std::string luaTranscript;
-    int luaErrorLine = 0;
-    // Async Lua: evalLua runs on a runtime worker, so a long scan never blocks
-    // this UI or trips the 5s RPC watchdog. Pending id 0 = idle.
-    uint64_t luaPending = 0;
-    uint64_t luaPendingStart = 0;
-    std::string luaPendingCode;
-    bool luaPendingRepl = false;
-    int luaPendingCheat = -1;   // >=0: the reply belongs to this Lua cheat's toggle
-    bool luaPendingEnable = false;
-    float rtLogHeight = 300.0f;   // resizable Runtime log-stream height
-    // Auto-run a saved script when the runtime connects. Persisted in the ini so
-    // a permanent cheat script runs on every injection without pasting it.
-    char luaScriptPath[MAX_PATH] = "";
-    bool luaRunOnConnect = false;
-    bool luaAutoRan = false;      // reset on disconnect, fires once per connection
-    // Mod packager inputs (Phase F).
-    char modManifestPath[MAX_PATH] = "";
-    char modEntryPath[MAX_PATH] = "";
-    char modOutPath[MAX_PATH] = "";
-    std::string modPackageStatus;
-    // Editable tree over the most recent .CT import (Phase F).
-    hx::CtImportResult ctLastImport;
-    hx::CtTreeEditor ctTree;
-    bool ctTreeBuilt = false;
-    char ctTreeRename[96] = "";
-    int ctTreeRenaming = -1;
-    // Hook inspector: last snapshot plus a slow poll so a busy hook does not cost
-    // an IPC round trip every frame.
-    std::string hookInspectJson;
-    double hookInspectAt = 0.0;
-    // In-game overlay: rows are pushed to the runtime, which draws them over the
-    // target; in-game toggles are polled back and applied here.
-    bool overlayArmed = false;
-    double overlayNextSync = 0.0;
-    std::unordered_set<uint32_t> runtimePids;
-
-    std::vector<Cheat> cheats;
-    std::string trainerTarget;       // loaded table identity, independent of the current attachment
-    char trainerFile[64] = "cheats.hexforge";
-    char trainerTitle[64] = "My Trainer";
-    char trainerGithub[160] = "https://github.com/SpectralZero/HexForge";
-    char trainerDiscord[160] = "";
-    char trainerAuthor[64] = "SpectralZero";
-    char trainerVersion[24] = "1.0";
-    char trainerImage[300] = "";   // path to a cover image (png/jpg) to embed
-    std::string exportStatus;
-    bool hotkeysDirty = false;
-    bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
-    const char* pendingTab = nullptr;   // request the tab bar to switch tabs
-
-    // trainer wizard (guided scanner)
-    int wizStep = 0;            // 0 pick, 1 first value, 2 narrow/finish
-    int wizType = 2;
-    char wizName[48] = "Value";
-    char wizValue[64] = "";
-
-    std::vector<std::string> log;
-    char logFilter[96] = "";
-
-    void addlog(const std::string& s) {
-        time_t t = time(nullptr);
-        struct tm lt;
-        localtime_s(&lt, &t);
-        char ts[16];
-        snprintf(ts, sizeof(ts), "[%02d:%02d:%02d] ", lt.tm_hour, lt.tm_min, lt.tm_sec);
-        log.push_back(std::string(ts) + s);
-        log_line(s);
-        if (log.size() > 500) log.erase(log.begin(), log.begin() + (log.size() - 500));
-    }
-    void refreshProcs() {
-        procs = hx::list_processes();
-        runtimePids.clear();
-        for (uint32_t p : hx::runtime_pids()) runtimePids.insert(p);
-        std::sort(procs.begin(), procs.end(), [](const hx::ProcEntry& a, const hx::ProcEntry& b) {
-            return lower(w2u(a.name)) < lower(w2u(b.name));
-        });
-    }
-};
+void App::refreshProcs() {
+    procs = hx::list_processes();
+    runtimePids.clear();
+    for (uint32_t p : hx::runtime_pids()) runtimePids.insert(p);
+    std::sort(procs.begin(), procs.end(), [](const hx::ProcEntry& a, const hx::ProcEntry& b) {
+        return lower(w2u(a.name)) < lower(w2u(b.name));
+    });
+}
 
 static void autotrack_step(App& app, int step);   // Auto-Track narrowing step
 
@@ -1723,58 +1421,6 @@ static void drawHex(App& app) {
         }
     } else {
         ImGui::TextDisabled("Enter an address and press Go (attach a target first). Tip: click a Scanner result to fill this. Find bytes/strings on the Scanner tab (AOB / Text).");
-    }
-    ImGui::EndChild();
-}
-
-static void drawMemoryMap(App& app) {
-    static bool writableOnly = false;
-    if (ImGui::Button("Refresh")) app.regions = app.target.regions();
-    ImGui::SameLine();
-    ImGui::Checkbox("writable only", &writableOnly);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%zu regions", app.regions.size());
-    ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "  exec");
-    ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "write");
-    ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.85f, 0.86f, 0.9f, 1), "read");
-    ImGui::SameLine();
-    ImGui::TextColored(ImVec4(1.0f, 0.33f, 0.33f, 1), "guard/none");
-    ImGui::BeginChild("regions", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("rgn", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-        ImGui::TableSetupColumn("Base");
-        ImGui::TableSetupColumn("Size");
-        ImGui::TableSetupColumn("Prot");
-        ImGui::TableSetupColumn("Type");
-        ImGui::TableHeadersRow();
-        for (const auto& r : app.regions) {
-            uint32_t b = r.protect & 0xFF;
-            bool guard = (r.protect & PAGE_GUARD) || b == PAGE_NOACCESS;
-            bool exec = b == PAGE_EXECUTE || b == PAGE_EXECUTE_READ ||
-                        b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY;
-            bool writ = b == PAGE_READWRITE || b == PAGE_WRITECOPY ||
-                        b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY;
-            if (writableOnly && !writ) continue;
-            ImVec4 col = guard ? ImVec4(1.0f, 0.33f, 0.33f, 1)
-                       : exec  ? ImVec4(0.3f, 0.66f, 1.0f, 1)
-                       : writ  ? ImVec4(0.24f, 0.86f, 0.52f, 1)
-                               : ImVec4(0.85f, 0.86f, 0.9f, 1);
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            char a[32];
-            snprintf(a, sizeof(a), "%016llX", (unsigned long long)r.base);
-            if (ImGui::Selectable(a, false, ImGuiSelectableFlags_SpanAllColumns))
-                { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)r.base); app.pendingTab = "Hex"; }
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%llu KB", (unsigned long long)(r.size / 1024));
-            ImGui::TableSetColumnIndex(2);
-            ImGui::TextColored(col, "%s", hx::protect_name(r.protect));
-            ImGui::TableSetColumnIndex(3);
-            ImGui::Text("%s", r.type == MEM_IMAGE ? "image" : r.type == MEM_MAPPED ? "mapped" : "private");
-        }
-        ImGui::EndTable();
     }
     ImGui::EndChild();
 }
@@ -6054,39 +5700,6 @@ static void drawTrainer(App& app) {
     }
 }
 
-static void drawHelp(App& app) {
-    (void)app;
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "What each tab does");
-    ImGui::Separator();
-    auto item = [](const char* name, const char* desc) {
-        ImGui::Bullet();
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f), "%s", name);
-        ImGui::SameLine();
-        ImGui::TextWrapped("- %s", desc);
-    };
-    ImGui::BeginChild("helpc", ImVec2(0, 0), true);
-    item("TARGETS (left)", "Pick a process (search by name or PID). Attach = read/write its memory. Inject runtime = load the engine for hooks/overlay (not needed for scanning). Green [runtime] = already injected.");
-    item("Wizard", "Start here. A guided 4-step flow: choose Health/Money/Ammo/Speed/Other, enter the in-target number, change it and say up/down/same, then click 'Make cheat' to drop it straight into the Trainer. No scanner knowledge needed.");
-    item("Scanner", "Find a value. Set type (int32 first; HP is often float; money often double), type the number, First Scan. Change it in-game, pick increased/decreased, Next Scan. Repeat to a few results. int32 and float scans use an AVX2 fast path when your CPU has it. Results are paged (500 per page) - use the page buttons to see them all. Right-click a result -> Add to Trainer / Watch / Hex / Disasm. 'First Scan (unknown)' when you don't know the number. Switch 'search' to AOB pattern (byte signature, survives updates) or Text string.");
-    item("Trainer", "Saved value, AOB NOP, cave-script and pointer-chain cheats. Pointer cheats re-resolve the path before each write; if the path is broken, writes pause rather than reuse an old address. Toggle mode flips Freeze; Set once writes on the hotkey. Locked/floor/cap freezes and F1-F12 hotkeys work in-game. Save/Load preserves paths in .hexforge, and Export Trainer embeds them in a shareable executable that waits for the game.");
-    item("Pointer Scan", "Search for module+offset paths to an address using the background scan, progress and Cancel. Save map, restart the game, Load map, then Revalidate. Green means the path currently reaches readable memory, not proof it is the right object; compare it to the value you found again. Choose a cheat type and click Add to Trainer to save a resolving path as a restart-tolerant value cheat.");
-    item("Find Writes", "Becomes the target's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly. KNOWN LIMITATION: this is the only feature that uses Windows hardware breakpoints; in the debug-detach window under heavy thread churn Windows can deliver a breakpoint exception after detach and terminate the target (STATUS_SINGLE_STEP). Documented Windows debug-API limitation (LLVM PR #115712, GDB windows-nat.c), not a HexForge defect; HexForge fails closed but the target can die. Measured 1/40 idle, 5/40 under contention. Opt-in only.");
-    item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch who writes, or 'Create code cave here' to build an Auto Asm script for that instruction.");
-    item("Auto Asm", "The pro feature: a Cheat-Engine-style auto assembler. It allocates a code cave in the target (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the target's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it through a stopped/debugger barrier with entry and cave readback; 'Disable' restores original bytes and retains published caves until target exit. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
-    item("Hex", "Raw bytes at an address. Pick a view size (256 B..4 KB), page with the arrows or mouse wheel. Tick 'Live' to re-read every frame - changed bytes flash red; the Data Inspector shows int/float/double. Click a byte to edit it. Unmapped rows show ??.");
-    item("Struct", "A ReClass-style object dissector. Enter a base address (from a Pointer Scan result or Hex) and click Analyze: it guesses the field layout (pointers, floats, ints) and reads the RTTI class name if the object has a vtable. Then NAME the fields you work out, change a field's Type, double-click a value to edit it live, and click Follow on a pointer to walk into the next object ('< Back' returns). Save layout / Load layout store the naming per class, so next session you load it onto any object of that type. Right-click a field for Add to Trainer / Watch who writes / Copy offset.");
-    item("Watch", "Pin addresses to see their values live and freeze them, without building a trainer. Right-click a Scanner result -> Add to Watch.");
-    item("Memory Map", "All memory regions of the target with protection (RW-, R-X...). Click a region to jump to it in Hex.");
-    item("Modules", "Loaded DLLs with base + size. Click a module to list its exported functions (filterable); each export has Disasm/Hex buttons - the fastest way to find a function to hook or patch.");
-    item("Runtime", "Only after Inject runtime: talk to the engine over its pipe - mitigations, hook/mod lists, and sandboxed Lua, with a live log. Lua has read/write/aob/nop/hook plus alloc/assemble/detour, so you can script reload-safe, all-weapon and code-cave cheats (see snippets).");
-    item("Log", "What the tool did. A full copy is also written to hexforge.log next to the exe. Crashes write hexforge-crash.dmp.");
-    ImGui::Separator();
-    ImGui::TextWrapped("Quick infinite-ammo recipe: Attach -> Scanner int32 = ammo -> shoot -> Next Scan decreased -> repeat to 1-3 results -> right-click -> Add to Trainer -> set Value + tick Freeze (or assign F1).");
-    ImGui::TextWrapped("Values changing too fast? That is normal - lots of memory (positions, timers, animation, RNG) updates every frame. Lock onto the steady one: use 'changed/unchanged' between actions, or open the address in Hex with Live on and watch which bytes stop moving when you act. Health is usually float; ammo/money usually int; big money sometimes double.");
-    ImGui::EndChild();
-}
-
 static void drawLog(App& app) {
     static bool autoscroll = true;
     if (ImGui::Button("Clear")) app.log.clear();
@@ -6539,11 +6152,11 @@ static void drawUI(App& app) {
         page("Auto Asm", tabFlags("Auto Asm"), drawAutoAsm);
         page("Hex", tabFlags("Hex"), drawHex);
         page("Struct", 0, drawStruct);
-        page("Memory Map", 0, drawMemoryMap);
+        page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, drawModules);
         page("Runtime", 0, drawRuntime);
         page("Settings", 0, drawSettings);
-        page("Help", 0, drawHelp);
+        page("Help", 0, draw_help_tab);
         page("Log", 0, drawLog);
         ImGui::EndTabBar();
     }

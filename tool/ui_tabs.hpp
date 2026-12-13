@@ -1,0 +1,11 @@
+// ui_tabs.hpp — tab renderers that have been extracted from app.cpp.
+//
+// Each renderer keeps the original body and takes the whole app state by
+// reference. app.cpp's drawUI() still owns the tab bar and dispatch; it just
+// calls these entry points instead of defining them.
+#pragma once
+
+struct App;
+
+void draw_help_tab(App& app);
+void draw_memorymap_tab(App& app);
