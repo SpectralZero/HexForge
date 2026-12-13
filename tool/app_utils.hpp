@@ -96,3 +96,4 @@ hx::XrefBuildStamp module_stamp(const hx::Target& target, const hx::ModuleEntry&
 void         xref_load(App& app);
 void         xref_save(App& app);
 void         save_settings(App& app);
+std::string  addr_to_module(App& app, uintptr_t a);
