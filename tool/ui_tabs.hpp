@@ -9,3 +9,6 @@ struct App;
 
 void draw_help_tab(App& app);
 void draw_memorymap_tab(App& app);
+void draw_modules_tab(App& app);
+void draw_watch_tab(App& app);
+void draw_log_tab(App& app);

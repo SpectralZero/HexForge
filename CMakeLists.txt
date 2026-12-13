@@ -203,8 +203,12 @@ endif()
 
 add_executable(hexforge_tool WIN32
     tool/app.cpp
+    tool/app_utils.cpp
     tool/ui_help.cpp
     tool/ui_memorymap.cpp
+    tool/ui_modules.cpp
+    tool/ui_watch.cpp
+    tool/ui_log.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
