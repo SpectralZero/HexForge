@@ -204,6 +204,7 @@ endif()
 add_executable(hexforge_tool WIN32
     tool/app.cpp
     tool/app_utils.cpp
+    tool/app_worker.cpp
     tool/ui_help.cpp
     tool/ui_memorymap.cpp
     tool/ui_modules.cpp
