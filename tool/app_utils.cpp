@@ -417,3 +417,38 @@ void save_settings(App& app) {
         !hx::save_file(path, std::string_view(text, (size_t)count), &error))
         app.addlog("settings save failed: " + (error.empty() ? "could not serialize settings" : error));
 }
+
+void StyleHexforge(int accentIdx) {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 8;
+    s.FrameRounding = 6;
+    s.GrabRounding = 6;
+    s.TabRounding = 6;
+    s.ChildRounding = 8;
+    s.WindowPadding = ImVec2(12, 12);
+    s.FramePadding = ImVec2(8, 5);
+    s.ItemSpacing = ImVec2(8, 7);
+    ImVec4* c = s.Colors;
+    const ImVec4 accent = accent_color(accentIdx);
+    const ImVec4 accent2(0.208f, 0.878f, 0.816f, 1.0f); // #35E0D0
+    c[ImGuiCol_WindowBg] = ImVec4(0.039f, 0.047f, 0.071f, 1.0f);
+    c[ImGuiCol_ChildBg] = ImVec4(0.055f, 0.067f, 0.098f, 1.0f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.09f, 0.11f, 0.16f, 1.0f);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.13f, 0.16f, 0.23f, 1.0f);
+    c[ImGuiCol_TitleBg] = ImVec4(0.05f, 0.06f, 0.09f, 1.0f);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.07f, 0.08f, 0.12f, 1.0f);
+    c[ImGuiCol_Header] = ImVec4(accent.x, accent.y, accent.z, 0.28f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(accent.x, accent.y, accent.z, 0.45f);
+    c[ImGuiCol_HeaderActive] = ImVec4(accent.x, accent.y, accent.z, 0.65f);
+    c[ImGuiCol_Button] = ImVec4(0.13f, 0.16f, 0.23f, 1.0f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(accent.x, accent.y, accent.z, 0.55f);
+    c[ImGuiCol_ButtonActive] = ImVec4(accent.x, accent.y, accent.z, 0.8f);
+    c[ImGuiCol_Tab] = ImVec4(0.09f, 0.11f, 0.16f, 1.0f);
+    c[ImGuiCol_TabHovered] = ImVec4(accent.x, accent.y, accent.z, 0.6f);
+    c[ImGuiCol_TabActive] = ImVec4(accent.x, accent.y, accent.z, 0.75f);
+    c[ImGuiCol_CheckMark] = accent2;
+    c[ImGuiCol_SliderGrab] = accent;
+    c[ImGuiCol_Separator] = ImVec4(1, 1, 1, 0.08f);
+    c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.08f);
+}
