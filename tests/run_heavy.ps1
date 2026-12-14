@@ -121,7 +121,12 @@ for ($iter = 1; $iter -le $Iterations; ++$iter) {
         }
         if ($test.Name -eq 'studio-selftest') {
             $report = Join-Path $bin 'hexforge-selftest.txt'
-            if (Test-Path $report) { $text += (Get-Content -LiteralPath $report -Raw -ErrorAction SilentlyContinue) }
+            if (Test-Path $report) {
+                Copy-Item -LiteralPath $report `
+                    -Destination (Join-Path $logDir ("i{0}-{1}.report.txt" -f $iter, $test.Name)) `
+                    -Force -ErrorAction SilentlyContinue
+                $text += (Get-Content -LiteralPath $report -Raw -ErrorAction SilentlyContinue)
+            }
         }
         $counts = Get-Counts $text
         $totalChecks += $counts.Checks
@@ -138,7 +143,10 @@ for ($iter = 1; $iter -le $Iterations; ++$iter) {
         $ok = $finished -and $code -eq 0 -and -not $badText -and -not $newDump
         if (-not $ok) {
             $why = @()
-            if ($finished -and $code -ne 0) { $why += ("exit=0x{0:X8}" -f [uint32]($code -band 0xFFFFFFFF)) }
+            if ($finished -and $code -ne 0) {
+                $ucode = [uint32]([int64]$code -band [int64]0xFFFFFFFF)
+                $why += ("exit=0x{0:X8}" -f $ucode)
+            }
             if ($badText) { $why += 'failure-marker' }
             if ($newDump) { $why += 'crash-dump' }
             $failures.Add("$($test.Name): " + ($why -join ', '))
