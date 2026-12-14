@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #define UMF_IPC_BUF      8192
+#define UMF_IPC_LINE_MAX (1024u * 1024u)   /* full request line, including Lua code */
 #define UMF_IPC_MAX_RESP 65536
 #define UMF_IPC_PIPE_PREFIX L"\\\\.\\pipe\\umf-studio-"
 
@@ -55,7 +56,11 @@ static bool json_get_string(const char* json, const char* key,
     p++;
 
     size_t i = 0;
-    while (*p && *p != '"' && i + 1 < outlen) {
+    while (*p && *p != '"') {
+        if (i + 1 >= outlen) {
+            out[i] = '\0';
+            return false;   /* refuse to silently truncate */
+        }
         if (*p == '\\' && p[1]) {
             p++;
             char c = *p++;
@@ -294,28 +299,32 @@ static void handle_request(const char* line) {    char id[64];
         free(res);
 
     } else if (strcmp(method, "evalLua") == 0) {
-        char code[4096];
-        if (!json_get_string(line, "code", code, sizeof(code))) {
-            send_error(id, -32602, "missing 'code'");
+        size_t codecap = strlen(line) + 1;
+        char* code = (char*)malloc(codecap);
+        if (!code) {
+            send_error(id, -32603, "out of memory");
+            return;
+        }
+        if (!json_get_string(line, "code", code, codecap)) {
+            free(code);
+            send_error(id, -32602, "missing or oversized 'code'");
             return;
         }
         if (InterlockedCompareExchange(&g_eval_busy, 1, 0) != 0) {
+            free(code);
             send_error(id, -32000, "a Lua eval is already running");
             return;
         }
         EvalJob* job = (EvalJob*)calloc(1, sizeof(*job));
-        char* dup = job ? (char*)malloc(strlen(code) + 1) : NULL;
-        if (!job || !dup) {
-            free(job);
-            free(dup);
+        if (!job) {
+            free(code);
             InterlockedExchange(&g_eval_busy, 0);
             send_error(id, -32603, "out of memory");
             return;
         }
-        strcpy(dup, code);
         strncpy(job->id, id, sizeof(job->id) - 1);
         job->id[sizeof(job->id) - 1] = '\0';
-        job->code = dup;
+        job->code = code;
         HANDLE th = CreateThread(NULL, 0, eval_worker, job, 0, NULL);
         if (!th) {
             InterlockedExchange(&g_eval_busy, 0);
@@ -405,10 +414,11 @@ static DWORD WINAPI ipc_thread(LPVOID param) {
             /* Non-blocking: poll for available bytes and read only what is
              * there, so the server never blocks mid-request and stops promptly
              * when g_running clears. */
-            char line[UMF_IPC_BUF];
+            char* line = (char*)malloc(UMF_IPC_LINE_MAX);
             size_t used = 0;
+            bool overflow = false;
 
-            while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+            while (line && InterlockedCompareExchange(&g_running, 1, 1) == 1) {
                 DWORD avail = 0;
                 if (!PeekNamedPipe(g_pipe, NULL, 0, NULL, &avail, NULL))
                     break;                      /* client disconnected */
@@ -424,13 +434,24 @@ static DWORD WINAPI ipc_thread(LPVOID param) {
                     char c = chunk[k];
                     if (c == '\n') {
                         line[used] = '\0';
-                        if (used > 0) handle_request(line);
+                        if (overflow) {
+                            char idbuf[64] = "null";
+                            json_get_string(line, "id", idbuf, sizeof(idbuf));
+                            send_error(idbuf, -32600,
+                                       "request line exceeds the IPC limit");
+                            overflow = false;
+                        } else if (used > 0) {
+                            handle_request(line);
+                        }
                         used = 0;
-                    } else if (used + 1 < sizeof(line)) {
+                    } else if (used + 1 < UMF_IPC_LINE_MAX) {
                         line[used++] = c;
+                    } else {
+                        overflow = true;
                     }
                 }
             }
+            free(line);
         }
 
         FlushFileBuffers(g_pipe);

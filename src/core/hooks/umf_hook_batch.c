@@ -63,6 +63,10 @@ typedef struct {
     RUNTIME_FUNCTION*  rt_entry;            /* non-NULL unless first install */
     bool               new_trampoline;      /* did we allocate it this batch? */
     bool               apply;               /* cleared if a thread blocks it  */
+    bool               blocked_mid_instruction;
+    bool               blocked_relocate;
+    DWORD              blocking_thread_id;
+    uintptr_t          blocking_rip;
 } PreparedHook;
 
 /* ── Shared runtime state (defined in umf_init.c) ── */
@@ -155,19 +159,21 @@ static bool relocate_threads_in_prologue(UmfThreadFreezer* fz, PreparedHook* p) 
         }
         if (!relocated) {
             /* Inside the stolen bytes but not at a recorded instruction start:
-             * mid-instruction. There is no safe relocation for this thread. */
-            UMF_WARN("Thread %lu is mid-instruction inside the hook prologue "
-                     "at %p; refusing to patch %s",
-                     (unsigned long)fz->thread_ids[i], (void*)rip,
-                     p->target->canonical_name);
+             * mid-instruction. There is no safe relocation for this thread.
+             * Record it for the post-resume diagnostic; logging here would take
+             * the log SRWLOCK while every other thread is suspended, which can
+             * deadlock if a suspended thread already holds it. */
+            p->blocked_mid_instruction = true;
+            p->blocking_thread_id = fz->thread_ids[i];
+            p->blocking_rip = rip;
             return false;
         }
         /* A failed context write would leave the thread about to execute the
          * jump patch. Treat it as fatal, not as a best-effort miss. */
         if (!SetThreadContext(fz->thread_handles[i], &ctx)) {
-            UMF_WARN("Could not relocate thread %lu out of the hook prologue "
-                     "for %s",
-                     (unsigned long)fz->thread_ids[i], p->target->canonical_name);
+            p->blocked_relocate = true;
+            p->blocking_thread_id = fz->thread_ids[i];
+            p->blocking_rip = rip;
             return false;
         }
     }
@@ -369,9 +375,13 @@ bool umf_apply_pending_batch(void) {
          * trampolines through the normal phase-3 path. */
         for (int i = 0; i < prepared_count; i++) prepared[i].apply = false;
         for (int i = 0; i < unhook_count; i++) to_unhook[i] = NULL;
-        UMF_ERROR("Batch refused: incomplete thread freeze (%d unsuspendable, "
-                  "truncated=%d)", freezer.failed, (int)freezer.truncated);
+        const int failed = freezer.failed;
+        const bool truncated = freezer.truncated;
+        /* Resume before logging: UMF_ERROR takes the log SRWLOCK, and a
+         * suspended thread may already hold it. */
         umf_resume_all_threads(&freezer);
+        UMF_ERROR("Batch refused: incomplete thread freeze (%d unsuspendable, "
+                  "truncated=%d)", failed, (int)truncated);
     } else {
         /* Defer unhooks whose trampoline currently has a thread executing in it. */
         for (int i = 0; i < unhook_count; i++) {
@@ -407,6 +417,18 @@ bool umf_apply_pending_batch(void) {
     for (int i = 0; i < prepared_count; i++) {
         PreparedHook* p = &prepared[i];
         if (!p->apply) {
+            /* Log only after the freeze has been released. */
+            if (p->blocked_mid_instruction) {
+                UMF_WARN("Thread %lu is mid-instruction inside the hook prologue "
+                         "at %p; refusing to patch %s",
+                         (unsigned long)p->blocking_thread_id,
+                         (void*)p->blocking_rip, p->target->canonical_name);
+            } else if (p->blocked_relocate) {
+                UMF_WARN("Could not relocate thread %lu out of the hook prologue "
+                         "for %s",
+                         (unsigned long)p->blocking_thread_id,
+                         p->target->canonical_name);
+            }
             /* Could not patch safely — roll back a freshly built trampoline. */
             if (p->new_trampoline && p->trampoline) {
                 umf_unregister_unwind_info(p->rt_entry);
