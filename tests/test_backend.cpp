@@ -1925,6 +1925,12 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                                  !debugTarget.debugger_status().pending() &&
                                  (error.find("cannot independently identify") != std::string::npos ||
                                   error.find("complete held-process module enumeration failed") != std::string::npos);
+            // Regression: Watch start reserves the debugger and enumerates modules.
+            // The old code kept two 4096-entry HMODULE snapshots (64 KiB) on the
+            // stack, overflowing this deep selftest frame. Reaching this check
+            // proves that path returns within the caller's stack budget.
+            check(attached,
+                  "debugwatch: suspended-target attach and checked module enumeration return without a stack overflow");
             check(attached && (started || uninitialized),
                   "debugwatch: pre-loader target either admits a real watch or explicitly refuses unverified bootstrap metadata");
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);

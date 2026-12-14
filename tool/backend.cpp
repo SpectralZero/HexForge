@@ -153,9 +153,18 @@ bool memory_admission_clean(DWORD pid, const void* realm, std::string& error);
 
 bool native_modules_checked(void*, HANDLE process, DWORD, std::vector<ModuleEntry>& out, size_t cap) {
     constexpr size_t limit = 4096;
-    std::array<HMODULE, limit> before{}, after{};
+    if (!cap || cap > limit) {
+        SetLastError(ERROR_PARTIAL_COPY);
+        return false;
+    }
+    // This runs inside the debugger-attach path (Watch start -> reserve_debugger
+    // -> modules), where deep UI/selftest call chains can leave very little
+    // stack. Two 4096-entry HMODULE snapshots are 64 KiB; as stack arrays they
+    // exhausted the thread before the watch could even start, so keep them on
+    // the heap with the rest of the enumeration's dynamic storage.
+    std::vector<HMODULE> before(cap), after(cap);
     DWORD bytes = 0, afterBytes = 0;
-    if (!cap || cap > limit || WaitForSingleObject(process, 0) != WAIT_TIMEOUT ||
+    if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT ||
         !K32EnumProcessModulesEx(process, before.data(), static_cast<DWORD>(cap * sizeof(HMODULE)), &bytes, LIST_MODULES_ALL) ||
         !bytes || bytes > cap * sizeof(HMODULE) || bytes % sizeof(HMODULE)) {
         SetLastError(ERROR_PARTIAL_COPY);
