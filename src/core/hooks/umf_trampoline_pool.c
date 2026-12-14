@@ -101,75 +101,88 @@ UmfTrampolineSlot* umf_trampoline_pool_allocate_near(
             return slot;
         }
     }
-
     /* ── Step 2: No free slot — allocate a new block near target ── */
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     uintptr_t granularity = si.dwAllocationGranularity;
+    const uintptr_t user_limit = 0x00007FFFFFFF0000ULL;
+    if (high > user_limit) high = user_limit;
     uintptr_t search = (low + granularity - 1) & ~(granularity - 1);
 
     while (search < high) {
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery((void*)search, &mbi, sizeof(mbi)) == 0) {
-            search += granularity;
+            search = (search + granularity) & ~(granularity - 1);
             continue;
         }
 
-        if (mbi.State == MEM_FREE &&
-            mbi.RegionSize >= UMF_TRAMPOLINE_BLOCK_SIZE) {
+        uintptr_t base = (uintptr_t)mbi.BaseAddress;
+        uintptr_t end  = base + mbi.RegionSize;
+        if (end <= search) {
+            search = (search + granularity) & ~(granularity - 1);
+            continue;
+        }
 
-            void* alloc = VirtualAlloc(
-                (void*)search,
-                UMF_TRAMPOLINE_BLOCK_SIZE,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE);
+        if (mbi.State == MEM_FREE) {
+            /* Stepping to a previous region's end leaves `search` page-aligned
+             * but not allocation-granularity aligned; VirtualAlloc then fails
+             * with ERROR_INVALID_ADDRESS. Reserve only at a 64 KiB boundary
+             * that has a full block left inside this free region. */
+            uintptr_t candidate = (search + granularity - 1) & ~(granularity - 1);
+            if (candidate < end && end - candidate >= UMF_TRAMPOLINE_BLOCK_SIZE) {
+                void* alloc = VirtualAlloc(
+                    (void*)candidate,
+                    UMF_TRAMPOLINE_BLOCK_SIZE,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE);
 
-            if (alloc) {
-                /* Create block struct (heap-allocated, never moved) */
-                UmfTrampolineBlock* blk =
-                    (UmfTrampolineBlock*)calloc(1, sizeof(UmfTrampolineBlock));
-                if (!blk) {
-                    VirtualFree(alloc, 0, MEM_RELEASE);
+                if (alloc) {
+                    /* Create block struct (heap-allocated, never moved) */
+                    UmfTrampolineBlock* blk =
+                        (UmfTrampolineBlock*)calloc(1, sizeof(UmfTrampolineBlock));
+                    if (!blk) {
+                        VirtualFree(alloc, 0, MEM_RELEASE);
+                        ReleaseSRWLockExclusive(&pool->lock);
+                        return NULL;
+                    }
+
+                    blk->base_address = alloc;
+                    blk->total_slots  = UMF_SLOTS_PER_BLOCK;
+
+                    /* Initialize all slots (one 4KB page each). */
+                    for (size_t s = 0; s < blk->total_slots; s++) {
+                        blk->slots[s].code = (uint8_t*)alloc +
+                                             (s * UMF_TRAMPOLINE_SLOT_SIZE);
+                        blk->slots[s].state = UMF_SLOT_FREE;
+                        blk->slots[s].owner_block = blk;
+                        blk->slots[s].rt_entry = NULL;
+                    }
+
+                    /* First slot is handed to the caller (page already RW). */
+                    blk->slots[0].state = UMF_SLOT_ACTIVE;
+
+                    /* Remaining slots → NOACCESS (fail-loud). Safe now that each
+                     * slot owns a full page: this does not disturb slot 0. */
+                    for (size_t s = 1; s < blk->total_slots; s++) {
+                        DWORD old;
+                        VirtualProtect(blk->slots[s].code,
+                                       UMF_TRAMPOLINE_SLOT_SIZE,
+                                       PAGE_NOACCESS, &old);
+                    }
+
+                    /* Link into pool (prepend to head — O(1)) */
+                    blk->next = pool->head;
+                    pool->head = blk;
+                    pool->block_count++;
+
+                    UmfTrampolineSlot* slot = &blk->slots[0];
                     ReleaseSRWLockExclusive(&pool->lock);
-                    return NULL;
+                    return slot;
                 }
-
-                blk->base_address = alloc;
-                blk->total_slots  = UMF_SLOTS_PER_BLOCK;
-
-                /* Initialize all slots (one 4KB page each). */
-                for (size_t s = 0; s < blk->total_slots; s++) {
-                    blk->slots[s].code = (uint8_t*)alloc +
-                                         (s * UMF_TRAMPOLINE_SLOT_SIZE);
-                    blk->slots[s].state = UMF_SLOT_FREE;
-                    blk->slots[s].owner_block = blk;
-                    blk->slots[s].rt_entry = NULL;
-                }
-
-                /* First slot is handed to the caller (page already RW). */
-                blk->slots[0].state = UMF_SLOT_ACTIVE;
-
-                /* Remaining slots → NOACCESS (fail-loud). Safe now that each
-                 * slot owns a full page: this does not disturb slot 0. */
-                for (size_t s = 1; s < blk->total_slots; s++) {
-                    DWORD old;
-                    VirtualProtect(blk->slots[s].code,
-                                   UMF_TRAMPOLINE_SLOT_SIZE,
-                                   PAGE_NOACCESS, &old);
-                }
-
-                /* Link into pool (prepend to head — O(1)) */
-                blk->next = pool->head;
-                pool->head = blk;
-                pool->block_count++;
-
-                UmfTrampolineSlot* slot = &blk->slots[0];
-                ReleaseSRWLockExclusive(&pool->lock);
-                return slot;
             }
         }
 
-        search = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        search = (end + granularity - 1) & ~(granularity - 1);
     }
 
     ReleaseSRWLockExclusive(&pool->lock);
