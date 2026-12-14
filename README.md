@@ -86,6 +86,27 @@ flowchart LR
 - **`umf_runtime.dll`** — injected runtime: Lua sandbox, hook/trampoline engine, overlay, IPC server.
 - **`hexforge_trainer.exe`** — the template an exported trainer is built from (embeds the document).
 
+### Project Structure
+
+The Studio is split by responsibility so a new feature lands in one place:
+
+| Path | Responsibility |
+|---|---|
+| `tool/app.cpp` | Orchestrator: window/UI frame, tab dispatch, hotkeys, close/undo ordering, and the headless self-test harness. |
+| `tool/app_state.hpp` | `App` state shared by every Studio translation unit. |
+| `tool/app_ipc.cpp` | JSON-RPC connection to the injected runtime: async Lua submit/poll, overlay sync, hook-inspector polling, and the trainer tick. |
+| `tool/app_worker.cpp` | Background scan, pointer-scan, and Auto Asm workers: launch, cancellation, and completion. |
+| `tool/app_patch.cpp` | Patch engine: verified apply/revert, detour installation, address resolution, and instruction-block relocation. |
+| `tool/app_utils.cpp` | Shared text/formatting, file dialogs, typed memory access, and scan-type helpers. |
+| `tool/ui_*.cpp` | One file per ImGui surface: scanner/hex/targets, disasm, Auto Asm, runtime, trainer, struct, settings, watch, log, modules, memory map, help, and wizard. |
+| `tool/backend.cpp` | Target sessions: process/module snapshots, memory access, debugger reservation, and write journaling. |
+| `tool/autoasm.cpp` | Auto-assembler parser/encoder and verified-publisher admission glue. |
+| `tool/debug_controller.cpp` | Debug event loop, thread stop/resume, and hardware breakpoints. |
+| `src/` | The injected `umf_runtime.dll`: Lua sandbox, hooks, overlay, and IPC server. |
+| `tests/` | Headless suites run by CI and the `--selftest` harness. |
+
+To add a tab: put the renderer in a new `tool/ui_<name>.cpp`, declare it in `tool/ui_tabs.hpp`, add it to the dispatcher in `app.cpp`, and list it in `CMakeLists.txt`.
+
 ## Build
 
 ### Prerequisites

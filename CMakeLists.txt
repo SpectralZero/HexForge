@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(UMF VERSION 0.1.0 LANGUAGES C CXX)
+project(UMF VERSION 1.1.0 LANGUAGES C CXX)
 
 # ── Standards ──
 set(CMAKE_C_STANDARD 17)

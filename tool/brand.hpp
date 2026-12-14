@@ -14,6 +14,6 @@ inline constexpr const char* kRepoLabel  = "GitHub - SpectralZero/HexForge";
 // Community server is being set up; leave empty so the trainer hides the link
 // rather than showing a dead button. Fill this in when it exists.
 inline constexpr const char* kDiscordUrl = "";
-inline constexpr const char* kVersion    = "1.0";
+inline constexpr const char* kVersion    = "1.1.0";
 
 } // namespace hx
