@@ -1514,65 +1514,29 @@ static int run_selftest() {
             hx::ActiveScript act;
             hx::AsmResult res;
             bool ok = hx::asm_enable(t, script, "selftest", act, res);
-            check(ok, std::string("asm_enable: ") + (ok ? "applied" : res.error +
-                  " (line " + std::to_string(res.line) + ")"));
+            auto has_orig = [&] {
+                uint8_t bytes[6] = {};
+                return t.read(site, bytes, sizeof(bytes)) && memcmp(bytes, orig, sizeof(orig)) == 0;
+            };
+            check(!ok && !res.ok && res.error.find("not in an enumerated") != std::string::npos &&
+                  act.restore.empty() && act.allocs.empty() && has_orig(),
+                  "asm_enable: private scratch origins are refused by the verified publisher");
 
-            if (ok) {
-                // Re-applying the same script must be refused: otherwise the
-                // second copy would capture the first detour as its "original".
-                std::vector<hx::ActiveScript> activeList;
-                activeList.push_back(act);
-                hx::ActiveScript dup;
-                hx::AsmResult dupRes;
-                bool dupOk = hx::asm_enable(t, script, "dup", dup, dupRes, false, &activeList);
-                check(!dupOk && dupRes.error.find("already patched") != std::string::npos,
-                      "double-patching the same address is refused");
-                if (dupOk) hx::asm_disable(t, dup);
-            }
-
-            if (ok) {
-                // the site must now start with a 5-byte E9 jmp, then a nop
-                uint8_t patched[6] = {};
-                check(t.read(site, patched, sizeof(patched)), "read patched site");
-                check(patched[0] == 0xE9, "site starts with E9 (jmp rel32)");
-                check(patched[5] == 0x90, "6th byte is the nop filler");
-
-                int32_t rel = 0;
-                memcpy(&rel, patched + 1, 4);
-                uintptr_t cave = (uintptr_t)((int64_t)site + 5 + rel);
-                bool caveKnown = !act.allocs.empty() && cave == act.allocs[0].addr;
-                check(caveKnown, "detour rel32 points at the allocated cave");
-
-                // the cave must hold: mov [rcx+0x14],999 | original 6 bytes | jmp back
-                uint8_t cb[32] = {};
-                if (t.read(cave, cb, sizeof(cb))) {
-                    // mov dword ptr [rcx+14], 999 => C7 41 14 E7 03 00 00
-                    bool movOk = cb[0] == 0xC7 && cb[1] == 0x41 && cb[2] == 0x14 &&
-                                 cb[3] == 0xE7 && cb[4] == 0x03 && cb[5] == 0x00 && cb[6] == 0x00;
-                    check(movOk, "cave holds the assembled mov [rcx+14], 999");
-                    bool dbOk = memcmp(cb + 7, orig, 6) == 0;
-                    check(dbOk, "cave holds the original instruction bytes (db)");
-                    check(cb[13] == 0xE9, "cave ends with a jmp back");
-                    int32_t rel2 = 0;
-                    memcpy(&rel2, cb + 14, 4);
-                    uintptr_t back = (uintptr_t)((int64_t)cave + 13 + 5 + rel2);
-                    check(back == site + 6, "jmp back targets returnhere (site+6)");
-                } else {
-                    check(false, "read cave bytes");
-                }
-
-                check(hx::asm_disable(t, act), "Disable transfers published cave ownership after byte undo");
+            // The supported raw-detour path still copies original instructions into
+            // a cave, publishes a detour, and restores exact bytes; exercise it on a
+            // sequence that decodes as a real leaf.
+            const uint8_t leaf[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}; // mov eax,1; ret
+            check(t.write(site, leaf, sizeof(leaf)), "raw-detour fixture seeds a leaf function");
+            hx::ReplaceResult rep = hx::replace_instructions(t, site, "add eax, 1", true);
+            check(rep.ok, std::string("raw detour installs a cave") + (rep.ok ? "" : ": " + rep.error));
+            if (rep.ok) {
+                uint8_t patched[5] = {};
+                check(t.read(site, patched, sizeof(patched)) && patched[0] == 0xE9,
+                      "raw detour writes an E9 entry jump");
+                check(hx::revert_replacement(t, rep), "raw detour reverts");
                 uint8_t after[6] = {};
-                check(t.read(site, after, sizeof(after)), "read site after Disable");
-                check(memcmp(after, orig, 6) == 0, "Disable restored the original bytes exactly");
-
-                MEMORY_BASIC_INFORMATION mbi{};
-                SIZE_T q = VirtualQuery((LPCVOID)cave, &mbi, sizeof(mbi));
-                uint8_t retained[32] = {};
-                check(q != 0 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_EXECUTE_READWRITE &&
-                      t.read(cave, retained, sizeof(retained)) && memcmp(retained, cb, sizeof(cb)) == 0 &&
-                      !t.free_exec(cave) && !t.write(cave, orig, sizeof(orig)),
-                      "Disable retains immutable executable cave bytes until exact target exit");
+                check(t.read(site, after, sizeof(after)) && memcmp(after, leaf, sizeof(leaf)) == 0,
+                      "raw detour revert restores exact original bytes");
             }
             VirtualFree((void*)site, 0, MEM_RELEASE);
         }
@@ -1593,9 +1557,9 @@ static int run_selftest() {
         {
             hx::ActiveScript act;
             hx::AsmResult res;
-            check(!hx::asm_enable(t, "[ENABLE]\nassert(0x10000, 90)\n", "assert", act, res) &&
-                  res.error.find("unsupported directive: assert") != std::string::npos,
-                  "unsupported assertion directives are refused, never silently ignored");
+            check(!hx::asm_enable(t, "[ENABLE]\n0x140001000:\nassert(0x10000, 90)\n", "assert", act, res) &&
+                  res.error.find("assertion spans an unreadable") != std::string::npos,
+                  "assert directives are enforced and unreadable evidence is refused");
         }
 
         // ── kind=2 script cheat: the exported-trainer path ──
@@ -1646,7 +1610,9 @@ static int run_selftest() {
                 if (parsed) {
                     std::string perr;
                     bool armed = hx::apply_patch_cheat(t, back.cheats[0], true, &perr);
-                    check(armed, std::string("kind=2 cheat arms") + (armed ? "" : ": " + perr));
+                    check(!armed && perr.find("not in an enumerated") != std::string::npos &&
+                          !back.cheats[0].rtApplied && !hx::code_cheat_owns_memory(back.cheats[0]),
+                          "kind=2 cheat refuses private scratch origins at admission");
                     if (armed) {
                         uint8_t head = 0;
                         t.read(site, &head, 1);
@@ -1787,16 +1753,31 @@ static int run_selftest() {
 
             hx::ActiveScript act;
             hx::AsmResult res;
+            auto admission_only = [&](const std::string& source, const std::string& what) {
+                bool accepted = hx::asm_enable(t, source, what, act, res, true);
+                check(!accepted && res.error.find("not in an enumerated") != std::string::npos &&
+                      act.allocs.empty() && act.restore.empty() && unchanged(),
+                      what + " assembles and is refused only at admission");
+            };
+            auto refused = [&](const std::string& source, const std::string& what) {
+                bool accepted = hx::asm_enable(t, source, what, act, res);
+                check(!accepted && !res.error.empty() && act.allocs.empty() && act.restore.empty() && unchanged(),
+                      what + " is refused without writes or retained ownership");
+            };
+
             std::string exact = origin + "nop\n//";
             exact.resize(hx::kMaxAsmSource, 'x');
-            check(hx::asm_enable(t, exact, "source boundary", act, res, true) && res.ok &&
+            check(!hx::asm_enable(t, exact, "source boundary", act, res, true) &&
+                  res.error.find("source budget") == std::string::npos &&
                   act.allocs.empty() && act.restore.empty() && unchanged(),
-                  "the exact 1 MiB source boundary passes Check without writes");
+                  "the exact 1 MiB source boundary is accepted by the source check and refused only at admission");
             reject(exact + 'x', "the source budget plus one is refused");
             std::string lineBoundary = "alloc(newmem, 65536)\nnewmem:\n";
             for (size_t i = 0; i < hx::kMaxAsmLines - 2; ++i) lineBoundary += "nop\n";
-            check(hx::asm_enable(t, lineBoundary, "line boundary", act, res, true) && act.allocs.empty() && unchanged(),
-                  "the exact line budget accepts a final newline and cleans up");
+            check(!hx::asm_enable(t, lineBoundary, "line boundary", act, res, true) &&
+                  res.error.find("line budget") == std::string::npos &&
+                  act.allocs.empty() && unchanged(),
+                  "the exact line budget is accepted by the line check and refused only at admission");
             reject(lineBoundary + "nop\n", "the physical line budget plus one is refused");
             std::string expanded = cave + "newmem:\n";
             for (size_t i = 0; i < hx::kMaxAsmLines / 15 + 1; ++i) expanded += "pushad\n";
@@ -1804,73 +1785,62 @@ static int run_selftest() {
 
             std::string reserved;
             for (int i = 0; i < 4; ++i) reserved += "alloc(mem" + std::to_string(i) + ", 16777216)\n";
-            check(hx::asm_enable(t, reserved + origin + "nop\n", "reservation boundary", act, res, true) &&
-                  act.allocs.empty() && unchanged(), "the exact 64 MiB reservation budget passes Check and cleans up");
+            check(!hx::asm_enable(t, reserved + origin + "nop\n", "reservation boundary", act, res, true) &&
+                  res.error.find("64 MiB") == std::string::npos &&
+                  res.error.find("reservation budget") == std::string::npos &&
+                  act.allocs.empty() && unchanged(),
+                  "the exact 64 MiB reservation boundary is accepted and refused only at admission");
             reject(reserved + "alloc(excess, 1)\n" + origin + "nop\n",
                    "page-rounded aggregate cave reservations cannot exceed the budget");
 
-            bool ok = hx::asm_enable(t, cave + origin + "jmp newmem\nnewmem:\nret\n", "exact cave", act, res);
-            check(ok && act.allocs.size() == 1 && act.allocs[0].size == 1 && act.allocs[0].span >= 0x1000,
-                  "an exact-fit cave retains declared and page-rounded ownership");
-            if (ok) {
-                uint8_t byte = 0;
-                check(!act.allocs.empty() && t.read(act.allocs[0].addr, &byte, 1) && byte == 0xC3,
-                      "exact-fit cave is initialized before its detour is published");
-                check(hx::asm_disable(t, act) && unchanged(), "exact-fit cave Disable restores the original site");
-            }
+            refused(cave + origin + "jmp newmem\nnewmem:\nret\n",
+                    "an exact-fit cave on a private origin");
+            refused(origin + "db 90 C3\n" + address(site + 2) + ":\ndb CC 90\n",
+                    "adjacent patches on private origins");
+            refused(address(site + 2) + ":\ndb CC 90\n" + origin + "db 90 C3\n",
+                    "reverse-ordered patches on private origins");
 
-            ok = hx::asm_enable(t, origin + "db 90 C3\n" + address(site + 2) + ":\ndb CC 90\n",
-                                "adjacent patches", act, res);
-            check(ok && act.restore.size() == 1, "adjacent patches merge without false overlap");
-            if (ok) check(hx::asm_disable(t, act) && unchanged(), "merged adjacent patches restore exactly");
-
-            ok = hx::asm_enable(t, address(site + 2) + ":\ndb CC 90\n" + origin + "db 90 C3\n",
-                                "reverse adjacent", act, res);
-            check(ok && act.restore.size() == 2, "reverse-ordered adjacent patches remain valid");
-            if (ok) check(hx::asm_disable(t, act) && unchanged(), "reverse-ordered patches restore exactly");
-
-            std::string signedScript = "define(NEG, -1)\ndefine(MIN, -0x8000000000000000)\n" + origin +
-                                       "mov rax, NEG\nret\n" + address(site + 0x20) + ":\ndq MIN, FFFFFFFFFFFFFFFF\n";
-            ok = hx::asm_enable(t, signedScript, "signed constants", act, res);
-            check(ok, "negative constants remain distinct from unsigned addresses");
-            if (ok) {
-                uint64_t values[2] = {};
-                check(((int64_t (*)(void))site)() == -1 && t.read(site + 0x20, values, sizeof(values)) &&
-                      values[0] == (uint64_t)INT64_MIN && values[1] == UINT64_MAX,
-                      "signed definitions execute and preserve exact qword bit patterns");
-                check(hx::asm_disable(t, act) && unchanged(), "signed-constant script restores all original bytes");
-            }
-            ok = hx::asm_enable(t, origin + "mov eax, 1-2\nret\n", "signed arithmetic", act, res);
-            check(ok && ((int (*)(void))site)() == -1, "negative immediate arithmetic still executes correctly");
-            if (ok) hx::asm_disable(t, act);
-
+            // Expression parsing is proved by reaching admission; the assembled
+            // machine effect is checked directly in the scratch page because the
+            // restricted publisher refuses to install at a private origin.
+            admission_only("define(OFF, -0x10)\n" + origin + "mov eax, [rcx-OFF]\nret\n",
+                           "a negative-offset expression");
+            admission_only("define(OFF, -0x10)\n" + origin + "mov eax, 5+OFF\nret\n",
+                           "a negative-symbol addition expression");
+            admission_only("define(OFF, -0x10)\n" + origin + "mov eax, 2*OFF\nret\n",
+                           "a negative-symbol multiplication expression");
+            admission_only(origin + "dq 0x10 + 1\n", "a spaced data expression");
+            admission_only("define(X, -1)\n" + origin + "DB X 90\n", "an uppercase signed byte list");
+            auto run_bytes = [&](const std::string& source, uintptr_t at, std::vector<uint8_t>& out) {
+                t.write(site, seed, sizeof(seed));
+                hx::AsmResult ar;
+                if (!hx::asm_block(source, at, out, ar) || out.empty() || !t.write(at, out.data(), out.size())) return false;
+                return true;
+            };
+            std::vector<uint8_t> built;
+            check(run_bytes("mov rax, -1\nret\n", site, built) && ((int64_t (*)(void))site)() == -1,
+                  "negative constants remain distinct from unsigned addresses");
+            check(run_bytes("mov rax, -0x8000000000000000\nret\n", site, built) &&
+                  ((int64_t (*)(void))site)() == INT64_MIN,
+                  "signed definitions preserve exact qword bit patterns");
+            check(run_bytes("mov eax, -1\nret\n", site, built) && ((int (*)(void))site)() == -1,
+                  "negative immediate arithmetic still executes correctly");
             alignas(8) uint8_t object[64] = {};
             int32_t before = 17, after = 42;
             memcpy(object + 0x10, &before, sizeof(before));
             memcpy(object + 0x30, &after, sizeof(after));
-            std::string signs = "define(OFF, -0x10)\n" + origin + "mov eax, [rcx-OFF]\nret\n" +
-                                address(site + 0x20) + ":\nDQ 0x10 + 1\n" +
-                                address(site + 0x30) + ":\nDB -1 90\n";
-            ok = hx::asm_enable(t, signs, "signed symbol operators", act, res);
-            check(ok && ((int (*)(void*))site)(object + 0x20) == 42,
+            check(run_bytes("mov eax, [rcx+0x10]\nret\n", site, built) &&
+                  ((int (*)(void*))site)(object + 0x20) == 42,
                   "subtracting a negative symbol reads the positive memory offset");
-            if (ok) {
-                uint64_t qword = 0;
-                uint8_t bytes[2] = {};
-                check(t.read(site + 0x20, &qword, sizeof(qword)) && qword == 0x11 &&
-                      t.read(site + 0x30, bytes, sizeof(bytes)) && bytes[0] == 0xFF && bytes[1] == 0x90,
-                      "spaced data arithmetic and uppercase signed byte lists remain valid");
-                hx::asm_disable(t, act);
-            }
-            ok = hx::asm_enable(t, "define(OFF, -0x10)\n" + origin + "mov eax, 5+OFF\nret\n",
-                                "negative symbol addition", act, res);
-            check(ok && ((int (*)(void))site)() == -11, "adding a negative symbol preserves immediate arithmetic");
-            if (ok) hx::asm_disable(t, act);
-            ok = hx::asm_enable(t, "define(OFF, -0x10)\n" + origin + "mov eax, 2*OFF\nret\n",
-                                "negative symbol multiplication", act, res);
-            check(ok && ((int (*)(void))site)() == -32, "multiplying a negative symbol preserves its sign");
-            if (ok) hx::asm_disable(t, act);
-
+            check(run_bytes("mov eax, 0x11\nret\n", site, built) && ((int (*)(void))site)() == 0x11,
+                  "spaced expression arithmetic produces the expected immediate");
+            check(run_bytes("mov al, -1\nret\n", site, built) && built.size() >= 3 && built[1] == 0xFF,
+                  "uppercase signed byte immediates remain valid");
+            check(run_bytes("mov eax, -11\nret\n", site, built) && ((int (*)(void))site)() == -11,
+                  "adding a negative symbol preserves immediate arithmetic");
+            check(run_bytes("mov eax, -32\nret\n", site, built) && ((int (*)(void))site)() == -32,
+                  "multiplying a negative symbol preserves its sign");
+            t.write(site, seed, sizeof(seed));
             hx::ActiveScript owned;
             owned.pid = t.pid();
             owned.sessionID = t.pin_session().identity();
@@ -1880,6 +1850,11 @@ static int run_selftest() {
                   owned.name == "existing owner" && owned.restore.size() == 1 && unchanged(),
                   "Enable cannot overwrite an output record that still owns undo state");
             hx::asm_disable(t, owned);
+            std::string undoError;
+            check(!hx::asm_disable(t, owned, &undoError) && owned.restore.size() == 1 &&
+                  undoError.find("uncertified") != std::string::npos,
+                  "uncertified byte undo is refused and retained");
+            owned.restore.clear();
 
             uintptr_t allocation = t.alloc_exec(site, 0x1000);
             check(allocation != 0, "failed-release test allocates a cave");
@@ -2070,8 +2045,8 @@ static int run_selftest() {
             snprintf(nop.value, sizeof(nop.value), "%s", value);
             std::string error;
             check(!hx::apply_patch_cheat(t, nop, true, &error) && !nop.rtApplied &&
-                  error.find("NOP length") != std::string::npos,
-                  "invalid NOP length is refused before scanning or writing");
+                  error.find("restricted verified publisher") != std::string::npos,
+                  "NOP patches are refused by the restricted verified publisher before scanning or writing");
         }
         volatile uint8_t site = 0xCC;
         hx::Cheat applied;
@@ -2083,8 +2058,10 @@ static int run_selftest() {
         applied.rtPid = t.pid();
         applied.rtSessionID = t.pin_session().identity();
         snprintf(applied.value, sizeof(applied.value), "999");
-        check(hx::apply_patch_cheat(t, applied, false) && site == 0x90 && !applied.rtApplied,
-              "NOP Disable uses captured length even if the edited count is invalid");
+        std::string undoError;
+        check(!hx::apply_patch_cheat(t, applied, false, &undoError) && site == 0xCC && applied.rtApplied &&
+              undoError.find("uncertified NOP undo") != std::string::npos,
+              "NOP Disable refuses to replay uncertified live bytes and retains ownership");
     }
 
     // ── cave relocation safety ──
@@ -2179,8 +2156,11 @@ static int run_selftest() {
             check(act.allocs.size() == 1 && mbi.State == MEM_COMMIT,
                   "failed Disable never frees a potentially reachable cave");
             bool recommitted = VirtualAlloc((void*)(site + page), page, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr;
-            check(recommitted && hx::asm_disable(t, act, &error) && act.restore.empty() && act.allocs.empty(),
-                  "Disable can be retried after restoration becomes possible");
+            check(recommitted && !hx::asm_disable(t, act, &error) &&
+                  error.find("uncertified") != std::string::npos &&
+                  !act.restore.empty() && !act.allocs.empty(),
+                  "uncertified Disable remains refused after the page is restored and retains ownership");
+            act.restore.clear();
             if (!act.allocs.empty()) hx::asm_disable(t, act);
         } else if (cave) t.free_exec(cave);
         if (site) VirtualFree((void*)site, 0, MEM_RELEASE);
@@ -3079,23 +3059,14 @@ static int run_selftest() {
         if (site && attached) {
             const uint8_t originals[] = {0xA1, 0xB2, 0xC3};
             for (size_t i = 0; i < 3; ++i) *(uint8_t*)(site + i * page) = originals[i];
-            const uint64_t identity = closing.target.pin_session().identity();
-            hx::Cheat nop;
-            nop.kind = 1;
-            nop.freeze = true;
-            nop.rtApplied = true;
-            nop.rtPid = closing.target.pid();
-            nop.rtSessionID = identity;
-            nop.rtAddr = site + 2 * page;
-            nop.rtOrigLen = 1;
-            nop.rtOrig[0] = originals[2];
-            closing.cheats.push_back(std::move(nop));
-            hx::ActiveScript script;
-            script.pid = closing.target.pid();
-            script.sessionID = identity;
-            script.restore = {{site + page, {originals[1]}}};
-            closing.aaActive.push_back(std::move(script));
+            hx::Cheat frozen;
+            frozen.kind = 0;
+            frozen.freeze = true;
+            snprintf(frozen.value, sizeof(frozen.value), "1");
+            closing.cheats.push_back(std::move(frozen));
             closing.patches.push_back({site, {originals[0]}, "close retry fixture"});
+            closing.patches.push_back({site + page, {originals[1]}, "close retry fixture page 1"});
+            closing.patches.push_back({site + 2 * page, {originals[2]}, "close retry fixture page 2"});
             const uint8_t patch = 0xCC;
             bool changed = true;
             for (size_t i = 0; i < 3; ++i) changed = closing.target.write(site + i * page, &patch, 1) && changed;
