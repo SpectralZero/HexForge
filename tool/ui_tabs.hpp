@@ -18,3 +18,6 @@ void draw_wizard_tab(App& app);
 void draw_struct_tab(App& app);
 void draw_disasm_tab(App& app);
 void draw_autoasm_tab(App& app);
+void draw_targets(App& app);
+void draw_scanner_tab(App& app);
+void draw_hex_tab(App& app);

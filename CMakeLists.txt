@@ -216,6 +216,7 @@ add_executable(hexforge_tool WIN32
     tool/ui_struct.cpp
     tool/ui_disasm.cpp
     tool/ui_autoasm.cpp
+    tool/ui_scanner.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
