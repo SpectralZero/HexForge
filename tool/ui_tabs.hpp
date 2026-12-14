@@ -16,3 +16,5 @@ void draw_settings_tab(App& app);
 void draw_toasts(App& app);
 void draw_wizard_tab(App& app);
 void draw_struct_tab(App& app);
+void draw_disasm_tab(App& app);
+void draw_autoasm_tab(App& app);

@@ -203,6 +203,7 @@ endif()
 
 add_executable(hexforge_tool WIN32
     tool/app.cpp
+    tool/app_patch.cpp
     tool/app_utils.cpp
     tool/app_worker.cpp
     tool/ui_help.cpp
@@ -213,6 +214,8 @@ add_executable(hexforge_tool WIN32
     tool/ui_settings.cpp
     tool/ui_wizard.cpp
     tool/ui_struct.cpp
+    tool/ui_disasm.cpp
+    tool/ui_autoasm.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
