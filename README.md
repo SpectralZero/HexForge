@@ -206,6 +206,9 @@ times out. Per-frame callbacks are ticked by the same Present hook that draws th
 The repository ships an extensive headless test suite (no game required):
 
 ```powershell
+# Studio selftest (assembler, trainer, debugwatch, close/undo fixtures)
+.\build\Debug\hexforge_tool.exe --selftest
+
 # full data/backend suite (scanner, trainer, admission, packager, CT, hooks model, etc.)
 .\build\Debug\hexforge_data_test.exe
 
