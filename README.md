@@ -220,6 +220,12 @@ Additional gates: `hexforge_patch_admission_test`, `hexforge_controller_test`,
 `hexforge_ui_stack_test`, `hexforge_debugger_native_test`, plus the code-write and 32-bit probes.
 See `CONTRIBUTING.md` for the full matrix.
 
+Heavy release gate — runs every suite repeatedly with timeouts and crash-dump detection:
+
+```powershell
+.\tests\run_heavy.ps1 -Config RelWithDebInfo -Build -Iterations 3
+```
+
 ## Known limitations
 
 - **A3 debugger detach window.** Find Writes uses Windows hardware breakpoints. During debugger

@@ -1,0 +1,164 @@
+# run_heavy.ps1 — HexForge heavy release gate.
+#
+# Runs every test binary the repository ships, repeats the full set, and fails
+# on a non-zero exit, a [FAIL] line, a crash dump, or a timeout. Use it before
+# tagging a release:
+#
+#   .\tests\run_heavy.ps1 -Config RelWithDebInfo -Build -Iterations 3
+#
+# Logs are written to %TEMP%\hexforge-heavy-<timestamp>; the timestamped output
+# keeps a crash dump from being silently reused by a later test.
+
+[CmdletBinding()]
+param(
+    [ValidateSet('Debug', 'RelWithDebInfo', 'Release')]
+    [string]$Config = 'RelWithDebInfo',
+    [int]$Iterations = 3,
+    [int]$TimeoutSeconds = 600,
+    [switch]$Build,
+    [switch]$IncludeBenchmark
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$buildDir = Join-Path $root 'build'
+$bin = Join-Path $buildDir $Config
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$logDir = Join-Path $env:TEMP "hexforge-heavy-$stamp"
+New-Item -ItemType Directory -Force $logDir | Out-Null
+
+$targets = @(
+    'hexforge_tool', 'hexforge_data_test', 'umf_test',
+    'hexforge_controller_test', 'hexforge_patch_admission_test',
+    'hexforge_ui_stack_test', 'hexforge_debugger_native_test',
+    'hexforge_injection_test', 'hexforge_code_write_probe',
+    'hexforge_32bit_probe'
+)
+
+$suite = @(
+    @{ Name = 'studio-selftest';        Exe = 'hexforge_tool.exe';                Args = @('--selftest') },
+    @{ Name = 'data-backend';           Exe = 'hexforge_data_test.exe';           Args = @() },
+    @{ Name = 'runtime-lua-ipc';        Exe = 'umf_test.exe';                     Args = @() },
+    @{ Name = 'debug-controller';       Exe = 'hexforge_controller_test.exe';     Args = @() },
+    @{ Name = 'patch-admission';        Exe = 'hexforge_patch_admission_test.exe';Args = @() },
+    @{ Name = 'ui-disabled-stack';      Exe = 'hexforge_ui_stack_test.exe';       Args = @() },
+    @{ Name = 'native-debugger';        Exe = 'hexforge_debugger_native_test.exe';Args = @() },
+    @{ Name = 'injection-ownership';    Exe = 'hexforge_injection_test.exe';      Args = @() },
+    @{ Name = 'thread-stopped-write';   Exe = 'hexforge_code_write_probe.exe';    Args = @() },
+    @{ Name = '32bit-code-path';        Exe = 'hexforge_32bit_probe.exe';         Args = @() }
+)
+if ($IncludeBenchmark) {
+    $suite += @{ Name = 'scan-benchmark'; Exe = 'hexforge_scan_bench.exe'; Args = @() }
+}
+
+if ($Build) {
+    Write-Host "Building $Config test targets..." -ForegroundColor Cyan
+    & cmake --build $buildDir --config $Config --target @targets
+    if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
+}
+
+if (-not (Test-Path $bin)) { throw "binary directory not found: $bin" }
+
+function Get-Counts([string]$text) {
+    $checks = 0
+    $failed = 0
+    foreach ($m in [regex]::Matches($text, '(?im)(\d+)[^\r\n]{0,40}?checks,\s*(\d+)\s+failed')) {
+        $checks += [int]$m.Groups[1].Value
+        $failed += [int]$m.Groups[2].Value
+    }
+    foreach ($m in [regex]::Matches($text, '(?im)(\d+)\s+passed,\s*(\d+)\s+failed')) {
+        $checks += [int]$m.Groups[1].Value
+        $failed += [int]$m.Groups[2].Value
+    }
+    return @{ Checks = $checks; Failed = $failed }
+}
+
+$totalChecks = 0
+$totalFailed = 0
+$failures = New-Object System.Collections.Generic.List[string]
+$sw = [Diagnostics.Stopwatch]::StartNew()
+
+for ($iter = 1; $iter -le $Iterations; ++$iter) {
+    Write-Host ""
+    Write-Host "=== Heavy iteration $iter / $Iterations ($Config) ===" -ForegroundColor Cyan
+    foreach ($test in $suite) {
+        $exe = Join-Path $bin $test.Exe
+        if (-not (Test-Path $exe)) {
+            $failures.Add("$($test.Name): missing $($test.Exe)")
+            Write-Host ("  [MISS] {0} ({1})" -f $test.Name, $test.Exe) -ForegroundColor Red
+            continue
+        }
+        $outPath = Join-Path $logDir ("i{0}-{1}.out.txt" -f $iter, $test.Name)
+        $errPath = Join-Path $logDir ("i{0}-{1}.err.txt" -f $iter, $test.Name)
+        $before = @{}
+        Get-ChildItem -LiteralPath $bin -Filter '*.dmp' -File -ErrorAction SilentlyContinue |
+            ForEach-Object { $before[$_.FullName] = $_.LastWriteTimeUtc }
+        $started = Get-Date
+        if ($test.Name -eq 'studio-selftest') {
+            # hexforge_tool.exe is requireAdministrator. Redirecting stdio forces
+            # CreateProcess and cannot elevate, so use ShellExecute and read the
+            # selftest report for both the log and the counts.
+            Remove-Item -LiteralPath (Join-Path $bin 'hexforge-selftest.txt') -ErrorAction SilentlyContinue
+            $p = Start-Process -FilePath $exe -ArgumentList $test.Args -WorkingDirectory $bin -PassThru
+        } else {
+            $p = Start-Process -FilePath $exe -ArgumentList $test.Args -WorkingDirectory $bin `
+                               -RedirectStandardOutput $outPath -RedirectStandardError $errPath -PassThru
+        }
+        if ($null -eq $p) {
+            $failures.Add("$($test.Name): could not start (elevation?)")
+            Write-Host ("  [FAIL] {0}  (could not start)" -f $test.Name) -ForegroundColor Red
+            continue
+        }
+        $finished = $p.WaitForExit($TimeoutSeconds * 1000)
+        if (-not $finished) {
+            & taskkill /PID $p.Id /T /F 2>$null | Out-Null
+            $failures.Add("$($test.Name): timeout after ${TimeoutSeconds}s")
+            Write-Host ("  [TIME] {0}" -f $test.Name) -ForegroundColor Red
+        }
+        $text = ''
+        foreach ($path in @($outPath, $errPath)) {
+            if (Test-Path $path) { $text += (Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue) }
+        }
+        if ($test.Name -eq 'studio-selftest') {
+            $report = Join-Path $bin 'hexforge-selftest.txt'
+            if (Test-Path $report) { $text += (Get-Content -LiteralPath $report -Raw -ErrorAction SilentlyContinue) }
+        }
+        $counts = Get-Counts $text
+        $totalChecks += $counts.Checks
+        $totalFailed += $counts.Failed
+        $newDump = $false
+        Get-ChildItem -LiteralPath $bin -Filter '*.dmp' -File -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                if (-not $before.ContainsKey($_.FullName) -or $before[$_.FullName] -ne $_.LastWriteTimeUtc) {
+                    $newDump = $true
+                }
+            }
+        $badText = $text -match '(?im)^\s*\[FAIL\]|verdict:\s*FAIL|failed\s*[:=]\s*[1-9]'
+        $code = $p.ExitCode
+        $ok = $finished -and $code -eq 0 -and -not $badText -and -not $newDump
+        if (-not $ok) {
+            $why = @()
+            if ($finished -and $code -ne 0) { $why += ("exit=0x{0:X8}" -f [uint32]($code -band 0xFFFFFFFF)) }
+            if ($badText) { $why += 'failure-marker' }
+            if ($newDump) { $why += 'crash-dump' }
+            $failures.Add("$($test.Name): " + ($why -join ', '))
+            Write-Host ("  [FAIL] {0}  ({1})" -f $test.Name, ($why -join ', ')) -ForegroundColor Red
+        } else {
+            $c = if ($counts.Checks -gt 0) { " ({0} checks)" -f $counts.Checks } else { '' }
+            Write-Host ("  [ ok ] {0}{1}" -f $test.Name, $c) -ForegroundColor Green
+        }
+    }
+}
+
+$sw.Stop()
+Write-Host ""
+Write-Host ("Heavy gate: {0} iterations, {1} suites each, {2} checks, {3} failed, {4:N1}s" -f `
+    $Iterations, $suite.Count, $totalChecks, $totalFailed, $sw.Elapsed.TotalSeconds)
+Write-Host ("Logs: {0}" -f $logDir)
+if ($failures.Count -gt 0) {
+    Write-Host "FAILURES:" -ForegroundColor Red
+    $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    exit 1
+}
+Write-Host "HEAVY GATE PASSED" -ForegroundColor Green
+exit 0
