@@ -34,6 +34,11 @@ std::string      json_escape(const std::string& in);
 std::string      read_whole_file(const std::wstring& path);
 std::string      pick_file(bool save, const wchar_t* filter, const wchar_t* defExt);
 
+// ── cheat application (defined in app.cpp) ───────────────────────────────────
+void apply_freeze(App& app, hx::Cheat& c);
+bool trainer_target_matches(const App& app, std::string* error = nullptr);
+bool set_cheat_value(App& app, hx::Cheat& c);
+
 // ── templates (must be visible to every caller) ─────────────────────────────
 template<size_t N>
 bool copy_ui_text(char (&buffer)[N], std::string_view text) {
