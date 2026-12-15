@@ -29,6 +29,31 @@ void test_trainer_layout(const std::function<void(bool, const std::string&)>& ch
               "layout: display order follows the layout and skips hidden items");
     }
 
+    // The editor's up/down moves the row you see: display order changes, hidden
+    // flags stay with their cheat, and out-of-range moves are no-ops.
+    {
+        TrainerLayout layout = hx::default_layout(3);
+        check(hx::layout_sorted_items(layout) == std::vector<size_t>({0, 1, 2}),
+              "layout: the editor starts in document order");
+        check(hx::move_layout_item(layout, 0, 1) &&
+                  hx::layout_display_order(layout, 3) == std::vector<size_t>({1, 0, 2}),
+              "layout: moving the first row down swaps it with the next cheat");
+        check(hx::layout_sorted_items(layout) == std::vector<size_t>({0, 1, 2}),
+              "layout: sorted item indices follow the renumbered order values");
+        check(layout.items[0].cheat == 1 && layout.items[0].order == 0 &&
+                  layout.items[1].cheat == 0 && layout.items[1].order == 1,
+              "layout: the move rewrites bindings and order together, so it survives save/load");
+        check(hx::move_layout_item(layout, 2, -1) &&
+                  hx::layout_display_order(layout, 3) == std::vector<size_t>({1, 2, 0}),
+              "layout: moving the last row up swaps it with the previous cheat");
+        check(!hx::move_layout_item(layout, 0, -1) && !hx::move_layout_item(layout, 2, 1) &&
+                  !hx::move_layout_item(layout, 1, 0),
+              "layout: moving past either end changes nothing");
+        layout.items[1].hidden = true;
+        check(hx::layout_display_order(layout, 3) == std::vector<size_t>({1, 0}),
+              "layout: a hidden row stays hidden at its new position");
+    }
+
     // Omitted cheats still appear, after the explicit ones.
     {
         TrainerLayout layout;

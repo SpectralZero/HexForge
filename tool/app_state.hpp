@@ -323,7 +323,7 @@ struct App {
 
     std::vector<hx::Cheat> cheats;
     std::string trainerTarget;       // loaded table identity, independent of the current attachment
-    char trainerFile[64] = "cheats.hexforge";
+    char trainerFile[300] = "cheats.hexforge";   // bare name (next to the tool) or a full path
     char trainerTitle[64] = "My Trainer";
     char trainerGithub[160] = "https://github.com/SpectralZero/HexForge";
     char trainerDiscord[160] = "";
@@ -331,6 +331,11 @@ struct App {
     char trainerVersion[24] = "1.0";
     char trainerImage[300] = "";   // path to a cover image (png/jpg) to embed
     std::string exportStatus;
+    // Trainer file/export feedback: the last action, whether it failed, and the
+    // absolute path it touched (shown as a persistent status line + Reveal).
+    std::string trainerStatus;
+    bool trainerStatusError = false;
+    std::wstring trainerLastPath;
     bool hotkeysDirty = false;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs

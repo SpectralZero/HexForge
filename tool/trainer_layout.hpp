@@ -72,4 +72,14 @@ TrainerLayout default_layout(size_t cheatCount);
 // cheat still appears without re-editing the layout).
 std::vector<size_t> layout_display_order(const TrainerLayout& layout, size_t cheatCount);
 
+// Indices into layout.items in display order, hidden items included. The editor
+// renders rows in exactly this order, so "up"/"down" visibly moves a row.
+std::vector<size_t> layout_sorted_items(const TrainerLayout& layout);
+
+// Move the item at display position `position` one slot earlier (delta < 0) or
+// later (delta > 0), then renumber every item's `order` to 0..n-1. Hidden flags
+// and cheat bindings travel with their item. Returns false when the move would
+// leave the list or delta is zero.
+bool move_layout_item(TrainerLayout& layout, size_t position, int delta);
+
 } // namespace hx

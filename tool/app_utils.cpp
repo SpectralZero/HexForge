@@ -381,8 +381,10 @@ std::wstring widen(const std::string& s) {
     return u2w(s);
 }
 
-std::string pick_file(bool save, const wchar_t* filter, const wchar_t* defExt) {
+std::string pick_file(bool save, const wchar_t* filter, const wchar_t* defExt,
+                      const wchar_t* initialName) {
     wchar_t buf[MAX_PATH] = L"";
+    if (initialName && *initialName) wcsncpy_s(buf, initialName, _TRUNCATE);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hwnd;

@@ -32,7 +32,8 @@ bool             checked_span(uintptr_t base, size_t offset, size_t extent, uint
 bool             parse_hex_uint(std::string_view text, uint64_t& out);
 std::string      json_escape(const std::string& in);
 std::string      read_whole_file(const std::wstring& path);
-std::string      pick_file(bool save, const wchar_t* filter, const wchar_t* defExt);
+std::string      pick_file(bool save, const wchar_t* filter, const wchar_t* defExt,
+                           const wchar_t* initialName = nullptr);
 
 // ── cheat application (defined in app.cpp) ───────────────────────────────────
 void apply_freeze(App& app, hx::Cheat& c);
