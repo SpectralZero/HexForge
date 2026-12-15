@@ -1,6 +1,6 @@
 #pragma once
 
-// external .CT import (Phase F, part 1).
+// Cheat Engine .CT import (Phase F, part 1).
 //
 // A .CT file is XML. HexForge imports the entries it can represent faithfully
 // (fixed-address and module-relative value cheats) and reports the rest as
