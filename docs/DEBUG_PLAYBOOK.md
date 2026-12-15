@@ -23,6 +23,7 @@ cmake --build build --config Debug --parallel
 | Symptom | Most likely cause | First check | Command / test |
 |---|---|---|---|
 | Target dies with `STATUS_SINGLE_STEP` during or just after Find Writes | Queued owned `#DB` delivered after detach (Windows debug-API window; LLVM PR #115712). See ADR-004/012. | Did it happen only on the Find Writes path? Was the host loaded? | `$env:HX_DEBUG_DETACH_DUMP=1; .\build\Debug\hexforge_debugger_native_test.exe` |
+| Find Writes shows registers but no stack words | The optional remote stack read failed, or the hit came from a model without `read_process` | Is RSP mapped and readable? | `.\build\Debug\hexforge_debugger_native_test.exe` |
 | Detach hangs or shows a recovery-pending state | A thread did not drain, or a restore write failed | `DebugControllerStatus` counters in the log; `recoveryID` | `$env:HX_DATA_TEST_ONLY="controller"; .\build\Debug\hexforge_data_test.exe` |
 | Want to test the detach barrier | Barrier enabled for diagnosis only; it is not a fix | Barrier changes the rate, not the class | `$env:HX_DETACH_BARRIER=1; .\build\Debug\hexforge_controller_test.exe` |
 | Want to disable the pre-detach flush | Isolating the flush from another failure | Flush is on unless this is set | `$env:HX_NO_DETACH_FLUSH=1; .\build\Debug\hexforge_controller_test.exe` |

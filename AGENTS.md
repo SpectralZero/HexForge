@@ -45,7 +45,7 @@ cave lifetime.
 | Patch admission | `tool/patch_admission.*`, `tool/leaf_cave.*` | `admit_patch`, `recheck_patch_admission` | `tests/test_patch_admission.cpp` |
 | Auto Asm | `tool/autoasm.*`, `tool/app_worker.cpp`, `tool/ui_autoasm.cpp` | `asm_enable`, `asm_disable`, `replace_instructions` | `tests/test_asm.c`, selftest |
 | Disasm / xref notes | `tool/ui_disasm.cpp`, `tool/xref_index.*` | decode, follow, label/comment store | `tests/test_xref_index.cpp` |
-| Debugger / Find Writes | `tool/debug_controller.*`, `tool/backend.cpp`, `tool/ui_watch.cpp` | `DebugController`, `DebugWatch`, `DebugHit` | `tests/test_debug_controller.cpp`, `tests/test_debugger_native.cpp` |
+| Debugger / Find Writes | `tool/debug_controller.*`, `tool/backend.cpp`, `tool/ui_watch.cpp` | `DebugController`, `DebugWatch`, `DebugHit` (full context + stack) | `tests/test_debug_controller.cpp`, `tests/test_debugger_native.cpp` |
 | Trampoline engine | `src/core/hooks/umf_trampoline_*`, `umf_unwind.c` | `umf_build_trampoline_code`, pool, GC | `tests/test_trampoline_pool.c`, `tests/test_hook_inline.c` |
 | Lua sandbox | `src/sandbox/umf_lua_*` | `umf.*` Lua API, `umf.hook`, `umf.call_original` | `tests/test_lua_hook.c`, `tests/test_lua_reload.c` |
 | IPC | `src/ipc/umf_ipc.c`, `tool/app_ipc.cpp`, `tool/ipc.cpp` | JSON-RPC methods | `tests/test_ipc.c` |

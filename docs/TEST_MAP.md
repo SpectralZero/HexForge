@@ -64,7 +64,7 @@ one controller slice; `all` runs everything.
 | Overlay model | `test_overlay_model` | Overlay list mirrors trainer state. |
 | Backend/scan/pointer/patch glue | `test_backend` | Scan generations, pointer index, Auto Asm publish, admission, undo. |
 | Debug controller | `test_debug_controller` | Reservation, thread drain, restore obligations, status. |
-| Native debugger | `test_debugger_native` | Real Windows debug events against the controlled fixture. |
+| Native debugger | `test_debugger_native` | Real Windows debug events against the controlled fixture, including full register context and a four-word hit stack snapshot. |
 
 Commands:
 

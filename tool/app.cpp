@@ -1086,7 +1086,10 @@ static void drawFindWrites(App& app) {
     if (ImGui::Combo("##fws", &sizeIdx, sizes, 4))
         app.watchSize = sizeIdx == 0 ? 1 : sizeIdx == 1 ? 2 : sizeIdx == 3 ? 8 : 4;
     ImGui::SameLine();
-    ImGui::Checkbox("writes only", &app.watchWrite);
+    ImGui::Checkbox("writes only (off = reads and writes)", &app.watchWrite);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Hardware data breakpoints can trap writes only, or reads and writes.\n"
+                          "The second mode is how you find a flag that is read but never written.");
 
     bool pending = app.watch.pending();
     if (!pending) {
@@ -1119,23 +1122,110 @@ static void drawFindWrites(App& app) {
     ImGui::Separator();
     auto hits = app.watch.hits();
     ImGui::Text("Instructions seen: %zu", hits.size());
+    const auto xmm_low = [](const CONTEXT& c, int index) -> uint64_t {
+        switch (index) {
+            case 0: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm0.Low);
+            case 1: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm1.Low);
+            case 2: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm2.Low);
+            case 3: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm3.Low);
+            default: return 0;
+        }
+    };
     ImGui::BeginChild("hits", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("fw", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-        ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 160);
-        ImGui::TableSetupColumn("Module+Offset");
-        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 55);
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 260);
+    if (ImGui::BeginTable("fw", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Module+Offset", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 45);
+        ImGui::TableSetupColumn("RCX / RDX", ImGuiTableColumnFlags_WidthFixed, 180);
+        ImGui::TableSetupColumn("R8 / R9", ImGuiTableColumnFlags_WidthFixed, 180);
+        ImGui::TableSetupColumn("XMM0-3 (low64)", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("Stack (RSP..)", ImGuiTableColumnFlags_WidthFixed, 210);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 250);
         ImGui::TableHeadersRow();
         for (size_t i = 0; i < hits.size(); ++i) {
             ImGui::TableNextRow();
             ImGui::PushID((int)(6000 + i));
             ImGui::TableSetColumnIndex(0);
-            ImGui::Text("%016llX", (unsigned long long)hits[i].rip);
+            char ripText[24];
+            std::snprintf(ripText, sizeof(ripText), "%016llX", (unsigned long long)hits[i].rip);
+            if (ImGui::Selectable(ripText, app.watchSelected == (int)i,
+                                  ImGuiSelectableFlags_SpanAllColumns))
+                app.watchSelected = (int)i;
+            if (ImGui::BeginPopupContextItem("hitctx")) {
+                ImGui::TextUnformatted("Inspect a register + offset");
+                ImGui::SetNextItemWidth(90);
+                ImGui::InputText("hex offset", app.watchInspectOff, sizeof(app.watchInspectOff));
+                uint64_t offset = 0;
+                const bool offsetOk = hx::parse_uint64(app.watchInspectOff, 16, offset);
+                if (!offsetOk)
+                    ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "invalid hex offset (using 0)");
+                const struct { const char* name; uint64_t value; } regs[] = {
+                    {"rcx", (uint64_t)hits[i].context.Rcx},
+                    {"rdx", (uint64_t)hits[i].context.Rdx},
+                    {"r8",  (uint64_t)hits[i].context.R8},
+                    {"r9",  (uint64_t)hits[i].context.R9},
+                    {"rsp", (uint64_t)hits[i].context.Rsp},
+                };
+                for (const auto& reg : regs) {
+                    const bool representable = !offset || reg.value <= UINTPTR_MAX - offset;
+                    const uintptr_t address = representable ? (uintptr_t)(reg.value + offset) : 0;
+                    char label[64];
+                    std::snprintf(label, sizeof(label), "Hex [%s+%s]", reg.name, app.watchInspectOff);
+                    if (ImGui::MenuItem(label, nullptr, false, representable && address)) {
+                        std::snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX",
+                                      (unsigned long long)address);
+                        app.pendingTab = "Hex";
+                    }
+                    std::snprintf(label, sizeof(label), "Struct [%s+%s]", reg.name, app.watchInspectOff);
+                    if (ImGui::MenuItem(label, nullptr, false, representable && address)) {
+                        std::snprintf(app.structAddr, sizeof(app.structAddr), "%llX",
+                                      (unsigned long long)address);
+                        struct_analyze(app, address);
+                        app.pendingTab = "Struct";
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Disasm writer")) {
+                    uintptr_t wstart = hits[i].rip;
+                    int wlen = 0;
+                    if (!writer_start(app, hits[i].rip, &wstart, &wlen)) wstart = hits[i].rip;
+                    std::snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX",
+                                  (unsigned long long)wstart);
+                    app.pendingTab = "Disasm";
+                }
+                ImGui::EndPopup();
+            }
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(addr_to_module(app, hits[i].rip).c_str());
             ImGui::TableSetColumnIndex(2);
             ImGui::Text("%llu", (unsigned long long)hits[i].count);
             ImGui::TableSetColumnIndex(3);
+            ImGui::Text("%016llX\n%016llX", (unsigned long long)hits[i].context.Rcx,
+                        (unsigned long long)hits[i].context.Rdx);
+            ImGui::TableSetColumnIndex(4);
+            ImGui::Text("%016llX\n%016llX", (unsigned long long)hits[i].context.R8,
+                        (unsigned long long)hits[i].context.R9);
+            ImGui::TableSetColumnIndex(5);
+            ImGui::Text("%016llX %016llX\n%016llX %016llX",
+                        (unsigned long long)xmm_low(hits[i].context, 0),
+                        (unsigned long long)xmm_low(hits[i].context, 1),
+                        (unsigned long long)xmm_low(hits[i].context, 2),
+                        (unsigned long long)xmm_low(hits[i].context, 3));
+            ImGui::TableSetColumnIndex(6);
+            if (hits[i].stackWords) {
+                ImGui::Text("rsp %016llX", (unsigned long long)hits[i].context.Rsp);
+                ImGui::Text("[+0] %016llX [+8] %016llX",
+                            (unsigned long long)hits[i].stack[0],
+                            (unsigned long long)hits[i].stack[1]);
+                ImGui::Text("[+16] %016llX [+24] %016llX",
+                            (unsigned long long)hits[i].stack[2],
+                            (unsigned long long)hits[i].stack[3]);
+            } else {
+                ImGui::TextDisabled("rsp %016llX (no stack snapshot)",
+                                    (unsigned long long)hits[i].context.Rsp);
+            }
+            ImGui::TableSetColumnIndex(7);
             if (ImGui::SmallButton("Disasm")) {
                 // Point at the START of the writing instruction, not an arbitrary
                 // few bytes before the trap RIP (that used to land mid-instruction,

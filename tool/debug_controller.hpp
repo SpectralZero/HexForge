@@ -45,6 +45,9 @@ struct DebugOps {
     DWORD (*resume_thread)(void*, HANDLE) noexcept = nullptr;
     BOOL (*get_context)(void*, HANDLE, CONTEXT*) noexcept = nullptr;
     BOOL (*set_context)(void*, HANDLE, const CONTEXT*) noexcept = nullptr;
+    // Optional bounded remote read used to snapshot the hit stack. Models that
+    // do not provide it simply report zero captured stack words.
+    bool (*read_process)(void*, HANDLE, uintptr_t, void*, size_t) noexcept = nullptr;
     BOOL (*close_handle)(void*, HANDLE) noexcept = nullptr;
     DWORD (*last_error)(void*) noexcept = nullptr;
     // Opaque helpers such as Toolhelp may retain a failed snapshot close. Keep
@@ -128,10 +131,13 @@ struct DebugWatchSpec {
 };
 
 struct DebugHit {
+    static constexpr size_t kStackWords = 4;
     uintptr_t rip = 0;
     uint32_t tid = 0;
     uint64_t count = 0;
     CONTEXT context{};
+    uint64_t stack[kStackWords]{};
+    uint8_t stackWords = 0;
 };
 
 // Complete and Refused both prove resumable bytes. RecoveryPending explicitly

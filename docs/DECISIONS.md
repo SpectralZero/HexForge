@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-026](#adr-026) | Find Writes captures full hit context and a bounded stack window | Accepted |
 | [ADR-025](#adr-025) | Expert cave admission uses a decoded stack/flag effect model | Accepted |
 | [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Proposed |
 | [ADR-023](#adr-023) | Defer the interactive debugger, caller discovery and decompiler | Accepted (deferred) |
@@ -44,6 +45,31 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-026"></a>
+## ADR-026 — Find Writes captures full hit context and a bounded stack window
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** A hit used to surface only RIP, thread and count in the UI even
+  though the controller already requested `CONTEXT_FULL` for its ownership
+  checks. Without registers and stack, an entity pointer cannot be identified
+  and the operator must guess.
+- **Decision:** Keep the full register context on every hit and add a bounded
+  four-qword snapshot at `RSP`, read while the thread is stopped by the debug
+  event. The read is optional (`read_process` op); a model or a failed read
+  reports zero stack words instead of refusing the hit. The Find Writes table
+  shows RCX/RDX/R8/R9, the low 64 bits of XMM0–3, RSP and the four stack words,
+  and a right-click menu opens Hex or Struct at `[reg+offset]`.
+- **Consequences:** Entity discovery takes one hit instead of a manual address
+  copy. The snapshot adds one bounded remote read per hit; it never changes the
+  hit validity or the register evidence. XMM4–15 and full 128-bit lanes remain
+  stored in the context but are not displayed yet.
+- **Alternatives:** Read the stack later from the UI (rejected: memory can change
+  after the thread resumes); widen XMM display now (deferred: the low lanes cover
+  the common float argument case and the full context is already retained).
 
 ---
 

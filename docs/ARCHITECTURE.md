@@ -24,7 +24,7 @@ tests.
 | Patch admission | Certified PE origin, byte evidence, cave ownership | `tool/patch_admission.cpp`, `tool/leaf_cave.cpp` | `admit_patch`, `recheck_patch_admission`, `admit_leaf_cave` | PE reader, debugger |
 | Auto Asm | Script parse, two-pass resolve, body proof, publish, undo | `tool/autoasm.cpp`, `tool/app_worker.cpp`, `tool/ui_autoasm.cpp` | `asm_enable`, `asm_disable`, `replace_instructions` | admission, encoder, target |
 | Encoder / disasm | Emit bytes; decode and follow code | `src/mem/umf_asm.c`, `tool/ui_disasm.cpp` | `umf_asm_encode`, `asm_block` | Zydis |
-| Debugger watch | Hardware read/write watch, thread-stop barrier | `tool/debug_controller.cpp`, `tool/ui_watch.cpp` | `DebugController`, `DebugWatch`, `DebugHit` | Win32 debug API |
+| Debugger watch | Hardware read/write watch, thread-stop barrier, full hit context | `tool/debug_controller.cpp`, `tool/ui_watch.cpp` | `DebugController`, `DebugWatch`, `DebugHit` | Win32 debug API |
 | Trampoline engine | Prologue relocation, near pool, unwind, GC | `src/core/hooks/umf_trampoline_builder.c`, `umf_trampoline_pool.c`, `umf_unwind.c` | `umf_build_trampoline_code`, pool API | Zydis, unwind |
 | Hook strategies | Inline, IAT/EAT, vtable, HWBP, batch | `src/core/hooks/*.c` | `umf_hook_*` | trampoline engine |
 | Lua sandbox | Restricted VM, allocator, hook bridge, reload | `src/sandbox/umf_lua_sandbox.c`, `umf_lua_hook.c`, `umf_lua_reload.c` | `umf_lua_*`, `umf.hook` | Lua 5.4, hooks, IPC |

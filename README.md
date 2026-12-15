@@ -29,7 +29,7 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 | Area | What you get |
 |---|---|
 | **Scanner** | Typed value scans (i8–i64, float, double) with AVX2 fast paths, unknown-value scans, AOB and text scoping. |
-| **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address (opt-in; see [Known limitations](#known-limitations)). |
+| **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address, with full register context, a four-word stack snapshot, and `[reg+offset]` inspection in Hex/Struct (opt-in; see [Known limitations](#known-limitations)). |
 | **Disassembly** | Zydis decode, jump/call following, module+RVA navigation, persistent annotations. |
 | **Auto Asm** | Auto-assembler scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. An explicit Expert path admits decoded multi-instruction bodies. |
 | **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites. |

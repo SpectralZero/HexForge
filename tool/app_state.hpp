@@ -242,6 +242,8 @@ struct App {
     // (LLVM PR #115712). It is opt-in: the operator must acknowledge the
     // documented failure mode before a watch can start.
     bool watchRiskAck = false;
+    int watchSelected = -1;          // row whose captured context is being inspected
+    char watchInspectOff[16] = "20"; // signed hex offset for [reg+offset]
     // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
     bool autoTrackArmed = false;
     // Game values (health, ammo) live in heap memory, not inside the main module.
