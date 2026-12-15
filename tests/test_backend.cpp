@@ -3002,8 +3002,20 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   std::to_string(after) + " kept)");
             const size_t whole = self.first_scan_unknown(hx::ScanType::I32, true, nullptr, nullptr, 8000000, 0, 0);
             const auto all = self.results_snapshot(static_cast<size_t>(-1));
-            check(whole > 0 && std::find(all.begin(), all.end(), changed) != all.end(),
-                  "auto-track: a whole-process unknown scan includes heap addresses, not just modules");
+            // The whole-process scan is capped and address-ordered, so the specific
+            // heap vector above can fall past the cap depending on allocator layout.
+            // What the scan must guarantee is that it covers addresses outside every
+            // module (heap), not that one particular allocation was reached.
+            const auto mods = self.modules();
+            const auto outside_modules = [&](uintptr_t address) {
+                for (const auto& module : mods)
+                    if (address >= module.base && address - module.base < module.size) return false;
+                return true;
+            };
+            const bool heapHit = std::any_of(all.begin(), all.end(), outside_modules);
+            check(whole > 0 && heapHit,
+                  "auto-track: a whole-process unknown scan includes addresses outside modules, not just modules (" +
+                      std::to_string(whole) + " hits)");
             self.detach(&error);
         } else {
             check(false, "auto-track: could not attach to self: " + error);
