@@ -195,12 +195,12 @@ static void export_trainer(App& app) {
 // ── Trainer Wizard: a guided front-end over the scanner ──────────────────────
 
 
-// Import value cheats from a Cheat Engine .CT table. Fixed-address entries become
+// Import value cheats from an external .CT table. Fixed-address entries become
 // absolute value cheats; module-relative entries are resolved against the attached
 // modules' current base when possible. Pointer chains and scripts are reported,
 // never silently converted, because they need the user's own verification.
 static void import_ct_table(App& app) {
-    const std::string path = pick_file(false, L"Cheat Engine table (*.CT)\0*.CT\0All files\0*.*\0", L"CT");
+    const std::string path = pick_file(false, L"Table file (*.CT)\0*.CT\0All files\0*.*\0", L"CT");
     if (path.empty()) return;
     std::string bytes;
     std::string error;
@@ -433,7 +433,7 @@ void draw_trainer_tab(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Import .CT")) import_ct_table(app);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Import value cheats from a Cheat Engine .CT table.\n"
+        ImGui::SetTooltip("Import value cheats from an external .CT table.\n"
                           "Fixed-address and module-relative entries are added;\n"
                           "pointer chains and scripts are reported, not converted.");
     draw_ct_tree(app);

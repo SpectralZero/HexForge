@@ -31,11 +31,11 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 | **Scanner** | Typed value scans (i8–i64, float, double) with AVX2 fast paths, unknown-value scans, AOB and text scoping. |
 | **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address (opt-in; see [Known limitations](#known-limitations)). |
 | **Disassembly** | Zydis decode, jump/call following, module+RVA navigation, persistent annotations. |
-| **Auto Asm** | Cheat-Engine-style scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. |
+| **Auto Asm** | Auto-assembler scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. An explicit Expert path admits decoded multi-instruction bodies. |
 | **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites. |
 | **Lua engine** | Injected async sandbox: `read/write`, `aob`, `nop`/`restore`, pointer chains, typed cancellable `scan`, `hook`, per-frame `on_frame`, and an experimental monotonic speedhack. |
 | **Trainer** | Value, AOB-NOP, pointer-chain and Lua cheats with in-game overlay toggles; exports a standalone `.exe` that re-resolves its targets each session. |
-| **Structs** | ReClass-style object dissector with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
+| **Structs** | Struct-dissector view with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
 | **Overlay** | DirectX 11 in-game overlay that mirrors the trainer list and hotkeys. |
 
 ## Screenshots
@@ -232,10 +232,11 @@ Heavy release gate — runs every suite repeatedly with timeouts and crash-dump 
   detach under heavy thread churn, Windows can deliver a breakpoint exception after detach and
   terminate the target (an upstream OS/API limitation, not a HexForge write). HexForge fails
   closed; Find Writes is opt-in with a measured warning.
-- **Partial `.CT` import.** Cheat Engine tables import fixed-address and module-relative value
+- **Partial `.CT` import.** External table files import fixed-address and module-relative value
   cheats; pointer chains and AA scripts are reported, never auto-executed.
-- **Wide cave bodies.** The publisher admits a narrow, proven cave body by design. Widening it is
-  gated on a full flag/stack/continuation effect model.
+- **Cave body policy.** The default publisher admits only a proven leaf body. The explicit
+  Expert acknowledgement admits a body that decodes fully, keeps RSP balanced and ends on the
+  exact continuation; RIP-relative operands, unbalanced stacks and returns remain refused.
 - **Speedhack** perturbs the process clock; audio/physics can desync. Expert-gated, off by default.
 
 ## Contributing

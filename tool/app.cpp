@@ -2,7 +2,7 @@
 //
 // A real external memory tool: enumerate processes, attach for live memory,
 // inject the runtime, browse modules/regions, view & edit memory, and run a
-// Cheat-Engine-style first/next scanner. No simulation — every value is read
+// Value scanner with first/next narrowing. No simulation — every value is read
 // from the live target with ReadProcessMemory.
 
 #include "backend.hpp"

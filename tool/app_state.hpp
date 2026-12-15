@@ -169,6 +169,10 @@ struct App {
     std::vector<std::string> aaNotes;
     int aaErrLine = 0;
     bool aaErr = false;
+    // Admit a decoded, stack-balanced cave body that is wider than the default
+    // leaf form. Expert only removes the policy refusal; every structural check
+    // (decode, stack, continuation, branch targets, RIP-relative) still applies.
+    bool aaExpert = false;
 
     // Auto Asm runs its AOB/template work on this worker so a large module scan
     // cannot freeze the UI. The UI polls aaDone and publishes the result.

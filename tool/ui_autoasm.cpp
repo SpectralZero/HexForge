@@ -81,6 +81,13 @@ void draw_autoasm_tab(App& app) {
 
     ImGui::InputTextMultiline("##aacode", app.aaCode, sizeof(app.aaCode), ImVec2(-1, 270),
                               ImGuiInputTextFlags_AllowTabInput);
+    ImGui::Checkbox("Expert: admit a decoded, stack-balanced cave body", &app.aaExpert);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Allows flag writes, calls and internal branches when the body\n"
+                          "still decodes fully, keeps RSP balanced and ends on the exact\n"
+                          "continuation. RIP-relative operands and unbalanced bodies stay refused.");
+    ImGui::SameLine();
+    ImGui::TextDisabled("default: the proven leaf body only");
 
     // Launch the script on a worker. A large module AOB scan runs here, not on the
     // UI thread, and can be cancelled. The UI polls and publishes when it finishes.
@@ -91,6 +98,7 @@ void draw_autoasm_tab(App& app) {
         std::vector<hx::ActiveScript> busy = code_patch_owners(app);
         std::string source(app.aaCode);
         std::string name(app.aaName);
+        const bool expert = app.aaExpert;
         app.aaActive.reserve(app.aaActive.size() + 1);
         app.aaErr = false;
         app.aaErrLine = 0;
@@ -104,14 +112,14 @@ void draw_autoasm_tab(App& app) {
             app.aaJobDry = dry;
         }
         app.aaRunning = true;
-        app.aaThread = std::thread([&app, dry, busy = std::move(busy), source = std::move(source),
+        app.aaThread = std::thread([&app, dry, expert, busy = std::move(busy), source = std::move(source),
                                     name = std::move(name)]() mutable {
             hx::ActiveScript act;
             hx::AsmResult res;
             bool ok = false;
             try {
                 ok = hx::asm_enable(app.target, source, name, act, res, dry, &busy,
-                                    &app.aaCancel, &app.aaProgress);
+                                    &app.aaCancel, &app.aaProgress, expert);
             } catch (const std::bad_alloc&) {
                 res.error = "not enough memory to prepare this script";
             } catch (...) {
@@ -325,6 +333,6 @@ void draw_autoasm_tab(App& app) {
     }
 
     if (!app.aaActive.empty())
-        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the target (like Cheat Engine). "
+        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the target (by design). "
                             "Disable them first to restore the original code.");
 }

@@ -34,7 +34,7 @@ cmake --build build --config Debug --parallel
 | Scan returns millions of candidates | Unknown scan over a huge image, float noise | Narrow by module or writable scope; use changed/increased | `$env:HX_DATA_TEST_ONLY="core"; .\build\Debug\hexforge_data_test.exe` |
 | Hook installs but behavior never changes | Hook is observational (ADR-003), or the site is bypassed | Is the callback running? Is the value written elsewhere? | `$env:UMF_TEST_ONLY="lua_hook"; .\build\Debug\umf_test.exe` |
 | Hook install fails | No near trampoline, target bytes changed, or XFG | Trampoline pool errors; near-allocation alignment (ADR-014) | `$env:UMF_TEST_ONLY="trampoline_pool"; .\build\Debug\umf_test.exe` |
-| Cave body refused: "only a verified stack-unchanged leaf body" | Certified publisher accepts one 10-byte body (ADR-002) | Re-read the refusal; it is a policy, not an encoder error | Auto Asm -> Check; `$env:HX_ASM_DIAG=1` |
+| Cave body refused: flags/calls/branches | The default policy admits the proven leaf body; a wider body needs the Expert acknowledgement (ADR-025) | Re-read the refusal. Structural refusals (stack, RIP-relative, wrong continuation) cannot be bypassed. | `$env:HX_CAVE_DIAG=1`; Auto Asm -> Check |
 | Cave allocation refused | No executable region within reach, granularity alignment, ownership conflict | Error text; address range of the site | `$env:HX_ASM_DIAG=1`; `.\build\Debug\hexforge_data_test.exe` |
 | Patch refused: origin not patchable | Address is outside a certified PE image or in an uncertified mapping | Use module+RVA, not a private address | `.\build\Debug\hexforge_patch_admission_test.exe` |
 | Patch refused: original bytes changed | Another writer or a stale site | Re-resolve the AOB; do not reuse an old address | `.\build\Debug\hexforge_patch_admission_test.exe` |
@@ -58,6 +58,7 @@ cmake --build build --config Debug --parallel
 | `HX_NO_DETACH_FLUSH` | Disables the pre-detach flush (diagnosis only). |
 | `HX_FIXTURE_STEP_TRACE` | Vectored step trace in the debugger fixture. |
 | `HX_ASM_DIAG` | Extra Auto Asm diagnostics on failure. |
+| `HX_CAVE_DIAG` | Print each decoded cave-body instruction and its effect flags. |
 | `HX_WRITE_GOLDEN` | Regenerate the golden struct header; review the diff before committing. |
 
 ## Reproduce before fixing

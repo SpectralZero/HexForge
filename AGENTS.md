@@ -149,7 +149,7 @@ Trainer tab.
 
 | Question | Start here |
 |---|---|
-| Why is a cave body refused? | `tool/autoasm.cpp` (`verify_leaf_cave`), `tool/patch_admission.cpp` |
+| Why is a cave body refused? | `tool/autoasm.cpp` (`verify_cave_body`), `tool/code_effects.cpp`, ADR-025 |
 | Why is a patch refused? | `tool/patch_admission.cpp`, `docs/DECISIONS.md` ADR-002/013 |
 | Why did Find Writes kill the target? | `tool/debug_controller.cpp`, ADR-004/012, `docs/DEBUG_PLAYBOOK.md` |
 | Why does a Lua hook not change behavior? | `src/sandbox/umf_lua_hook.c`, ADR-003/024 |

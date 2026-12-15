@@ -19,6 +19,10 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-025](#adr-025) | Expert cave admission uses a decoded stack/flag effect model | Accepted |
+| [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Proposed |
+| [ADR-023](#adr-023) | Defer the interactive debugger, caller discovery and decompiler | Accepted (deferred) |
+| [ADR-022](#adr-022) | Widen the certified cave publisher with an effect model | Superseded by ADR-025 |
 | [ADR-021](#adr-021) | No third-party product names in user-facing content | Accepted |
 | [ADR-020](#adr-020) | Keep the project map live, not hand-maintained | Accepted |
 | [ADR-019](#adr-019) | Lua trainer cheats stay Studio-only | Accepted |
@@ -38,8 +42,43 @@ rediscovering the constraints.
 | [ADR-005](#adr-005) | CI tests run RelWithDebInfo | Accepted |
 | [ADR-004](#adr-004) | Find Writes is opt-in and feature-scoped | Accepted |
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
-| [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Accepted |
+| [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-025"></a>
+## ADR-025 — Expert cave admission uses a decoded stack/flag effect model
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** ADR-002 admitted one 10-byte leaf body, which blocked multi-
+  instruction float/conditional logic. The encoder already emits SSE, integer
+  arithmetic, conditional branches and calls, and `replace_instructions` already
+  had a flag/stack model. The missing piece was an admission proof for a cave
+  body, not more encoding.
+- **Decision:** `analyze_cave_body` decodes the whole body and requires: every
+  instruction decodes; RSP has the same value at the terminal jump as at entry;
+  the terminal instruction is a direct jump to the exact continuation; every
+  other direct branch lands inside the body or on the continuation; no
+  `ret`/`leave`/`enter`/interrupt/halt; and no RIP-relative memory operand. It
+  reports flag writes, calls, internal branches and a `pushfq`/`popfq` wrapper.
+  `verify_cave_body` admits the body under an explicit Expert acknowledgement;
+  without it, a body that writes flags, calls, or branches internally is refused.
+  The structural checks are never bypassed, including in Expert mode. The leaf
+  body remains the default and still passes without acknowledgement.
+- **Consequences:** Auto Asm can publish conditional/float logic that keeps the
+  stack balanced and returns to the continuation. The live code-write probe
+  proves a flag-writing body is refused by default, admitted under Expert, runs
+  in a threaded child (returns the expected value), produces zero bad results and
+  disables to the exact original bytes. Calls are admitted only under Expert and
+  only when the cave itself has no return; the callee's ABI is the author's
+  responsibility. The publish check is not re-derived on undo, but the cave is
+  retained immutable and the entry undo restores exact bytes.
+- **Alternatives:** Keep leaf-only (rejected: blocks the target workflow); allow
+  any body under Expert (rejected: structural corruption is not a policy choice);
+  require a full control-flow graph before allowing branches (deferred; direct
+  branches are resolved and bounded, indirect branches are refused).
 
 ---
 
@@ -157,7 +196,7 @@ rediscovering the constraints.
   safe mode.
 - **Consequences:** Authors can encode more logic than they can publish through
   the certified path. That gap is deliberate and is closed only by an effect
-  model (tracked as ADR-022), not by removing checks.
+  model (ADR-025), not by removing checks.
 - **Alternatives:** Publish whatever the encoder accepts (rejected: no effect
   proof); freeze the encoder (rejected: blocks legitimate research).
 
@@ -430,10 +469,11 @@ rediscovering the constraints.
   (`mov eax, imm32; ret`, the 10-byte form, and a 25-byte poll form). Everything
   else is refused with an explicit message. The wider authoring paths
   (`replace_instructions`, raw detour) are separate and carry their own checks or
-  an explicit acknowledgement.
+  an explicit acknowledgement. Widening the certified path is governed by
+  ADR-025.
 - **Consequences:** Multi-instruction cave logic through the certified path is
-  blocked by design until an effect model exists. The refusal is a safety
-  property, not an unfinished encoder. ADR-022 tracks the widening plan.
+  blocked by default until the Expert acknowledgement is given. The refusal is a
+  safety property, not an unfinished encoder. ADR-025 defines the widened path.
 - **Alternatives:** Admit any assembled body (rejected: no stack/flag proof);
   allow an undocumented override (rejected: becomes the default in practice).
 
@@ -461,10 +501,10 @@ rediscovering the constraints.
 ---
 
 <a id="adr-022"></a>
-## ADR-022 — Widen the certified cave publisher with an effect model (planned)
+## ADR-022 — Widen the certified cave publisher with an effect model (superseded)
 
 - **Date:** 2026-12-15
-- **Status:** Proposed
+- **Status:** Superseded by ADR-025
 - **Context:** ADR-002 blocks multi-instruction logic. The runtime already has a
   prologue relocator, near trampoline pool and unwind registration; the encoder
   already supports SSE, conditional branches and calls.

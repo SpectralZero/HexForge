@@ -3,7 +3,7 @@
 // A single, reusable executable: "Export Trainer" in the main tool copies this
 // exe and appends the chosen cheat table as an overlay (see trainer.cpp). On
 // launch the runner reads that embedded table, auto-attaches to the named game,
-// and presents a small FLiNG-style window: a feature list with hotkeys where
+// and presents a compact hotkey window: a feature list with hotkeys where
 // Toggle cheats lock a value on/off and Set-once cheats write a value when fired.
 //
 // No scanner, no injection — just the cheats the author already found. Shareable

@@ -22,7 +22,7 @@ tests.
 | Target access | Process/module sessions, memory, write journal | `tool/backend.cpp`, `tool/backend.hpp` | `Target`, `TargetSessionPin` | Win32, Zydis |
 | Scanner | Typed and unknown scans, AOB, pointer scan | `tool/backend.cpp`, `src/mem/umf_scan.c`, `tool/pointer_index.cpp` | `Target::scan`, `umf_scan_*` | memory layer |
 | Patch admission | Certified PE origin, byte evidence, cave ownership | `tool/patch_admission.cpp`, `tool/leaf_cave.cpp` | `admit_patch`, `recheck_patch_admission`, `admit_leaf_cave` | PE reader, debugger |
-| Auto Asm | Script parse, two-pass resolve, publish, undo | `tool/autoasm.cpp`, `tool/app_worker.cpp`, `tool/ui_autoasm.cpp` | `asm_enable`, `asm_disable`, `replace_instructions` | admission, encoder, target |
+| Auto Asm | Script parse, two-pass resolve, body proof, publish, undo | `tool/autoasm.cpp`, `tool/app_worker.cpp`, `tool/ui_autoasm.cpp` | `asm_enable`, `asm_disable`, `replace_instructions` | admission, encoder, target |
 | Encoder / disasm | Emit bytes; decode and follow code | `src/mem/umf_asm.c`, `tool/ui_disasm.cpp` | `umf_asm_encode`, `asm_block` | Zydis |
 | Debugger watch | Hardware read/write watch, thread-stop barrier | `tool/debug_controller.cpp`, `tool/ui_watch.cpp` | `DebugController`, `DebugWatch`, `DebugHit` | Win32 debug API |
 | Trampoline engine | Prologue relocation, near pool, unwind, GC | `src/core/hooks/umf_trampoline_builder.c`, `umf_trampoline_pool.c`, `umf_unwind.c` | `umf_build_trampoline_code`, pool API | Zydis, unwind |

@@ -1,6 +1,6 @@
 #pragma once
 
-// Wildcard-aware code signatures (the "FLiNG-grade" AOB).
+// Wildcard-aware code signatures (high-confidence AOB).
 //
 // A literal byte dump of an instruction sequence stops matching the moment the
 // game is rebuilt, because the bytes it contains include branch displacements and

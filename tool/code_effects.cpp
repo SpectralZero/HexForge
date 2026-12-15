@@ -2,6 +2,9 @@
 
 #include <Zydis/Zydis.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace hx {
 
 bool mnemonic_is_flag_neutral(uint16_t m) noexcept {
@@ -134,6 +137,184 @@ CodeEffects analyze_code(const uint8_t* code, size_t length) {
             effects.detail = "unbalanced push/pop (" + std::to_string(pushes) + " pushed, " +
                              std::to_string(pops) + " popped)";
     }
+    return effects;
+}
+
+namespace {
+
+bool is_rsp_operand(const ZydisDecodedOperand& op) noexcept {
+    return op.type == ZYDIS_OPERAND_TYPE_REGISTER && is_rsp(op.reg.value);
+}
+
+bool writes_rsp(const ZydisDecodedInstruction& ins, const ZydisDecodedOperand* ops) noexcept {
+    for (ZyanU8 i = 0; i < ins.operand_count_visible; ++i) {
+        if (is_rsp_operand(ops[i]) &&
+            (ops[i].actions & (ZYDIS_OPERAND_ACTION_WRITE | ZYDIS_OPERAND_ACTION_CONDWRITE)))
+            return true;
+    }
+    return false;
+}
+
+bool is_hard_stack_break(ZydisMnemonic m) noexcept {
+    switch (m) {
+        case ZYDIS_MNEMONIC_RET:
+        case ZYDIS_MNEMONIC_LEAVE:
+        case ZYDIS_MNEMONIC_ENTER:
+        case ZYDIS_MNEMONIC_INT:
+        case ZYDIS_MNEMONIC_INT1:
+        case ZYDIS_MNEMONIC_INT3:
+        case ZYDIS_MNEMONIC_IRET:
+        case ZYDIS_MNEMONIC_IRETD:
+        case ZYDIS_MNEMONIC_IRETQ:
+        case ZYDIS_MNEMONIC_SYSCALL:
+        case ZYDIS_MNEMONIC_SYSRET:
+        case ZYDIS_MNEMONIC_HLT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+CaveBodyEffects analyze_cave_body(const uint8_t* body, size_t size,
+                                  uintptr_t cave, uintptr_t continuation) {
+    CaveBodyEffects effects;
+    effects.writesFlags = false;
+    if (!body || size == 0) {
+        effects.reason = "the cave body is empty";
+        return effects;
+    }
+
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+
+    int64_t rsp_delta = 0;
+    bool saw_instruction = false;
+    bool unsupported_rsp = false;
+    ZydisMnemonic first_mnemonic = ZYDIS_MNEMONIC_INVALID;
+    ZydisMnemonic before_final = ZYDIS_MNEMONIC_INVALID;
+    size_t offset = 0;
+
+    while (offset < size) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, body + offset, size - offset, &ins, ops))) {
+            effects.reason = "the cave body has an undecodable instruction at +" +
+                             std::to_string(offset);
+            return effects;
+        }
+        saw_instruction = true;
+        const auto mnemonic = static_cast<ZydisMnemonic>(ins.mnemonic);
+        const bool final = offset + ins.length == size;
+
+        if (is_hard_stack_break(mnemonic)) {
+            effects.reason = "the cave body contains a return/leave/interrupt that would consume the caller's frame";
+            return effects;
+        }
+
+        for (ZyanU8 i = 0; i < ins.operand_count_visible; ++i) {
+            const auto& op = ops[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
+                effects.hasRipRelative = true;
+                if (effects.reason.empty())
+                    effects.reason = "RIP-relative memory in the cave body would address the cave, not the original data";
+            }
+        }
+
+        if (ins.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) {
+            uintptr_t target = 0;
+            const bool direct = ins.operand_count_visible > 0 &&
+                                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                                ops[0].imm.is_relative &&
+                                ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &ops[0], cave + offset, &target));
+            if (mnemonic == ZYDIS_MNEMONIC_CALL) {
+                effects.hasCall = true;
+            } else if (!direct) {
+                effects.reason = "the cave body has an indirect branch that cannot be proven to return";
+                return effects;
+            } else if (final) {
+                if (mnemonic != ZYDIS_MNEMONIC_JMP || target != continuation) {
+                    effects.reason = "the cave body must end with a direct jump to the exact continuation";
+                    return effects;
+                }
+                effects.endsAtContinuation = true;
+            } else {
+                effects.hasBranch = true;
+                const bool inside = target >= cave && target < cave + size;
+                if (!inside && target != continuation) {
+                    effects.branchesStayInside = false;
+                    if (effects.reason.empty())
+                        effects.reason = "an internal branch leaves the cave body";
+                }
+            }
+        } else if (final) {
+            effects.reason = "the cave body must end with a jump to the exact continuation";
+            return effects;
+        }
+
+        if (mnemonic == ZYDIS_MNEMONIC_PUSH || mnemonic == ZYDIS_MNEMONIC_PUSHFQ ||
+            mnemonic == ZYDIS_MNEMONIC_PUSHF) {
+            rsp_delta -= 8;
+        } else if (mnemonic == ZYDIS_MNEMONIC_POP || mnemonic == ZYDIS_MNEMONIC_POPFQ ||
+                   mnemonic == ZYDIS_MNEMONIC_POPF) {
+            rsp_delta += 8;
+            if (ins.operand_count_visible > 0 && is_rsp_operand(ops[0]))
+                unsupported_rsp = true;   // pop rsp takes its value from memory
+        } else if (mnemonic == ZYDIS_MNEMONIC_SUB || mnemonic == ZYDIS_MNEMONIC_ADD) {
+            if (ins.operand_count_visible >= 2 && is_rsp_operand(ops[0])) {
+                if (ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[1].imm.is_relative) {
+                    const int64_t amount = static_cast<int64_t>(ops[1].imm.value.u);
+                    rsp_delta += (mnemonic == ZYDIS_MNEMONIC_SUB) ? -amount : amount;
+                } else {
+                    unsupported_rsp = true;
+                }
+            }
+        } else if (mnemonic != ZYDIS_MNEMONIC_CALL && writes_rsp(ins, ops)) {
+            unsupported_rsp = true;
+        }
+
+        if (mnemonic == ZYDIS_MNEMONIC_CALL ||
+            (ins.meta.branch_type == ZYDIS_BRANCH_TYPE_NONE &&
+             !mnemonic_is_flag_neutral(ins.mnemonic)))
+            effects.writesFlags = true;
+        if (std::getenv("HX_CAVE_DIAG"))
+            std::fprintf(stderr, "[cave] +%zu mnemonic=%u len=%u branch=%d flags=%d\n",
+                         offset, (unsigned)ins.mnemonic, (unsigned)ins.length,
+                         (int)ins.meta.branch_type, effects.writesFlags ? 1 : 0);
+
+        if (offset == 0) first_mnemonic = mnemonic;
+        if (!final) before_final = mnemonic;
+        offset += ins.length;
+    }
+
+    if (!saw_instruction) {
+        effects.reason = "the cave body has no instructions";
+        return effects;
+    }
+    if (!effects.endsAtContinuation) {
+        if (effects.reason.empty())
+            effects.reason = "the cave body does not end on the exact continuation";
+        return effects;
+    }
+    if (first_mnemonic == ZYDIS_MNEMONIC_PUSHFQ &&
+        before_final == ZYDIS_MNEMONIC_POPFQ) {
+        effects.flagsPreserved = true;
+        effects.writesFlags = false;
+    }
+    if (unsupported_rsp) {
+        effects.reason = "the cave body writes RSP in a form that cannot be proven balanced";
+        return effects;
+    }
+    effects.stackBalanced = rsp_delta == 0;
+    if (!effects.stackBalanced) {
+        effects.reason = "the cave body changes RSP by " + std::to_string(rsp_delta) +
+                         " bytes before the continuation";
+        return effects;
+    }
+    effects.decoded = true;
+    if (!effects.hasRipRelative && effects.branchesStayInside)
+        effects.reason.clear();
     return effects;
 }
 

@@ -37,6 +37,33 @@ struct CodeEffects {
 // instructions being replaced).
 CodeEffects analyze_code(const uint8_t* code, size_t length);
 
+// Effect model for a cave body that must return to an exact continuation.
+//
+// A body is admissible only when every instruction decodes, RSP has the same
+// value at the terminal jump as at entry, and the terminal instruction is a
+// direct jump to `continuation`. The analysis also reports the properties that
+// the policy layer may accept only under an explicit expert acknowledgement:
+// flag writes, calls, internal branches, and RIP-relative operands (which are
+// always refused because the bytes would address the cave, not the original
+// data).
+struct CaveBodyEffects {
+    bool decoded = false;
+    bool stackBalanced = false;
+    bool endsAtContinuation = false;
+    bool branchesStayInside = true;
+    bool writesFlags = true;      // conservative default
+    bool flagsPreserved = false;  // pushfq ... popfq wrapper
+    bool hasCall = false;
+    bool hasBranch = false;       // any branch other than the terminal jump
+    bool hasRipRelative = false;
+    std::string reason;           // first refusal reason
+};
+
+// `cave` is the address the body will execute at; `continuation` is the address
+// the terminal jump must reach. Pure and process-free.
+CaveBodyEffects analyze_cave_body(const uint8_t* body, size_t size,
+                                  uintptr_t cave, uintptr_t continuation);
+
 // True when the instruction is known NOT to modify the CPU flags. Anything not
 // on this explicit list is reported as flag-writing.
 bool mnemonic_is_flag_neutral(uint16_t zydis_mnemonic) noexcept;

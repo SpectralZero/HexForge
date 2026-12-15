@@ -83,7 +83,7 @@ $env:HX_DATA_TEST_ONLY="native"; .\build\Debug\hexforge_data_test.exe
 | UI stack depth | `hexforge_ui_stack_test.exe` | No `0xC00000FD` in deep Studio paths. | `.\build\Debug\hexforge_ui_stack_test.exe` |
 | Injection ownership | `hexforge_injection_test.exe` | Load path, patch admission glue, string replace, cleanup. | `.\build\Debug\hexforge_injection_test.exe` |
 | Native debugger | `hexforge_debugger_native_test.exe` | Real debug loop, detach window classification. | `.\build\Debug\hexforge_debugger_native_test.exe` |
-| Thread-stopped write | `hexforge_code_write_probe.exe` | Code write under stopped threads and exact restore. | `.\build\Debug\hexforge_code_write_probe.exe` |
+| Thread-stopped write | `hexforge_code_write_probe.exe` | Code write under stopped threads, exact restore, and the live Expert cave publish/execute/disable cycle. | `.\build\Debug\hexforge_code_write_probe.exe` |
 | 32-bit detection | `hexforge_32bit_probe.exe` | Architecture refusal path. | `.\build\Debug\hexforge_32bit_probe.exe` |
 | Scan benchmark | `hexforge_scan_bench.exe` | AVX2 path equals scalar and stays within budget. | `.\build\Debug\hexforge_scan_bench.exe` |
 | Studio selftest | `hexforge_tool.exe --selftest` | Assembler, trainer, debugwatch and close/undo fixtures. | `.\build\Debug\hexforge_tool.exe --selftest` |
