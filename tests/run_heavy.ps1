@@ -101,8 +101,16 @@ for ($iter = 1; $iter -le $Iterations; ++$iter) {
             Remove-Item -LiteralPath (Join-Path $bin 'hexforge-selftest.txt') -ErrorAction SilentlyContinue
             $p = Start-Process -FilePath $exe -ArgumentList $test.Args -WorkingDirectory $bin -PassThru
         } else {
-            $p = Start-Process -FilePath $exe -ArgumentList $test.Args -WorkingDirectory $bin `
-                               -RedirectStandardOutput $outPath -RedirectStandardError $errPath -PassThru
+            # -ArgumentList rejects an empty array, so only pass it when non-empty.
+            $launch = @{
+                FilePath         = $exe
+                WorkingDirectory = $bin
+                RedirectStandardOutput = $outPath
+                RedirectStandardError  = $errPath
+                PassThru         = $true
+            }
+            if ($test.Args -and $test.Args.Count -gt 0) { $launch.ArgumentList = $test.Args }
+            $p = Start-Process @launch
         }
         if ($null -eq $p) {
             $failures.Add("$($test.Name): could not start (elevation?)")
