@@ -1525,7 +1525,7 @@ static void drawUI(App& app) {
         page("Disasm", tabFlags("Disasm"), draw_disasm_tab);
         page("Auto Asm", tabFlags("Auto Asm"), draw_autoasm_tab);
         page("Hex", tabFlags("Hex"), draw_hex_tab);
-        page("Struct", 0, draw_struct_tab);
+        page("Struct", tabFlags("Struct"), draw_struct_tab);
         page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, draw_modules_tab);
         page("Runtime", 0, draw_runtime_tab);
