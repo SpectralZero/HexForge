@@ -672,9 +672,9 @@ rediscovering the constraints.
   relaxes only the cosmetic section-table layout checks (order, RVA/file
   alignment, unrelated raw overlap, and the rounded `SizeOfImage` equality). It
   keeps every bound/overflow check, the `SizeOfImage == module.size` identity,
-  and the requirement that the origin, entrypoint, every `RUNTIME_FUNCTION`
-  range and every unwind record resolve to exactly one initialized section with
-  the expected code/metadata classification. The certificate records the mode so
+  and the requirement that the origin, every `RUNTIME_FUNCTION` range and every
+  unwind record resolve to exactly one initialized section with the expected
+  code/metadata classification. The certificate records the mode so
   `recheck_patch_admission` re-inspects with the same tolerance; all mapping,
   session, byte-state and undo gates are unchanged. Non-Expert admission stays
   strict.
@@ -687,6 +687,16 @@ rediscovering the constraints.
   provenance and pdata/unwind validation); whitelist a vendor image name
   (rejected: brittle and spoofable); relax the checks for everyone (rejected:
   weakens the default admission contract).
+
+**Amendment (v1.2.1).** The optional header's `AddressOfEntryPoint` is image
+metadata, not the patch origin. Packers routinely strip `IMAGE_SCN_CNT_CODE`
+from the real code section, so the declared entry point lands outside every
+"code" section while the mapped code is executable and the origin's own
+provenance is valid. Expert `vendorTolerant` admission now skips the
+entry-point-in-code-section check entirely; strict admission keeps it and names
+the exact field, RVA and section flags in the refusal. The origin's section,
+`RUNTIME_FUNCTION`, unwind, mapping, session and byte-state checks are unchanged
+and still fail closed.
 
 ---
 

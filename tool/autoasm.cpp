@@ -1815,7 +1815,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         }
         const auto admitted = admit_patch(state->source, request, expert);
         if (!admitted) {
-            std::string reason = admitted.status.reason ? admitted.status.reason : "admission refused";
+            std::string reason = admitted.status.reason_text();
             // Name the offending address, and add guidance only for the refusal
             // that actually means "this is not a module address". A section-table
             // refusal can happen on a valid in-module origin (vendor PE layout),
@@ -1876,7 +1876,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         if (!stopped.complete || !recheck_script_prerequisites(state->session, state->prerequisites, error, cancel)) return DebugWorkResult::Refused;
         for (const auto& patch : state->patches) {
             const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Original);
-            if (!checked) { error = checked.reason; return DebugWorkResult::Refused; }
+            if (!checked) { error = checked.reason_text(); return DebugWorkResult::Refused; }
         }
         for (const auto& cave : state->caves) {
             state->memoryAttempted = true;
@@ -1959,7 +1959,7 @@ bool asm_disable(Target& t, ActiveScript& s, std::string* error) {
                         continue;
                     }
                     const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Installed);
-                    if (!checked) { failure = checked.reason; return DebugWorkResult::Refused; }
+                    if (!checked) { failure = checked.reason_text(); return DebugWorkResult::Refused; }
                 }
                 return restore_script_state(state, threads, failure);
             }, [state](const auto& threads, std::string& failure) { return restore_script_state(state, threads, failure); }, failure)) {

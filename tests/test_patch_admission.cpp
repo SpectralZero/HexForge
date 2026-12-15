@@ -272,7 +272,7 @@ void expect_refusal(const Check& check, const std::string& label, const std::sha
     const auto maps = image->mappings;
     const auto modules = image->modules;
     const auto result = hx::admit_patch(image->source(), request);
-    check(!result && !result.certificate && result.status.reason && !static_cast<bool>(result.status) &&
+    check(!result && !result.certificate && result.status.reason_text()[0] && !static_cast<bool>(result.status) &&
           (expected == Code::Accepted || result.status.code == expected) && image->bytes == bytes &&
           image->mappings == maps && image->modules == modules, "admission: " + label);
 }
@@ -1035,7 +1035,24 @@ void vendor_pe_layout_tests(const Check& check) {
     const auto tolerantResult = hx::admit_patch(tolerant->source(), request, true);
     check(static_cast<bool>(tolerantResult) && tolerantResult.certificate,
           std::string("admission vendor layout: Expert tolerance admits a valid origin despite benign section-table anomalies: ") +
-              (tolerantResult.status.reason ? tolerantResult.status.reason : "ok"));
+              (tolerantResult.status.reason_text()[0] ? tolerantResult.status.reason_text() : "ok"));
+
+    // The optional-header AddressOfEntryPoint is image metadata, not the patch
+    // origin. Vendor packers move it into data (or strip the code characteristic
+    // from .text), so strict admission refuses the image while Expert tolerance
+    // still certifies the origin and names the exact field when it does refuse.
+    for (const uint32_t entry : {0x2000u, 0x4FF0u}) {
+        auto image = std::make_shared<ReadOnlyImage>();
+        put32(image->bytes, kOptional + 16, entry);
+        const auto strictEntry = hx::admit_patch(image->source(), request);
+        check(!strictEntry && strictEntry.status.code == Code::InvalidPeImage &&
+                  std::string(strictEntry.status.reason_text()).find("AddressOfEntryPoint") != std::string::npos,
+              "admission vendor layout: strict admission names the PE AddressOfEntryPoint field it refused");
+        const auto tolerantEntry = hx::admit_patch(image->source(), request, true);
+        check(static_cast<bool>(tolerantEntry) && tolerantEntry.certificate,
+              std::string("admission vendor layout: Expert tolerance admits the origin regardless of PE AddressOfEntryPoint: ") +
+                  tolerantEntry.status.reason_text());
+    }
 
     // Tolerance never guesses provenance: if the origin itself is covered by two
     // overlapping sections, both modes still refuse.

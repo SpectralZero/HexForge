@@ -1,6 +1,7 @@
 #include "patch_admission.hpp"
 #include <Zydis/Zydis.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -29,8 +30,10 @@ constexpr size_t kOptionalSize = 240;
 constexpr size_t kSectionSize = 40;
 constexpr size_t kRuntimeFunctionSize = 12;
 
-PatchAdmissionStatus accepted() noexcept { return {PatchAdmissionCode::Accepted, nullptr}; }
-PatchAdmissionStatus refuse(PatchAdmissionCode code, const char* reason) noexcept { return {code, reason}; }
+PatchAdmissionStatus accepted() noexcept { return {PatchAdmissionCode::Accepted, {}, "accepted"}; }
+PatchAdmissionStatus refuse(PatchAdmissionCode code, const char* reason) noexcept {
+    return {code, {}, reason};
+}
 
 bool range_end(uintptr_t address, size_t size, uintptr_t& end) noexcept {
     if (!address || address >= kUserEnd || !size || size > kUserEnd - address) return false;
@@ -217,6 +220,25 @@ bool find_section(const std::vector<Section>& sections, uint32_t rva, size_t siz
     return true;
 }
 
+// Names the exact optional-header field, value and section characteristic in
+// the refusal, because this check is about the PE's declared AddressOfEntryPoint
+// and never about the patch origin the caller asked to certify.
+PatchAdmissionStatus refuse_entry_point(uint32_t entry, const Section* section) noexcept {
+    PatchAdmissionStatus status;
+    status.code = PatchAdmissionCode::InvalidPeImage;
+    if (section)
+        std::snprintf(status.detail, sizeof status.detail,
+                      "PE AddressOfEntryPoint RVA 0x%X is in a section with flags 0x%X (no code characteristic); "
+                      "the patch origin is verified separately, and Expert vendor tolerance skips this check",
+                      entry, section->flags);
+    else
+        std::snprintf(status.detail, sizeof status.detail,
+                      "PE AddressOfEntryPoint RVA 0x%X is outside any initialized section; "
+                      "the patch origin is verified separately, and Expert vendor tolerance skips this check",
+                      entry);
+    return status;
+}
+
 PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vector<Section>& sections,
                                    bool vendorTolerant) {
     const auto* headers = data.headers.data();
@@ -271,10 +293,21 @@ PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vec
     }
     if (!vendorTolerant && previousEnd != data.pe.sizeOfImage)
         return refuse(PatchAdmissionCode::InvalidPeImage, "SizeOfImage does not describe the checked sections");
+    // The optional-header AddressOfEntryPoint is metadata about the image, not
+    // about the origin we were asked to certify. Vendor packers routinely strip
+    // IMAGE_SCN_CNT_CODE from the real code section, so the declared entry point
+    // lands outside every "code" section while the mapped code stays executable.
+    // Expert vendor tolerance therefore skips this check entirely; the origin's
+    // own section provenance, certified function prefix and mapping identity are
+    // still verified fail-closed. Strict admission keeps the clean-image check.
     const uint32_t entry = u32(optional + 16);
-    uint16_t entrySection = 0;
-    if (entry && (!find_section(sections, entry, 1, entrySection) || !code_section(sections[entrySection])))
-        return refuse(PatchAdmissionCode::InvalidPeImage, "PE entrypoint is outside a code section");
+    if (!vendorTolerant && entry) {
+        uint16_t entrySection = 0;
+        if (!find_section(sections, entry, 1, entrySection))
+            return refuse_entry_point(entry, nullptr);
+        if (!code_section(sections[entrySection]))
+            return refuse_entry_point(entry, &sections[entrySection]);
+    }
     for (size_t i = 0; i < 16; ++i) {
         const uint32_t rva = u32(optional + 112 + i * 8);
         const uint32_t size = u32(optional + 116 + i * 8);

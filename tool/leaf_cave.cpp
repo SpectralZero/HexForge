@@ -21,8 +21,8 @@ constexpr uint32_t kExecute = 0x20000000;
 constexpr uint32_t kRead = 0x40000000;
 constexpr uint32_t kWrite = 0x80000000;
 
-PatchAdmissionStatus good() noexcept { return {PatchAdmissionCode::Accepted, nullptr}; }
-PatchAdmissionStatus bad(PatchAdmissionCode code, const char* text) noexcept { return {code, text}; }
+PatchAdmissionStatus good() noexcept { return {PatchAdmissionCode::Accepted, {}, "accepted"}; }
+PatchAdmissionStatus bad(PatchAdmissionCode code, const char* text) noexcept { return {code, {}, text}; }
 
 bool end_of(uintptr_t address, size_t size, uintptr_t& end) noexcept {
     if (!address || address >= kUserEnd || !size || size > kUserEnd - address) return false;

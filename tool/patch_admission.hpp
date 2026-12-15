@@ -118,8 +118,14 @@ enum class PatchAdmissionCode {
 
 struct PatchAdmissionStatus {
     PatchAdmissionCode code = PatchAdmissionCode::InvalidRequest;
-    const char* reason = "no admission result";
+    // Bounded, allocation-free diagnostic text. A refusal sets either a static
+    // literal or this buffer (which can name exact RVAs/flags); reason_text()
+    // always reads the owning object's own bytes, so a status copied out of a
+    // noexcept path never dangles.
+    char detail[192] = {};
+    const char* literal = "no admission result";
     explicit operator bool() const noexcept { return code == PatchAdmissionCode::Accepted; }
+    const char* reason_text() const noexcept { return detail[0] ? detail : literal; }
 };
 
 // Offsets enumerate instruction starts and the exclusive function-end sentinel,
