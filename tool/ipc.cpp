@@ -7,6 +7,9 @@
 
 namespace hx {
 
+// Matches the runtime's newline-delimited request limit (ADR-010).
+static constexpr size_t kMaxRequestLine = 1024u * 1024u;
+
 bool RuntimeClient::connect(uint32_t pid, std::string& err) {
     disconnect();
     std::string name = "\\\\.\\pipe\\umf-studio-" + std::to_string(pid);
@@ -96,13 +99,19 @@ bool RuntimeClient::send_request(uint64_t id, const std::string& method,
         err = "not connected to a runtime";
         return false;
     }
-    char req[8192];
-    int n = snprintf(req, sizeof(req),
-                     "{\"jsonrpc\":\"2.0\",\"id\":%llu,\"method\":\"%s\",\"params\":%s}\n",
-                     (unsigned long long)id, method.c_str(),
-                     paramsJson.empty() ? "null" : paramsJson.c_str());
+    // Build the whole request without a fixed stack buffer: evalLua carries an
+    // arbitrary script, and a silent snprintf truncation used to cut large files
+    // mid-chunk (and then write past the buffer using the untruncated length).
+    std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                      ",\"method\":\"" + method + "\",\"params\":" +
+                      (paramsJson.empty() ? "null" : paramsJson) + "}\n";
+    if (req.size() > kMaxRequestLine) {
+        err = "request exceeds the 1 MiB IPC line limit";
+        return false;
+    }
     DWORD written = 0;
-    if (!WriteFile(pipe_, req, (DWORD)n, &written, nullptr) || written != (DWORD)n) {
+    const DWORD toWrite = static_cast<DWORD>(req.size());
+    if (!WriteFile(pipe_, req.data(), toWrite, &written, nullptr) || written != toWrite) {
         err = "pipe write failed";
         return false;
     }
