@@ -318,6 +318,26 @@ def render_symbols(symbols: list[dict]) -> str:
 
 # ------------------------------------------------------------ generated blocks
 
+def dir_has_content(path: Path) -> bool:
+    """True when the directory contains any file, recursively.
+
+    Git does not track empty directories, so a local checkout can contain
+    leftovers that a fresh clone (and CI) will not have. A directory is mapped
+    when it holds files (even ones the tree does not list, such as images);
+    truly empty directories are omitted so local and CI output stay identical.
+    """
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name in EXCLUDE_DIRS:
+            continue
+        if entry.is_file() or dir_has_content(entry):
+            return True
+    return False
+
+
 def walk_tree(base: Path, depth: int = 0, max_depth: int = 4) -> list[str]:
     lines: list[str] = []
     if depth > max_depth:
@@ -329,14 +349,14 @@ def walk_tree(base: Path, depth: int = 0, max_depth: int = 4) -> list[str]:
     for entry in entries:
         if entry.name in EXCLUDE_DIRS:
             continue
-        if entry.is_file() and entry.suffix.lower() in EXCLUDE_FILE_SUFFIX:
-            continue
         pad = '  ' * depth
-        if entry.is_dir():
+        if entry.is_file():
+            if entry.suffix.lower() in EXCLUDE_FILE_SUFFIX:
+                continue
+            lines.append(f'{pad}{entry.name}')
+        elif dir_has_content(entry):
             lines.append(f'{pad}{entry.name}/')
             lines.extend(walk_tree(entry, depth + 1, max_depth))
-        else:
-            lines.append(f'{pad}{entry.name}')
     return lines
 
 

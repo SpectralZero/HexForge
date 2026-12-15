@@ -149,7 +149,6 @@ HexForge/
       umf_ptrmath.h
   src/
     core/
-      discovery/
       hooks/
         umf_dll_watchdog.c
         umf_eat.c
@@ -164,7 +163,6 @@ HexForge/
         umf_unwind.c
         umf_vtable.c
         umf_xfg.c
-      injection/
     discovery/
       umf_discovery.c
     ipc/
