@@ -1,7 +1,7 @@
 /*
  * umf_mem.c — §MEM: capability-gated, fault-guarded memory access
  *
- * The foundation for the scanner, trainer values, and CE-table import. Reads
+ * The foundation for the scanner, trainer values, and table import. Reads
  * and writes are wrapped in SEH so an unmapped or protected address returns
  * false instead of crashing the target — essential because "scan memory" and
  * "freeze a value" routinely probe addresses that come and go.

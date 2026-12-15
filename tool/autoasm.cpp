@@ -45,7 +45,7 @@ std::string lower_copy(std::string s) {
     return s;
 }
 
-// Remove ';' / '//' trailing comments and CE's {...} inline comments.
+// Remove ';' / '//' trailing comments and the format's {...} inline comments.
 std::string strip_comment(const std::string& in) {
     std::string s = in;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -414,7 +414,7 @@ std::vector<std::string> split_args(const std::string& s) {
     return out;
 }
 
-// CE directives we accept and intentionally do nothing with (Disable is
+// Directives we accept and intentionally do nothing with (Disable is
 // automatic here, and symbol registration is tool-local).
 bool is_ignored_directive(const std::string& line) {
     static const char* kIgnore[] = {

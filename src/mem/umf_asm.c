@@ -379,7 +379,7 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
         char tok[128];
         while (*c) {
             /* tokens may be separated by commas and/or whitespace: both
-               "db 90, 90" and CE/AOB style "db 29 41 40" are accepted. */
+               "db 90, 90" and data/AOB style "db 29 41 40" are accepted. */
             while (*c == ',' || *c == ' ' || *c == '\t') c++;
             if (!*c) break;
             size_t tn = 0; int depth = 0;

@@ -109,7 +109,7 @@ void run_asm_tests(void) {
     /* data directives (hex by default) */
     CHECK(bytes_eq("db 90", R, (const uint8_t[]){0x90}, 1), "db 90 = 90");
     CHECK(bytes_eq("db 0x90, 0x90, 90", R, (const uint8_t[]){0x90,0x90,0x90}, 3), "db list");
-    CHECK(bytes_eq("db 29 41 40", R, (const uint8_t[]){0x29,0x41,0x40}, 3), "db space-separated (CE/AOB style)");
+    CHECK(bytes_eq("db 29 41 40", R, (const uint8_t[]){0x29,0x41,0x40}, 3), "db space-separated (data/AOB style)");
     CHECK(bytes_eq("dd 0x11223344", R, (const uint8_t[]){0x44,0x33,0x22,0x11}, 4), "dd little-endian");
     CHECK(bytes_eq("dq 0x1122334455667788", R,
                    (const uint8_t[]){0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11}, 8), "dq little-endian");

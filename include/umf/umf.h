@@ -705,7 +705,7 @@ UMF_API bool umf_xfg_copy_hash(void* target, void* hook, bool* out_did);
  * §AOB — Array-of-bytes (byte-pattern) scanning
  *
  * Finds code/data by byte signature instead of a fixed address, so mods
- * survive module rebuilds (the technique trainers and CE tables rely on).
+ * survive module rebuilds (the technique table-driven workflows rely on).
  * Pattern syntax: whitespace-separated tokens of 1–2 nibbles with '?'/'x'
  * wildcards. Examples:
  *     "48 8B ?? 89 05"   full-byte wildcard
@@ -727,7 +727,7 @@ UMF_API int   umf_aob_scan_all(const char* pattern, const char* module_name,
 /* ════════════════════════════════════════════════════════════════
  * §MEM — Capability-gated memory access + region enumeration
  *
- * The scanner, trainers, and CE-table importer build on this. Reads/writes
+ * The scanner, trainers, and table importer build on this. Reads/writes
  * are fault-guarded (an unmapped address returns false, never crashes) and
  * gated by the active mod's capabilities: when an owner is set with
  * umf_mem_set_owner(), reads require UMF_CAP_READ_MEM and writes require
@@ -758,7 +758,7 @@ UMF_API int  umf_mem_enum_regions(UmfMemRegion* out, int max);
 UMF_API bool umf_mem_query(const void* addr, UmfMemRegion* out);
 
 /* ════════════════════════════════════════════════════════════════
- * §SCAN — Value scanner (Cheat-Engine-style first/next scan)
+ * §SCAN — Value scanner (first/next value scan)
  *
  * Scan for a value across committed memory, then narrow the result set as
  * the value changes. No coding required: find health, freeze it, edit it.
@@ -841,11 +841,11 @@ UMF_API bool umf_scan_is_cancelled(UmfScanSession* s);
 UMF_API void umf_scan_free(UmfScanSession* s);
 
 /* ════════════════════════════════════════════════════════════════
- * §CT — Partial Cheat Engine .CT table import
+ * §CT — Partial external .CT table import
  *
  * Parses a .CT (XML) table into records: description, variable type,
  * address (with module+offset), and any aobscan/aobscanmodule patterns from
- * embedded AutoAssemblerScript blocks. This is a pragmatic subset — the CE
+ * embedded AutoAssemblerScript blocks. This is a pragmatic subset — the original format's
  * Auto-Assembler and Lua are NOT executed; records map onto the §AOB, §MEM,
  * and hook APIs instead.
  * ════════════════════════════════════════════════════════════════ */

@@ -1,6 +1,6 @@
 #pragma once
 
-// Cheat Engine .CT import (Phase F, part 1).
+// External .CT import (Phase F, part 1).
 //
 // A .CT file is XML. HexForge imports the entries it can represent faithfully
 // (fixed-address and module-relative value cheats) and reports the rest as
@@ -36,7 +36,7 @@ struct CtImportResult {
     bool ok() const { return error.empty(); }
 };
 
-// Map a CE VariableType string ("4 Bytes", "Float", ...) to our ScanType index.
+// Map a table type string ("4 Bytes", "Float", ...) to our ScanType index.
 // Returns -1 when unknown.
 int ct_type_index(const std::string& variableType) noexcept;
 

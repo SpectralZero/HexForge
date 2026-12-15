@@ -39,7 +39,7 @@ std::string_view element(std::string_view block, std::string_view tag) {
     return block.substr(gt + 1, end - gt - 1);
 }
 
-// CE wraps descriptions in quotes: "Ammo". Strip one matching pair.
+// The format wraps descriptions in quotes: "Ammo". Strip one matching pair.
 std::string unquote(std::string_view s) {
     std::string t(trim(s));
     if (t.size() >= 2 && ((t.front() == '"' && t.back() == '"') || (t.front() == '\'' && t.back() == '\'')))
@@ -72,7 +72,7 @@ bool parse_hex(std::string_view text, uintptr_t& out) {
     return true;
 }
 
-// Parse a CE address: either a hex number, or "module"+HEX / module+HEX.
+// Parse a table address: either a hex number, or "module"+HEX / module+HEX.
 enum class AddrKind { Absolute, Relative, Unsupported };
 AddrKind parse_ct_address(std::string_view text, uintptr_t& value, std::wstring& module) {
     std::string_view t = trim(text);
@@ -130,7 +130,7 @@ int ct_type_index(const std::string& variableType) noexcept {
 CtImportResult parse_ct(const std::string& xml) {
     CtImportResult result;
     if (xml.find("<CheatTable") == std::string::npos && xml.find("<CheatEntries") == std::string::npos) {
-        result.error = "this is not a Cheat Engine table (no CheatTable element)";
+        result.error = "this is not a supported .CT table (no CheatTable element)";
         return result;
     }
 

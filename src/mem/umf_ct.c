@@ -1,13 +1,13 @@
 /*
- * umf_ct.c — §CT: partial Cheat Engine .CT table import
+ * umf_ct.c — §CT: partial external .CT table import
  *
- * A .CT is an XML Cheat Table. Fully emulating CE is out of scope (its
+ * A .CT is an XML table. Fully emulating the original format is out of scope (its
  * Auto-Assembler and Lua are their own languages); this importer extracts the
  * parts that map cleanly onto UMF:
  *   - <CheatEntry> description / VariableType / Address
  *   - aobscanmodule / aobscan tags inside AutoAssemblerScript → §AOB scans
  *   - pointer base + offset lists → resolved addresses (§MEM reads)
- * It is intentionally a pragmatic subset, not a CE clone.
+ * It is intentionally a pragmatic subset, not a complete clone.
  */
 
 #include "umf/umf.h"

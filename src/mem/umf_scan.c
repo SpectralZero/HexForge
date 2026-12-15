@@ -1,7 +1,7 @@
 /*
  * umf_scan.c — §SCAN: value scanner (first/next scan)
  *
- * A Cheat-Engine-style scanner on top of the §MEM layer: find a value, take
+ * A value scanner on top of the §MEM layer: find a value, take
  * an action in the app, then narrow the candidate set. Values are read
  * through umf_mem_read (fault-guarded, capability-gated), and only committed
  * readable regions are scanned. Alignment follows the value width so a
