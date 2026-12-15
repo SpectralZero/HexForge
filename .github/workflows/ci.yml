@@ -19,6 +19,24 @@ concurrency:
 # There is deliberately NO top-level `env:` block: VCPKG_INSTALLATION_ROOT is only
 # readable inside a shell step, so VCPKG_ROOT is exported to GITHUB_ENV.
 jobs:
+  docs:
+    name: Docs map (current)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # A stale symbol index or file tree sends the next contributor to the
+      # wrong file, so this fails before the expensive build starts.
+      - name: Verify project map and links
+        shell: pwsh
+        run: .\tools\update_map.ps1 -Check
+
   build:
     name: Build (Windows x64, RelWithDebInfo)
     runs-on: windows-2022

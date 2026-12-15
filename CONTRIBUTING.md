@@ -42,6 +42,9 @@ Use the `x64-release` preset for performance-sensitive testing.
 
 - Match the surrounding style. The runtime is C11; the tool is C++17. Avoid new dependencies
   unless they are added to `vcpkg.json` and justified in the issue.
+- **If you add, move or rename a file, run `.\tools\update_map.ps1` and commit the regenerated
+  `docs/SYMBOLS.md` and `docs/ARCHITECTURE.md`.** CI runs the same check with `-Check`; a stale
+  map fails the build.
 - **Safety is non-negotiable.** Patching, hooking and scanning are fail-closed. A change must not
   weaken a refusal path (for example: never write before admission, never free a retained cave
   under a live target, never ignore a failed undo).
