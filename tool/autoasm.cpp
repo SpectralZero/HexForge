@@ -1832,6 +1832,14 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             res.line = s.no; fail_cleanup(); return false;
         }
         const auto& evidence = admitted.certificate->data();
+        // An Expert mid-function origin is certified by containment, not by being
+        // the function entry. Report the covering RUNTIME_FUNCTION range so the
+        // log answers "what .pdata entry did this patch bind?" without a debugger.
+        const uint32_t originRva = static_cast<uint32_t>(s.addr - evidence.pe.module.base);
+        if (evidence.vendorTolerant && evidence.functionIdentity.beginRva != originRva)
+            res.notes.push_back("mid-function origin " + hexs(s.addr) + " certified inside RUNTIME_FUNCTION " +
+                                hexs(evidence.pe.module.base + evidence.functionIdentity.beginRva) + ".." +
+                                hexs(evidence.pe.module.base + evidence.functionIdentity.endRva));
         // s.orig is the exact original bytes of the patch prefix. It must match the
         // certified function's prefix (the body may be longer: a 14-byte absolute
         // entry only needs the first fourteen bytes certified, the tail stays
