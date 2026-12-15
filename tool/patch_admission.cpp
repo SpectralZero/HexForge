@@ -213,19 +213,21 @@ bool metadata_section(const Section& section) noexcept {
 }
 
 bool find_section(const std::vector<Section>& sections, uint32_t rva, size_t size,
-                  uint16_t& index) noexcept {
+                  uint16_t& index, bool virtualOnly = false) noexcept {
     if (!size) return false;
     // Linear, uniqueness-checked lookup. A vendor image may list sections out of
     // RVA order or overlap unrelated ranges; what matters is that the queried
     // range is covered by exactly one initialized section, so provenance is
-    // never guessed from a sorted-order assumption.
+    // never guessed from a sorted-order assumption. `virtualOnly` is the Expert
+    // loaded-image view: the mapping is authoritative, so file raw extents (which
+    // a packer can shrink to zero) need not cover a mapped range.
     int found = -1;
     for (size_t i = 0; i < sections.size(); ++i) {
         const Section& section = sections[i];
         if (rva < section.rva) continue;
         const uint32_t offset = rva - section.rva;
         if (offset >= section.virtualSize || size > section.virtualSize - offset ||
-            offset >= section.rawSize || size > section.rawSize - offset) continue;
+            (!virtualOnly && (offset >= section.rawSize || size > section.rawSize - offset))) continue;
         if (found >= 0) return false;   // ambiguous: the range is in two sections
         found = static_cast<int>(i);
     }
@@ -247,6 +249,53 @@ PatchAdmissionStatus refuse_entry_point(uint32_t entry, const Section* section) 
                          "PE AddressOfEntryPoint RVA 0x%X is outside any initialized section; "
                          "the patch origin is verified separately, and Expert vendor tolerance skips this check",
                          entry);
+}
+
+// Whole-instruction boundary scan used by Expert admission. Unlike the strict
+// leaf grammar this allows relative branches and RIP-relative operands in the
+// untouched tail: only the bytes at the origin are replaced, and the tail keeps
+// running its original instructions. `consumed` is the first offset that could
+// not be decoded (equal to body.size() when the whole buffer decoded).
+PatchAdmissionStatus scan_window(std::span<const uint8_t> body, std::vector<uint32_t>& offsets,
+                                 size_t& consumed) {
+    offsets.clear();
+    consumed = 0;
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    try {
+        size_t off = 0;
+        while (off < body.size()) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, body.data() + off, body.size() - off, &ins, ops)))
+                break;
+            offsets.push_back(static_cast<uint32_t>(off));
+            off += ins.length;
+        }
+        consumed = off;
+        return accepted();
+    } catch (const std::bad_alloc&) {
+        return refuse(PatchAdmissionCode::ResourceFailure, "admission instruction window exhausted resources");
+    }
+}
+
+// Expert body grammar: the certified window must decode start to end as whole
+// instructions. It does not have to end in ret and may contain branches.
+PatchAdmissionStatus verify_expert_window(std::span<const uint8_t> body, PatchAdmissionBoundaries& output) {
+    std::vector<uint32_t> staged;
+    size_t consumed = 0;
+    auto status = scan_window(body, staged, consumed);
+    if (!status) return status;
+    if (body.empty() || body.size() > max_certified_body || consumed != body.size())
+        return refuse(PatchAdmissionCode::UnsupportedBody,
+                      "certified window must decode as whole instructions");
+    try {
+        staged.push_back(static_cast<uint32_t>(body.size()));
+    } catch (const std::bad_alloc&) {
+        return refuse(PatchAdmissionCode::ResourceFailure, "admission boundary list exhausted resources");
+    }
+    output.offsets = std::move(staged);
+    return accepted();
 }
 
 PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vector<Section>& sections,
@@ -471,14 +520,15 @@ PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const Pat
                           "origin is not a unique RUNTIME_FUNCTION BeginAddress");
     } else {
         // Expert vendor tolerance: never iterate or refuse on the declared entry
-        // count; it can be inflated arbitrarily. Locate the entry covering the
-        // origin by binary search over the bytes that actually exist in the
-        // containing section, then verify only that entry. Each probe is one
-        // bounded 12-byte read, so this is O(log N) with no table allocation.
+        // count; it can be inflated arbitrarily. Find the predecessor entry
+        // (largest BeginAddress <= origin) by binary search over the bytes that
+        // actually exist in the containing section, then verify that the origin is
+        // contained in it. A mid-function origin is valid here: Expert admits a
+        // cave entry patch, not a whole leaf function.
         if (data.pe.pdataRva & 3)
             return refuse_detail(PatchAdmissionCode::InvalidPeImage,
                                  "exception directory RVA 0x%X is not 4-byte aligned", data.pe.pdataRva);
-        if (!find_section(sections, data.pe.pdataRva, kRuntimeFunctionSize, pdataSection) ||
+        if (!find_section(sections, data.pe.pdataRva, kRuntimeFunctionSize, pdataSection, true) ||
             !metadata_section(sections[pdataSection]))
             return refuse(PatchAdmissionCode::InvalidRuntimeFunctions,
                           "exception directory entry lacks read-only initialized section provenance");
@@ -497,80 +547,113 @@ PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const Pat
             return image_read(source, data, rva, out.data(), out.size());
         };
 
-        // RUNTIME_FUNCTION entries are sorted ascending by BeginAddress.
+        // Sorted ascending by BeginAddress; upper-bound for the predecessor.
         uint64_t lo = 0, hi = entryCount;
         std::array<uint8_t, kRuntimeFunctionSize> probe{};
         while (lo < hi) {
             const uint64_t mid = lo + (hi - lo) / 2;
             status = read_entry(mid, probe);
             if (!status) return status;
-            if (u32(probe.data()) < originRva) lo = mid + 1;
+            if (u32(probe.data()) <= originRva) lo = mid + 1;
             else hi = mid;
         }
-        if (lo == entryCount) {
-            return refuse(PatchAdmissionCode::MissingFunction,
-                          "origin RVA is not a RUNTIME_FUNCTION BeginAddress");
-        }
-        status = read_entry(lo, probe);
+        if (!lo)
+            return refuse_detail(PatchAdmissionCode::MissingFunction,
+                                 "origin RVA 0x%X precedes every RUNTIME_FUNCTION BeginAddress", originRva);
+        const uint64_t index = lo - 1;
+        status = read_entry(index, probe);
         if (!status) return status;
-        if (u32(probe.data()) != originRva) {
-            bool interior = false;
-            if (lo) {
-                std::array<uint8_t, kRuntimeFunctionSize> previous{};
-                status = read_entry(lo - 1, previous);
-                if (!status) return status;
-                interior = originRva > u32(previous.data()) && originRva < u32(previous.data() + 4);
-            }
-            return refuse(interior ? PatchAdmissionCode::OriginNotFunctionStart : PatchAdmissionCode::MissingFunction,
-                          "origin is not a unique RUNTIME_FUNCTION BeginAddress");
-        }
-        // Uniqueness without a scan: duplicates are adjacent in a sorted table.
-        if (lo) {
-            std::array<uint8_t, kRuntimeFunctionSize> previous{};
-            status = read_entry(lo - 1, previous);
-            if (!status) return status;
-            if (u32(previous.data()) == originRva)
-                return refuse(PatchAdmissionCode::AmbiguousRuntimeFunction,
-                              "multiple RUNTIME_FUNCTION entries share the origin BeginAddress");
-        }
-        if (lo + 1 < entryCount) {
-            std::array<uint8_t, kRuntimeFunctionSize> next{};
-            status = read_entry(lo + 1, next);
-            if (!status) return status;
-            if (u32(next.data()) == originRva)
-                return refuse(PatchAdmissionCode::AmbiguousRuntimeFunction,
-                              "multiple RUNTIME_FUNCTION entries share the origin BeginAddress");
-        }
         const uint32_t begin = u32(probe.data());
         const uint32_t end = u32(probe.data() + 4);
         const uint32_t unwind = u32(probe.data() + 8);
+        if (originRva >= end)
+            return refuse_detail(PatchAdmissionCode::OriginNotFunctionStart,
+                                 "origin RVA 0x%X is not inside a RUNTIME_FUNCTION (predecessor Begin 0x%X End 0x%X)",
+                                 originRva, begin, end);
+        // Uniqueness without a scan: duplicates are adjacent in a sorted table.
+        if (index) {
+            std::array<uint8_t, kRuntimeFunctionSize> previous{};
+            status = read_entry(index - 1, previous);
+            if (!status) return status;
+            if (u32(previous.data()) == begin)
+                return refuse_detail(PatchAdmissionCode::AmbiguousRuntimeFunction,
+                                     "multiple RUNTIME_FUNCTION entries share BeginAddress 0x%X", begin);
+        }
+        if (index + 1 < entryCount) {
+            std::array<uint8_t, kRuntimeFunctionSize> next{};
+            status = read_entry(index + 1, next);
+            if (!status) return status;
+            if (u32(next.data()) == begin)
+                return refuse_detail(PatchAdmissionCode::AmbiguousRuntimeFunction,
+                                     "multiple RUNTIME_FUNCTION entries share BeginAddress 0x%X", begin);
+        }
         uint16_t codeSection = 0;
         uint16_t unwindSection = 0;
         if (!begin || begin >= end || !rva_fits(begin, size_t{end} - begin, data.pe.sizeOfImage) ||
-            !unwind || (unwind & 3) || !find_section(sections, begin, size_t{end} - begin, codeSection) ||
-            !code_section(sections[codeSection]) || !find_section(sections, unwind, 4, unwindSection) ||
+            !unwind || (unwind & 3) || !find_section(sections, begin, size_t{end} - begin, codeSection, true) ||
+            !code_section(sections[codeSection]) || !find_section(sections, unwind, 4, unwindSection, true) ||
             !metadata_section(sections[unwindSection]))
-            return refuse(PatchAdmissionCode::InvalidRuntimeFunctions, "RUNTIME_FUNCTION range/unwind RVA/section provenance is invalid");
-        data.functionIdentity = {begin, end, unwind, static_cast<uint32_t>(lo),
+            return refuse_detail(PatchAdmissionCode::InvalidRuntimeFunctions,
+                                 "RUNTIME_FUNCTION Begin 0x%X End 0x%X / unwind 0x%X has invalid range/unwind/section provenance",
+                                 begin, end, unwind);
+        data.functionIdentity = {begin, end, unwind, static_cast<uint32_t>(index),
                                  codeSection, pdataSection, unwindSection};
-        data.pdataEntryRva = data.pe.pdataRva + static_cast<uint32_t>(lo * kRuntimeFunctionSize);
+        data.pdataEntryRva = data.pe.pdataRva + static_cast<uint32_t>(index * kRuntimeFunctionSize);
         data.pdata.assign(probe.begin(), probe.end());
+
+        // Certify a bounded window at the origin: whole instructions, at least the
+        // five bytes the jump replaces. At a function entry the whole function is
+        // used when it fits (the in-place mov form needs its terminal ret); a
+        // mid-function origin uses the first instruction boundary at or past five.
+        const uint32_t availableToEnd = end - originRva;
+        if (availableToEnd < 5)
+            return refuse_detail(PatchAdmissionCode::UnsupportedBody,
+                                 "origin RVA 0x%X has only %u byte(s) before containing function End 0x%X",
+                                 originRva, availableToEnd, end);
+        const uint32_t maxWindow = static_cast<uint32_t>((std::min)(size_t{availableToEnd}, max_certified_body));
+        std::vector<uint8_t> window(maxWindow);
+        status = image_read(source, data, originRva, window.data(), window.size(), true);
+        if (!status) return status;
+        std::vector<uint32_t> starts;
+        size_t consumed = 0;
+        status = scan_window(window, starts, consumed);
+        if (!status) return status;
+        uint32_t windowSize = 0;
+        if (originRva == begin && availableToEnd <= max_certified_body && consumed == availableToEnd) {
+            windowSize = availableToEnd;
+        } else {
+            for (uint32_t start : starts)
+                if (start >= 5) { windowSize = start; break; }
+            if (!windowSize && consumed >= 5) windowSize = consumed;
+            if (!windowSize)
+                return refuse_detail(PatchAdmissionCode::UnsupportedBody,
+                                     "origin RVA 0x%X cannot cover a five-byte entry with whole instructions before End 0x%X",
+                                     originRva, end);
+        }
+        window.resize(windowSize);
+        data.originalBody = std::move(window);
+        data.function = {origin, windowSize};
     }
-    // The certified body is the WHOLE function. Its length comes from the
-    // exception directory entry, and is bounded before any read. verify_body below
-    // then proves the bytes are a whole-instruction leaf; nothing requires a fixed
-    // six bytes any more, so a larger leaf function (needed for a 14-byte absolute
-    // entry) can be certified.
+    status = image_read(source, data, data.functionIdentity.unwindRva, data.leafUnwind.data(), data.leafUnwind.size());
+    if (!status) return status;
+    // Strict admission certifies whole leaf functions and keeps the frameless
+    // leaf-unwind requirement. Expert certifies a patch window inside a possibly
+    // prologued function; its unwind metadata is evidence, not a leaf proof.
+    if (!vendorTolerant && data.leafUnwind != std::array<uint8_t, 4>{1, 0, 0, 0})
+        return refuse(PatchAdmissionCode::UnsupportedUnwind, "only version-1 flag-free zero-prologue zero-code frameless leaf unwind is supported");
+    data.patch = {origin, 5};
+    if (vendorTolerant) {
+        // Body and window were certified above.
+        return accepted();
+    }
+    // Strict: the certified body is the WHOLE function, from its entry. Its length
+    // comes from the exception directory entry, is bounded before any read, and
+    // verify_patch_admission_body then proves a whole-instruction leaf.
     const uint32_t functionSize = data.functionIdentity.endRva - data.functionIdentity.beginRva;
     if (!functionSize || functionSize > max_certified_body)
         return refuse(PatchAdmissionCode::UnsupportedBody, "entire RUNTIME_FUNCTION must be a bounded whole-instruction leaf body");
     data.originalBody.resize(functionSize);
-    status = image_read(source, data, data.functionIdentity.unwindRva, data.leafUnwind.data(), data.leafUnwind.size());
-    if (!status) return status;
-    if (data.leafUnwind != std::array<uint8_t, 4>{1, 0, 0, 0})
-        return refuse(PatchAdmissionCode::UnsupportedUnwind, "only version-1 flag-free zero-prologue zero-code frameless leaf unwind is supported");
     data.function = {origin, functionSize};
-    data.patch = {origin, 5};
     return image_read(source, data, originRva, data.originalBody.data(), data.originalBody.size(), true);
 }
 
@@ -608,7 +691,8 @@ PatchAdmissionStatus confirm_reads(const PatchAdmissionSource& source, const Pat
     if (!status) return status;
     if (unwind != data.leafUnwind) return refuse(PatchAdmissionCode::ChangedMetadata, "leaf unwind changed");
     std::vector<uint8_t> body(data.originalBody.size());
-    status = image_read(source, data, data.functionIdentity.beginRva, body.data(), body.size(), true);
+    status = image_read(source, data, static_cast<uint32_t>(data.function.address - data.pe.module.base),
+                        body.data(), body.size(), true);
     if (!status) return status;
     if (body != data.originalBody) return refuse(PatchAdmissionCode::ChangedBytes, "complete function bytes changed");
     std::vector<PatchAdmissionMapping> mappings;
@@ -657,7 +741,12 @@ PatchAdmissionStatus check_cave(const PatchAdmissionSource& source, const PatchA
 }
 
 PatchAdmissionStatus install_body(const PatchAdmissionRequest& request, PatchAdmissionCertificateData& data) noexcept {
-    auto status = verify_patch_admission_body(data.originalBody, data.originalBoundaries);
+    // Strict admission certifies a whole leaf function. Expert certifies a bounded
+    // window at the origin, which may be mid-function, so only whole-instruction
+    // coverage is required there.
+    auto status = data.vendorTolerant
+        ? verify_expert_window(data.originalBody, data.originalBoundaries)
+        : verify_patch_admission_body(data.originalBody, data.originalBoundaries);
     if (!status) return status;
     const size_t replacementSize = request.replacement.size();
     if (replacementSize == 0)

@@ -60,6 +60,13 @@ std::array<uint8_t, 5> jump(uintptr_t destination) {
             static_cast<uint8_t>(raw >> 16), static_cast<uint8_t>(raw >> 24)};
 }
 
+std::array<uint8_t, 5> jump_from(uintptr_t origin, uintptr_t destination) {
+    const int64_t displacement = static_cast<int64_t>(destination) - static_cast<int64_t>(origin + 5);
+    const uint32_t raw = static_cast<uint32_t>(displacement);
+    return {0xe9, static_cast<uint8_t>(raw), static_cast<uint8_t>(raw >> 8),
+            static_cast<uint8_t>(raw >> 16), static_cast<uint8_t>(raw >> 24)};
+}
+
 std::vector<uint8_t> pe_image() {
     std::vector<uint8_t> bytes(kImageSize, 0);
     put16(bytes, 0, 0x5a4d);
@@ -1104,6 +1111,91 @@ void vendor_pe_layout_tests(const Check& check) {
         check(static_cast<bool>(expertAll) && expertAll.certificate,
               std::string("admission vendor layout: Expert admits the origin with entry point, inflated exception "
                           "directory and section overlap at once: ") + expertAll.status.reason_text());
+    }
+
+    // The exit criterion for the vendor-gate series: every Denuvo-style anomaly
+    // at once, plus a MID-FUNCTION origin. Expert certifies the containment window
+    // at the origin; it must not require origin == BeginAddress (that is a strict
+    // whole-leaf rule), the leaf body grammar, or frameless leaf unwind.
+    {
+        auto image = std::make_shared<ReadOnlyImage>();
+        std::vector<uint8_t>& b = image->bytes;
+        put32(b, kOptional + 16, 0x2000);                          // AddressOfEntryPoint in .rdata
+        put32(b, kOptional + 32, 0x10000);                         // SizeOfImage % alignment != 0
+        put32(b, kOptional + 60, kHeaders + 1);                    // SizeOfHeaders not file-aligned
+        put32(b, kOptional + 116 + 3 * 8, 100u * 1024u * 1024u);   // inflated exception directory
+        put16(b, kNt + 6, 5);
+        const size_t s = kSections + 4 * 40;
+        std::memcpy(b.data() + s, ".vend", 5);
+        put32(b, s + 8, 0x200);
+        put32(b, s + 12, 0x4100);
+        put32(b, s + 16, 0x201);
+        put32(b, s + 20, 0x401);
+        put32(b, s + 36, kDataFlags);
+        for (uint32_t i = 3; i < 0x200 / 12; ++i) {
+            put32(b, kPdata + i * 12, 0x1100 + i * 4);
+            put32(b, kPdata + i * 12 + 4, 0x1100 + i * 4 + 4);
+        }
+        const uintptr_t midOrigin = kBase + kFunction + 1;   // inside function 1, not its BeginAddress
+        const auto midJump = jump_from(midOrigin, image->ownedCave.address);
+        const hx::PatchAdmissionRequest midRequest{midOrigin, midJump, image->ownedCave};
+        const auto midStrict = hx::admit_patch(image->source(), midRequest);
+        const std::string midStrictReason = midStrict.status.reason_text();
+        check(!midStrict && (midStrictReason.find("section") != std::string::npos ||
+                             midStrictReason.find("header") != std::string::npos ||
+                             midStrictReason.find("directory") != std::string::npos),
+              std::string("admission vendor layout: strict names the failed check for the all-anomaly mid-function origin: ") +
+                  midStrictReason);
+        const auto midExpert = hx::admit_patch(image->source(), midRequest, true);
+        check(static_cast<bool>(midExpert) && midExpert.certificate,
+              std::string("admission vendor layout: Expert admits a mid-function origin with every vendor anomaly at once: ") +
+                  midExpert.status.reason_text());
+        if (midExpert) {
+            const auto& evidence = midExpert.certificate->data();
+            check(evidence.functionIdentity.beginRva == kFunction &&
+                      evidence.functionIdentity.endRva == kFunction + 6 &&
+                      evidence.function.address == midOrigin && evidence.function.size == 5 &&
+                      evidence.originalBody == std::vector<uint8_t>({0x02, 0x00, 0x00, 0x00, 0xc3}),
+                  "admission vendor layout: Expert certifies containment plus a five-byte whole-instruction window at the origin");
+            auto stopped = image->stopped();
+            // No stopped RIP sits inside the certified window, so both states verify.
+            stopped = {image, image->identity.pid, image->identity.id, true,
+                       {{7352, kBase + kFunction, true}, {7353, kBase + 0x1020, true}}};
+            check(static_cast<bool>(hx::recheck_patch_admission(*midExpert.certificate, stopped, ByteState::Original)),
+                  "admission vendor layout: mid-function Expert certificate rechecks in Original state");
+            std::copy(evidence.installedBody.begin(), evidence.installedBody.end(),
+                      image->bytes.begin() + (midOrigin - kBase));
+            image->caveUnpublished = false;
+            check(static_cast<bool>(hx::recheck_patch_admission(*midExpert.certificate, stopped, ByteState::Installed)),
+                  "admission vendor layout: mid-function Expert certificate rechecks in Installed state");
+        }
+
+        // Actionable diagnostic: name the origin and the predecessor entry.
+        auto plain = std::make_shared<ReadOnlyImage>();
+        const auto outside = hx::admit_patch(plain->source(), {kBase + 0x1030, mov(27), {}}, true);
+        const std::string outsideReason = outside.status.reason_text();
+        check(!outside && outsideReason.find("0x1030") != std::string::npos &&
+                  outsideReason.find("0x1020") != std::string::npos &&
+                  outsideReason.find("0x1026") != std::string::npos,
+              "admission vendor layout: containment refusal names the origin RVA and the predecessor Begin/End: " + outsideReason);
+    }
+
+    // Packers may shrink a section's file raw extent to zero. The loaded image
+    // mapping is authoritative under Expert; the origin's code characteristics and
+    // bytes are still checked. Strict keeps the file-provenance requirement.
+    {
+        auto image = std::make_shared<ReadOnlyImage>();
+        put32(image->bytes, kSections + 16, 0);
+        put32(image->bytes, kSections + 20, 0);
+        const auto expertRaw = hx::admit_patch(image->source(), request, true);
+        check(static_cast<bool>(expertRaw) && expertRaw.certificate &&
+                  expertRaw.certificate->data().function.size == 6,
+              std::string("admission vendor layout: Expert tolerates packer-shrunk raw extents because the mapped image is authoritative: ") +
+                  expertRaw.status.reason_text());
+        const auto strictRaw = hx::admit_patch(image->source(), request);
+        check(!strictRaw && std::string(strictRaw.status.reason_text()).find("section") != std::string::npos,
+              std::string("admission vendor layout: strict still requires file raw provenance: ") +
+                  strictRaw.status.reason_text());
     }
 
     // Tolerance never guesses provenance: if the origin itself is covered by two

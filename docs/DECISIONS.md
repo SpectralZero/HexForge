@@ -692,22 +692,31 @@ rediscovering the constraints.
 origin, not optional-header metadata. Packers alter several header fields that
 have nothing to do with patching one function, and each strict check revealed
 another false refusal (section ranges, `AddressOfEntryPoint`, exception
-directory size). Under Expert tolerance the skipped fields are:
-`AddressOfEntryPoint`; `SizeOfImage`/`SizeOfHeaders` alignment and preferred
-image base; every data-directory RVA/size bound except the exception
-directory's own RVA alignment; cosmetic section order/alignment/overlap; and the
-exception-directory entry count. The exception directory is no longer scanned:
-the origin's `RUNTIME_FUNCTION` is found by binary search over
-`BeginAddress` (entries are sorted per the PE/COFF spec), O(log N) bounded reads
-clamped to the real section bytes, and only that one entry is validated
+directory size, function-entry equality). Under Expert tolerance the skipped
+fields are: `AddressOfEntryPoint`; `SizeOfImage`/`SizeOfHeaders` alignment and
+preferred image base; every data-directory RVA/size bound except the exception
+directory's own RVA alignment; cosmetic section order/alignment/overlap; file raw
+extents for mapped ranges (the loaded mapping is authoritative); the
+exception-directory entry count; and the strict whole-leaf rules (origin must be
+a `BeginAddress`, the body must end in `ret` and avoid branches/RIP-relative
+operands, and the function must carry frameless leaf unwind). The exception
+directory is no longer scanned: the origin's containing `RUNTIME_FUNCTION` is
+found by binary search for the predecessor `BeginAddress <= origin` (entries are
+sorted per the PE/COFF spec), O(log N) bounded reads clamped to the real section
+bytes. Containment — not equality with `BeginAddress` — is required, so a
+mid-function cave entry is admissible; only that one entry is validated
 (nonempty range inside a code section, aligned unwind blob in a metadata
 section, adjacent duplicates refused). An inflated declared count or size is
-never a refusal reason. Strict admission is unchanged: it still scans and
-validates the whole directory, still refuses above
-`patch_admission_limits::max_runtime_functions`, and its bounds messages now
-name the field and the actual value and bound. The six safety checks that
+never a refusal reason, and containment failures name the origin RVA and the
+predecessor `Begin`/`End`. Expert certifies a bounded whole-instruction window at
+the origin (the whole function when it fits at the entry; otherwise the first
+instruction boundary at or past the five-byte patch), and its unwind blob is
+drift evidence rather than a leaf proof. Strict admission is unchanged: it still
+requires a function-entry origin, a whole-instruction leaf body, frameless leaf
+unwind, and a complete bounded exception-directory scan, and its bounds messages
+name the field with the actual value and bound. The six safety checks that
 matter are untouched in both modes: origin inside an enumerated module,
-executable code-section provenance, a valid covering `RUNTIME_FUNCTION` with
+executable code-section provenance, a valid containing `RUNTIME_FUNCTION` with
 valid unwind, mapping identity, exact byte state, and session identity.
 
 ---
