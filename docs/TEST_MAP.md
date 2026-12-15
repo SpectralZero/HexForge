@@ -50,7 +50,7 @@ one controller slice; `all` runs everything.
 |---|---|---|
 | Typed parse/write | `test_trainer` | Integer width, overflow, float bit preservation, span checks. |
 | Trainer document | `test_trainer` | Parse/serialize round trip, `#THEME` embed/default/unknown-slug, refusal of malformed fields. |
-| Trainer layout | `test_trainer_layout` | Display order, hidden items, column/geometry round trip. |
+| Trainer layout | `test_trainer_layout` | Display order, hidden items, editor up/down move (`move_layout_item`), column/geometry round trip. |
 | Struct codegen | `test_struct_codegen` | Emitted header compiles and asserts every offset; golden is LF. |
 | XREF notes | `test_xref_index` | Module+RVA keys, build stamp, stale detection, budgets. |
 | Signature confidence | `test_signature` | Wildcard reconstruction and match-count verdicts. |
@@ -78,7 +78,7 @@ $env:HX_DATA_TEST_ONLY="native"; .\build\Debug\hexforge_data_test.exe
 
 | Feature | Binary | What it proves | Command |
 |---|---|---|---|
-| Patch admission / leaf cave | `hexforge_patch_admission_test.exe` | Certified origin, exact bytes, cave forms, refusal reasons, undo recheck, Expert vendor-PE tolerance with unique origin provenance. | `.\build\Debug\hexforge_patch_admission_test.exe` |
+| Patch admission / leaf cave | `hexforge_patch_admission_test.exe` | Certified origin, exact bytes, cave forms, refusal reasons, undo recheck, Expert vendor-PE tolerance with unique origin provenance, and Expert admission that ignores the optional-header `AddressOfEntryPoint`. | `.\build\Debug\hexforge_patch_admission_test.exe` |
 | Debug controller ownership | `hexforge_controller_test.exe` | Barrier, orphan recovery, DR0 ownership, no false success. | `.\build\Debug\hexforge_controller_test.exe` |
 | UI stack depth | `hexforge_ui_stack_test.exe` | No `0xC00000FD` in deep Studio paths. | `.\build\Debug\hexforge_ui_stack_test.exe` |
 | Injection ownership | `hexforge_injection_test.exe` | Load path, patch admission glue, string replace, cleanup. | `.\build\Debug\hexforge_injection_test.exe` |
