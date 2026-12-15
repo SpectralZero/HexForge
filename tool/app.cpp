@@ -3194,11 +3194,39 @@ static int run_selftest() {
     return fails + (reportFailed ? 1 : 0);
 }
 
+// The headless suite walks deep fixture call chains (backend admission, native
+// debugger cycles, trainer lifetime). Release frames fit the default 1 MiB
+// stack, but Debug frames do not: the suite died with an access violation in
+// ntdll at the same point every run. Give the suite its own thread with a
+// generous stack so the same code is exercised in both configurations.
+namespace {
+constexpr SIZE_T kSelftestStack = 32u * 1024u * 1024u;
+
+struct SelftestRun {
+    int result = 1;
+};
+
+DWORD WINAPI selftest_thread(void* param) {
+    auto* run = static_cast<SelftestRun*>(param);
+    run->result = run_selftest();
+    return 0;
+}
+
+int run_selftest_big_stack() {
+    SelftestRun run;
+    HANDLE thread = CreateThread(nullptr, kSelftestStack, selftest_thread, &run, 0, nullptr);
+    if (!thread) return 1;
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return run.result;
+}
+} // namespace
+
 // ── entry point ──────────────────────────────────────────────────────────────
 int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     install_logging();
 
-    if (wcsstr(GetCommandLineW(), L"--selftest")) return run_selftest();
+    if (wcsstr(GetCommandLineW(), L"--selftest")) return run_selftest_big_stack();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
