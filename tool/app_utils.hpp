@@ -93,8 +93,8 @@ bool         write_scalar_batch(const hx::Target& target, const std::vector<uint
 void         add_cheat_from(App& app, uintptr_t addr, int type);
 
 // ── theme / patch / disasm / xref / settings ─────────────────────────────────
-ImVec4       accent_color(int a);
-void         StyleHexforge(int accentIdx = 0);
+ImVec4       accent_color(int a);   // legacy index; the brand violet is fixed
+void         StyleHexforge(hx::ThemeId theme = hx::ThemeId::Dracula);
 std::vector<hx::ActiveScript> code_patch_owners(const App& app);
 void         disassemble_at(App& app, uintptr_t a);
 hx::XrefBuildStamp module_stamp(const hx::Target& target, const hx::ModuleEntry& m);

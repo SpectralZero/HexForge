@@ -1027,13 +1027,15 @@ void vendor_pe_layout_tests(const Check& check) {
         put32(b, s + 20, 0x401);      // raw pointer, unaligned and in the headers
         put32(b, s + 36, kDataFlags);
     }
-    const hx::PatchAdmissionRequest request{kBase + kFunction, mov(27), {}};
+    const auto replacement = mov(27);
+    const hx::PatchAdmissionRequest request{kBase + kFunction, replacement, {}};
     const auto strictResult = hx::admit_patch(strict->source(), request);
     check(!strictResult && !strictResult.certificate,
           "admission vendor layout: strict clean-image validation still refuses");
     const auto tolerantResult = hx::admit_patch(tolerant->source(), request, true);
     check(static_cast<bool>(tolerantResult) && tolerantResult.certificate,
-          "admission vendor layout: Expert tolerance admits a valid origin despite benign section-table anomalies");
+          std::string("admission vendor layout: Expert tolerance admits a valid origin despite benign section-table anomalies: ") +
+              (tolerantResult.status.reason ? tolerantResult.status.reason : "ok"));
 
     // Tolerance never guesses provenance: if the origin itself is covered by two
     // overlapping sections, both modes still refuse.

@@ -50,6 +50,7 @@ bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error) {
         // invalid layout is saved as default rather than baked broken into an .exe.
         if (hx::validate_layout(app.layout, app.cheats.size()).ok) staged.layout = app.layout;
         else staged.layout = hx::default_layout(app.cheats.size());
+        staged.theme = app.theme;
         out = std::move(staged);
         return true;
     } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare the trainer document"); }
@@ -188,7 +189,8 @@ static void export_trainer(App& app) {
     }
     app.exportStatus = "exported " + safe + ".exe  (targets " + d.target + ", " +
                        std::to_string(d.cheats.size()) + " cheats" +
-                       (d.image.empty() ? "" : ", +image") + ") next to the tool";
+                       (d.image.empty() ? "" : ", +image") + ", theme " +
+                       hx::theme_of(d.theme).name + ") next to the tool";
     app.addlog(app.exportStatus);
 }
 
@@ -499,6 +501,7 @@ void draw_trainer_tab(App& app) {
     const char* tgt = !app.attachedName.empty() ? app.attachedName.c_str()
                       : (app.selectedName.empty() ? "(attach a target)" : app.selectedName.c_str());
     ImGui::TextDisabled("target: %s", tgt);
+    ImGui::TextDisabled("Theme: %s (change it in Settings before exporting)", hx::theme_of(app.theme).name);
 
     // Branding that gets baked into the exported trainer.
     ImGui::SetNextItemWidth(150); ImGui::InputTextWithHint("##gh", "GitHub URL", app.trainerGithub, sizeof(app.trainerGithub));

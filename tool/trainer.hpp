@@ -8,6 +8,7 @@
 #include "backend.hpp"
 #include "trainer_layout.hpp"
 #include "autoasm.hpp"
+#include "theme_id.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -120,6 +121,9 @@ struct TrainerDoc {
     std::vector<uint8_t> image;      // optional cover image bytes (PNG/JPG), embedded
     std::vector<Cheat> cheats;
     TrainerLayout layout;            // optional window layout (Phase F)
+    // Palette embedded at export time so the standalone trainer starts themed.
+    // Missing #THEME in an older document keeps this Dracula default.
+    ThemeId theme = ThemeId::Dracula;
 };
 
 inline ScanType scan_type_of(int i) {

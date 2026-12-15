@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-030](#adr-030) | One shared theme/font module serves the Studio and exported trainers | Accepted |
 | [ADR-029](#adr-029) | Expert cave admission tolerates a vendor-shaped PE section table | Accepted |
 | [ADR-028](#adr-028) | Entity offsets come from hit context and snapshot diff, not a stepper | Accepted (deferred) |
 | [ADR-027](#adr-027) | Exported trainers defer Lua; automated logic uses admitted code caves | Accepted |
@@ -686,3 +687,32 @@ rediscovering the constraints.
   provenance and pdata/unwind validation); whitelist a vendor image name
   (rejected: brittle and spoofable); relax the checks for everyone (rejected:
   weakens the default admission contract).
+
+---
+
+<a id="adr-030"></a>
+## ADR-030 — One shared theme/font module serves the Studio and exported trainers
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** The Studio and the standalone exported trainer are separate
+  executables, but they render the same kind of UI. Two hand-maintained style
+  tables would drift, and an exported trainer with the raw ImGui default would
+  not match the Studio the user just configured.
+- **Decision:** Curate exactly five themes (Dracula default, Catppuccin Mocha,
+  One Dark Pro, Tokyo Night, Gruvbox Dark) in `tool/theme.cpp`, compiled into
+  both executables. `tool/theme_id.hpp` keeps the enum and slug conversion free
+  of ImGui so the trainer document format does not depend on the GUI. The brand
+  accent `#7D5CFF` is fixed and is not part of a theme. The selected slug is
+  persisted in `hexforge.ini` and always serialized into the trainer document as
+  `#THEME=<slug>`; a missing or unknown block resolves to Dracula. Fonts are
+  loaded by the shared `tool/fonts.cpp` from `assets/fonts/` next to the running
+  executable, with a built-in-font fallback.
+- **Consequences:** The Studio and the exported trainer cannot disagree on
+  colours, and a session-only picker in the runner lets a user preview another
+  palette without re-exporting. The document format grows one optional line;
+  older documents stay readable. Fonts are deployment data, not compiled-in
+  blobs, and their OFL licences ship beside them.
+- **Alternatives:** Duplicate the style table per executable (rejected: drift);
+  ship raw ImGui or 30 themes (rejected: not a professional default); embed font
+  blobs in the binary (rejected: licence and size bookkeeping for no gain).

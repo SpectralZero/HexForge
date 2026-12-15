@@ -225,6 +225,8 @@ HexForge/
     ct_tree.hpp
     debug_controller.cpp
     debug_controller.hpp
+    fonts.cpp
+    fonts.hpp
     hexforge.rc
     hook_expr.cpp
     hook_expr.hpp
@@ -248,6 +250,9 @@ HexForge/
     string_replace.hpp
     struct_codegen.cpp
     struct_codegen.hpp
+    theme.cpp
+    theme.hpp
+    theme_id.hpp
     timer_scale.cpp
     timer_scale.hpp
     trainer.cpp

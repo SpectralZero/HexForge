@@ -2,6 +2,7 @@
 #include "app_ipc.hpp"
 #include "app_state.hpp"
 #include "app_utils.hpp"
+#include "fonts.hpp"
 #include "hook_expr.hpp"
 #include "lua_text.hpp"
 #include "mod_packager.hpp"
@@ -253,7 +254,9 @@ void draw_runtime_tab(App& app) {    if (ImGui::Button("Refresh runtimes")) app.
     if (ImGui::Button("Load snippet"))
         snprintf(app.luaCode, sizeof(app.luaCode), "%s", snips[app.luaSnippet].code);
 
+    hx::push_code_font();
     ImGui::InputTextMultiline("##lua", app.luaCode, sizeof(app.luaCode), ImVec2(-1, 200));
+    hx::pop_code_font();
 
     // Highlighted preview: a colourised read-only view of the same text, so a
     // plain text box still gives readable Lua. Lines are tokenised individually
@@ -381,9 +384,11 @@ void draw_runtime_tab(App& app) {    if (ImGui::Button("Refresh runtimes")) app.
     ImGui::SameLine();
     if (ImGui::Button("Clear output")) app.rtOutput.clear();
     ImGui::SameLine();
+    hx::push_code_font();
     ImGui::TextDisabled("API: read/write_*, read_ptr/write_ptr/read_ptr_chain, aob, nop/restore, module_base,\n"
                         "resolve, hook, log, alloc/free/assemble/detour/protect, scan(type, value [, \"writable\"|module]),\n"
                         "scan_next/scan_addr/scan_value, on_frame/off_frame. umf.nop returns the original bytes.");
+    hx::pop_code_font();
 
     ImGui::TextUnformatted("Response:");
     ImGui::BeginChild("rtresp", ImVec2(0, 160), true);
@@ -395,7 +400,8 @@ void draw_runtime_tab(App& app) {    if (ImGui::Button("Refresh runtimes")) app.
     ImGui::SameLine();
     ImGui::TextDisabled("each umf.hook slot's last four register arguments and result");
     poll_hook_inspector(app);
-    ImGui::BeginChild("hookinsp", ImVec2(0, 150), true);
+    ImGui::BeginChild("hookinsp", ImVec2(0, 150), true, ImGuiWindowFlags_HorizontalScrollbar);
+    hx::push_code_font();
     {
         const std::string& j = app.hookInspectJson;
         if (j.empty()) ImGui::TextDisabled("(connect to a runtime and install a umf.hook to see hits)");
@@ -429,6 +435,7 @@ void draw_runtime_tab(App& app) {    if (ImGui::Button("Refresh runtimes")) app.
             }
         }
     }
+    hx::pop_code_font();
     ImGui::EndChild();
 
     ImGui::TextUnformatted("Runtime log stream:");

@@ -49,7 +49,7 @@ one controller slice; `all` runs everything.
 | Feature | Suite | What it proves |
 |---|---|---|
 | Typed parse/write | `test_trainer` | Integer width, overflow, float bit preservation, span checks. |
-| Trainer document | `test_trainer` | Parse/serialize round trip, refusal of malformed fields. |
+| Trainer document | `test_trainer` | Parse/serialize round trip, `#THEME` embed/default/unknown-slug, refusal of malformed fields. |
 | Trainer layout | `test_trainer_layout` | Display order, hidden items, column/geometry round trip. |
 | Struct codegen | `test_struct_codegen` | Emitted header compiles and asserts every offset; golden is LF. |
 | XREF notes | `test_xref_index` | Module+RVA keys, build stamp, stale detection, budgets. |

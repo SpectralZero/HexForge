@@ -2,6 +2,7 @@
 #include "app_patch.hpp"
 #include "app_state.hpp"
 #include "app_utils.hpp"
+#include "fonts.hpp"
 #include "ui_tabs.hpp"
 
 #include "imgui.h"
@@ -119,8 +120,10 @@ void draw_disasm_tab(App& app) {
             ImGui::SameLine();
             if (ImGui::SmallButton("use current address"))
                 copy_ui_text(app.replaceAddr, std::string_view(app.disasmAddr));
+            hx::push_code_font();
             ImGui::InputTextMultiline("##repcode", app.replaceCode, sizeof(app.replaceCode),
                                       ImVec2(-1, 60), ImGuiInputTextFlags_AllowTabInput);
+            hx::pop_code_font();
             ImGui::Checkbox("Advanced (unsafe): skip flag/stack checks", &app.replaceAdvanced);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Safe mode refuses code that would leave the stack unbalanced, and\n"
@@ -183,6 +186,7 @@ void draw_disasm_tab(App& app) {
     ImGui::Separator();
     ImGui::BeginChild("dis", ImVec2(0, 0), true);
     uintptr_t follow = 0;
+    hx::push_code_font();
     for (size_t i = 0; i < app.disasmLines.size(); ++i) {
         ImGui::PushID((int)i);
         uintptr_t ia = app.disasmMeta[i].first;
@@ -280,6 +284,7 @@ void draw_disasm_tab(App& app) {
         }
         ImGui::PopID();
     }
+    hx::pop_code_font();
     if (app.disasmLines.empty()) ImGui::TextDisabled("Enter an address and Disassemble (attached target).");
     ImGui::EndChild();
 

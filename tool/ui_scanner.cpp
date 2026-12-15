@@ -3,6 +3,7 @@
 #include "app_state.hpp"
 #include "app_utils.hpp"
 #include "app_worker.hpp"
+#include "fonts.hpp"
 #include "ui_struct.hpp"
 #include "ui_tabs.hpp"
 
@@ -444,6 +445,7 @@ void draw_hex_tab(App& app) {
             set_base(nb);
         }
     }
+    hx::push_code_font();
     if (app.hexValid) {
         const ImVec4 white(0.85f, 0.86f, 0.9f, 1.0f);
         const ImVec4 red(1.0f, 0.33f, 0.33f, 1.0f);
@@ -484,5 +486,6 @@ void draw_hex_tab(App& app) {
     } else {
         ImGui::TextDisabled("Enter an address and press Go (attach a target first). Tip: click a Scanner result to fill this. Find bytes/strings on the Scanner tab (AOB / Text).");
     }
+    hx::pop_code_font();
     ImGui::EndChild();
 }

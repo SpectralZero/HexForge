@@ -171,6 +171,21 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
     check(hx::serialize_trainer(roundtrip).empty(), "data: oversized script cannot be serialized as a shorter prefix");
     roundtrip.cheats[0].script = "valid";
 
+    // The exported palette travels in the document; an older document without
+    // #THEME (or with an unknown slug) falls back to Dracula.
+    roundtrip.theme = hx::ThemeId::TokyoNight;
+    text = hx::serialize_trainer(roundtrip);
+    check(!text.empty() && text.find("#THEME=tokyo-night\n") != std::string::npos &&
+          hx::parse_trainer(text, parsed) && parsed.theme == hx::ThemeId::TokyoNight,
+          "data: the selected theme is embedded in the trainer document and reloads");
+    {
+        hx::TrainerDoc legacy;
+        check(hx::parse_trainer("HEXFORGE1\n", legacy) && legacy.theme == hx::ThemeId::Dracula,
+              "data: a trainer without #THEME defaults to Dracula");
+        check(hx::parse_trainer("HEXFORGE1\n#THEME=unknown\n", legacy) && legacy.theme == hx::ThemeId::Dracula,
+              "data: an unknown theme slug falls back to Dracula");
+    }
+
     // Kind 4 (raw detour): code + location pattern + acknowledgement + module
     // survive a save/load round trip, and a row missing its acknowledgement flag
     // defaults to NOT acknowledged.

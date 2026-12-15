@@ -14,26 +14,41 @@
 #include <string>
 
 void draw_settings_tab(App& app) {
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Settings");
+    ImGui::TextColored(accent_color(0), "Settings");
     ImGui::TextDisabled("Saved to hexforge.ini next to the exe.");
     ImGui::Separator();
 
-    ImGui::TextUnformatted("Accent color");
-    const char* accents[] = { "Violet", "Teal", "Amber", "Crimson" };
-    for (int i = 0; i < 4; ++i) {
-        ImVec4 col = accent_color(i);
-        ImGui::PushStyleColor(ImGuiCol_Button, col);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, col);
-        if (ImGui::Button(accents[i], ImVec2(90, 0))) {
-            app.accent = i;
-            StyleHexforge(app.accent);
+    ImGui::TextUnformatted("Appearance");
+    ImGui::TextDisabled("Theme");
+    const float cardW = 172.0f, cardH = 62.0f;
+    for (int i = 0; i < hx::theme_count(); ++i) {
+        const hx::Theme& t = hx::theme_at(i);
+        ImGui::PushID(i);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##themecard", ImVec2(cardW, cardH));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool selected = app.theme == (hx::ThemeId)i;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 accent = ImGui::GetColorU32(hx::brand_accent());
+        const ImVec2 p1(p.x + cardW, p.y + cardH);
+        dl->AddRectFilled(p, p1, ImGui::GetColorU32(t.bg), 6.0f);
+        dl->AddRect(p, p1, selected ? accent : ImGui::GetColorU32(t.border), 6.0f, 0,
+                    selected ? 2.0f : 1.0f);
+        dl->AddRectFilled(ImVec2(p.x + 10, p.y + cardH - 22), ImVec2(p1.x - 10, p.y + cardH - 10),
+                          ImGui::GetColorU32(t.surface), 4.0f);
+        dl->AddCircleFilled(ImVec2(p1.x - 20, p.y + 18), 7.0f, accent);
+        dl->AddText(ImVec2(p.x + 10, p.y + 10), ImGui::GetColorU32(t.text), t.name);
+        if (hovered) dl->AddRect(p, p1, accent, 6.0f, 0, 1.0f);
+        if (ImGui::IsItemClicked()) {
+            app.theme = (hx::ThemeId)i;
+            hx::apply_theme(app.theme);
             save_settings(app);
-            app.toast(std::string("accent: ") + accents[i]);
+            app.toast(std::string("theme: ") + t.name);
         }
-        ImGui::PopStyleColor(3);
-        if (i < 3) ImGui::SameLine();
+        ImGui::PopID();
+        if (i % 3 != 2 && i + 1 < hx::theme_count()) ImGui::SameLine();
     }
+    ImGui::TextDisabled("Fonts: Inter (UI) + JetBrains Mono (code). Brand violet #7D5CFF is fixed.");
 
     ImGui::Separator();
     if (ImGui::Checkbox("Default scans to writable memory only", &app.writableOnly)) save_settings(app);
@@ -141,16 +156,28 @@ void draw_toasts(App& app) {
     if (app.toasts.empty()) return;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const hx::Theme& theme = hx::theme_of(app.theme);
+    const ImVec4 accent = hx::brand_accent();
     float w = 320, h = 34;
     float x = vp->WorkPos.x + vp->WorkSize.x - w - 20;
     float y = vp->WorkPos.y + vp->WorkSize.y - 20;
-    ImVec4 ac = accent_color(app.accent);
-    ImU32 border = IM_COL32((int)(ac.x * 255), (int)(ac.y * 255), (int)(ac.z * 255), 220);
     for (size_t i = app.toasts.size(); i-- > 0;) {
+        const App::Toast& toast = app.toasts[i];
         y -= (h + 8);
+        float fade = 1.0f;
+        if (now - toast.start < 0.15) fade = (float)((now - toast.start) / 0.15);
+        if (toast.expire - now < 0.4) fade = (std::min)(fade, (float)((toast.expire - now) / 0.4));
+        fade = (std::max)(0.0f, (std::min)(1.0f, fade));
         ImVec2 p0(x, y), p1(x + w, y + h);
-        dl->AddRectFilled(p0, p1, IM_COL32(16, 19, 28, 245), 6.0f);
+        auto fade_col = [&](ImVec4 c, float mul = 1.0f) {
+            c.w *= fade * mul;
+            return ImGui::GetColorU32(c);
+        };
+        const ImU32 surf = fade_col(theme.surface, 0.98f);
+        const ImU32 border = fade_col(accent);
+        const ImU32 text = fade_col(theme.text);
+        dl->AddRectFilled(p0, p1, surf, 6.0f);
         dl->AddRect(p0, p1, border, 6.0f, 0, 1.5f);
-        dl->AddText(ImVec2(x + 12, y + 9), IM_COL32(230, 232, 240, 255), app.toasts[i].text.c_str());
+        dl->AddText(ImVec2(x + 12, y + 9), text, toast.text.c_str());
     }
 }

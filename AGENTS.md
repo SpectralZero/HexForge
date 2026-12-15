@@ -29,6 +29,7 @@ cave lifetime.
 | `src/overlay/` | DX11 and GDI overlay backends. |
 | `src/mods/`, `src/proxy/`, `src/launcher/` | Mod loader/manifest, proxy DLL generator, launcher. |
 | `tool/` | Studio: `app*.cpp/hpp`, `ui_*.cpp`, `backend`, `autoasm`, `debug_controller`. |
+| `tool/theme.*`, `tool/fonts.*`, `assets/fonts/` | One shared palette and font loader compiled into both the Studio and the exported trainer; `#THEME` in the trainer document. |
 | `tool/patch_admission.*`, `tool/leaf_cave.*` | Certified patch admission and leaf-cave proofs. |
 | `tool/trainer*`, `tool/trainer_runner.cpp` | Trainer model, export and standalone runner. |
 | `tests/` | Headless suites and fixtures; `tests/run_heavy.ps1` is the release gate. |
@@ -155,6 +156,7 @@ Trainer tab.
 | Why does a Lua hook not change behavior? | `src/sandbox/umf_lua_hook.c`, ADR-003/024 |
 | Why did a scan return nothing? | `src/mem/umf_scan.c`, `tool/backend.cpp`, playbook |
 | Why is a trampoline allocation failing? | `src/core/hooks/umf_trampoline_pool.c`, ADR-014 |
+| Why does an exported trainer use a different theme? | `tool/theme.cpp`, `tool/trainer.cpp` (`#THEME`), ADR-030 |
 | Where is a symbol defined? | `docs/SYMBOLS.md` |
 | Which test covers this feature? | `docs/TEST_MAP.md` |
 | How is the whole thing wired? | `docs/ARCHITECTURE.md` |

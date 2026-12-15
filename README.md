@@ -37,6 +37,21 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 | **Trainer** | Value, AOB-NOP, pointer-chain and Lua cheats with in-game overlay toggles; exports a standalone `.exe` that re-resolves its targets each session. |
 | **Structs** | Struct-dissector view with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
 | **Overlay** | DirectX 11 in-game overlay that mirrors the trainer list and hotkeys. |
+| **Appearance** | Five curated dark themes (Dracula default) with a fixed brand violet, switchable live and persisted to `hexforge.ini`; Inter for UI and JetBrains Mono for code, hex and script surfaces. Exported trainers embed the selected theme. |
+
+## Appearance
+
+Settings offers five professional palettes — Dracula (default), Catppuccin Mocha,
+One Dark Pro, Tokyo Night and Gruvbox Dark. The brand violet `#7D5CFF` stays fixed
+in every theme; only the backgrounds, surfaces, text and semantic colours change.
+The choice persists in `hexforge.ini` and is written into every exported trainer
+as a `#THEME=<slug>` block, so the standalone `.exe` opens with the same palette.
+An older trainer with no `#THEME` block falls back to Dracula.
+
+The shared `tool/theme.cpp` and `tool/fonts.cpp` are compiled into both
+`hexforge_tool.exe` and `hexforge_trainer.exe`; fonts resolve from
+`assets/fonts/` next to the running executable and fall back to the built-in
+ImGui font when absent. See `assets/fonts/README.md` for the OFL licences.
 
 ## Screenshots
 

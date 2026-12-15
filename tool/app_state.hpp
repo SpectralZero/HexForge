@@ -13,6 +13,7 @@
 #include "trainer_layout.hpp"
 #include "ct_import.hpp"
 #include "ct_tree.hpp"
+#include "theme.hpp"
 
 #include <windows.h>
 
@@ -256,7 +257,8 @@ struct App {
     std::vector<hx::Cheat> watches;
 
     // settings
-    int accent = 0;              // 0 violet, 1 teal, 2 amber, 3 crimson
+    hx::ThemeId theme = hx::ThemeId::Dracula;   // curated palette, persisted by slug
+    int accent = 0;              // legacy accent index; the brand violet is now fixed
     bool settingsLoaded = false;
     // Expert mode: the operator accepted the one-time risk acknowledgement, so
     // newly created advanced features are pre-acknowledged instead of blocked.
@@ -264,9 +266,12 @@ struct App {
     bool expertPromptOpen = false;
 
     // toast notifications
-    struct Toast { std::string text; double expire; };
+    struct Toast { std::string text; double start; double expire; };
     std::vector<Toast> toasts;
-    void toast(const std::string& s) { toasts.push_back({s, (double)GetTickCount64() / 1000.0 + 3.0}); }
+    void toast(const std::string& s) {
+        const double now = (double)GetTickCount64() / 1000.0;
+        toasts.push_back({s, now, now + 3.0});
+    }
 
     // runtime (injected engine over IPC)
     hx::RuntimeClient rt;

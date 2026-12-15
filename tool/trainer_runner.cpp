@@ -11,7 +11,9 @@
 
 #include "backend.hpp"
 #include "trainer.hpp"
+#include "theme.hpp"
 #include "brand.hpp"
+#include "fonts.hpp"
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -422,8 +424,7 @@ static void DrawLinkButton(const char* id, const char* label, const std::string&
     if (hov && has) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 }
 
-static void StyleTrainer() {
-    ImGui::StyleColorsDark();
+static void StyleTrainer(hx::ThemeId theme) {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 0;
     s.FrameRounding = 6;
@@ -432,17 +433,7 @@ static void StyleTrainer() {
     s.WindowPadding = ImVec2(16, 14);
     s.FramePadding = ImVec2(8, 5);
     s.ItemSpacing = ImVec2(8, 8);
-    ImVec4* c = s.Colors;
-    const ImVec4 accent(0.486f, 0.361f, 1.0f, 1.0f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.039f, 0.047f, 0.071f, 1.0f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.055f, 0.067f, 0.098f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.09f, 0.11f, 0.16f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.13f, 0.16f, 0.23f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(accent.x, accent.y, accent.z, 0.55f);
-    c[ImGuiCol_ButtonActive] = ImVec4(accent.x, accent.y, accent.z, 0.8f);
-    c[ImGuiCol_Header] = ImVec4(accent.x, accent.y, accent.z, 0.28f);
-    c[ImGuiCol_Separator] = ImVec4(1, 1, 1, 0.08f);
-    c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.08f);
+    hx::apply_theme(theme);
 }
 
 static void draw(Runner& r) {
@@ -482,6 +473,7 @@ static void draw(Runner& r) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(1280, 720), ImVec2(FLT_MAX, FLT_MAX));
     ImGui::Begin("##trainer", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus);
@@ -540,6 +532,15 @@ static void draw(Runner& r) {
     ImGui::TextColored(ok ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1.0f, 0.71f, 0.33f, 1),
                        "%s%s", ok ? "> " : "... ", r.status.c_str());
     ImGui::EndGroup();
+    ImGui::SameLine(ImGui::GetWindowWidth() - 210);
+    ImGui::SetNextItemWidth(170);
+    int themeIndex = (int)r.doc.theme;
+    const char* themeNames[8] = {};
+    for (int i = 0; i < hx::theme_count() && i < 8; ++i) themeNames[i] = hx::theme_at(i).name;
+    if (ImGui::Combo("##runner-theme", &themeIndex, themeNames, hx::theme_count())) {
+        r.doc.theme = (hx::ThemeId)themeIndex;
+        hx::apply_theme(r.doc.theme);
+    }
     for (const auto& activity : activities) {
         ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Remote execution recovery %llu (pid %u)",
                            (unsigned long long)activity.recoveryID, activity.pid);
@@ -688,6 +689,7 @@ static void draw(Runner& r) {
                     ImGui::TextUnformatted(c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
 
                     ImGui::TableSetColumnIndex(2);
+                    hx::push_code_font();
                     if (hx::is_lua_cheat(c))
                         ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "Studio only");
                     else if (hx::is_code_cheat(c))
@@ -710,6 +712,7 @@ static void draw(Runner& r) {
                     else if (c.kind == 5) ImGui::TextDisabled("lua");
                     else if (c.kind == 4) ImGui::TextDisabled("author code");
                     else ImGui::InputText("##v", c.value, sizeof(c.value));
+                    hx::pop_code_font();
 
                     ImGui::TableSetColumnIndex(4);
                     if (!ok || hx::is_lua_cheat(c)) ImGui::BeginDisabled();
@@ -806,7 +809,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    StyleTrainer();
+    StyleTrainer(run.doc.theme);
+    hx::load_ui_fonts();
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
 
@@ -843,7 +847,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         draw(run);
         ImGui::Render();
 
-        const float clear[4] = { 0.02f, 0.03f, 0.05f, 1.0f };
+        const ImVec4 bg = hx::theme_of(run.doc.theme).bg;
+        const float clear[4] = { bg.x, bg.y, bg.z, 1.0f };
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
         g_ctx->ClearRenderTargetView(g_rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

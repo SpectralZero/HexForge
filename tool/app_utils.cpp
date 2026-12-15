@@ -234,13 +234,10 @@ void add_cheat_from(App& app, uintptr_t addr, int type) {
     app.addlog("added cheat @ " + std::string([&] { char b[20]; snprintf(b, 20, "%llX", (unsigned long long)addr); return std::string(b); }()));
 }
 
-ImVec4 accent_color(int a) {
-    switch (a) {
-        case 1: return ImVec4(0.208f, 0.878f, 0.816f, 1.0f);  // teal
-        case 2: return ImVec4(1.0f, 0.70f, 0.26f, 1.0f);      // amber
-        case 3: return ImVec4(0.95f, 0.30f, 0.42f, 1.0f);     // crimson
-        default: return ImVec4(0.486f, 0.361f, 1.0f, 1.0f);   // violet
-    }
+ImVec4 accent_color(int /*a*/) {
+    // The brand violet is fixed across every theme; the old accent selector is
+    // gone, but call sites still ask for "the accent".
+    return hx::brand_accent();
 }
 
 std::vector<hx::ActiveScript> code_patch_owners(const App& app) {
@@ -409,8 +406,8 @@ void save_settings(App& app) {
     std::wstring path = exe_dir() + L"hexforge.ini";
     char text[1024];
     int count = snprintf(text, sizeof(text),
-        "accent=%d\nwritableOnly=%d\nluaRunOnConnect=%d\nexpertMode=%d\nluaScriptPath=%s\n",
-        app.accent, app.writableOnly ? 1 : 0, app.luaRunOnConnect ? 1 : 0,
+        "theme=%s\nwritableOnly=%d\nluaRunOnConnect=%d\nexpertMode=%d\nluaScriptPath=%s\n",
+        hx::theme_slug(app.theme), app.writableOnly ? 1 : 0, app.luaRunOnConnect ? 1 : 0,
         app.expertMode ? 1 : 0, app.luaScriptPath);
     std::string error;
     if (count < 0 || (size_t)count >= sizeof(text) ||
@@ -418,8 +415,7 @@ void save_settings(App& app) {
         app.addlog("settings save failed: " + (error.empty() ? "could not serialize settings" : error));
 }
 
-void StyleHexforge(int accentIdx) {
-    ImGui::StyleColorsDark();
+void StyleHexforge(hx::ThemeId theme) {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 8;
     s.FrameRounding = 6;
@@ -429,26 +425,5 @@ void StyleHexforge(int accentIdx) {
     s.WindowPadding = ImVec2(12, 12);
     s.FramePadding = ImVec2(8, 5);
     s.ItemSpacing = ImVec2(8, 7);
-    ImVec4* c = s.Colors;
-    const ImVec4 accent = accent_color(accentIdx);
-    const ImVec4 accent2(0.208f, 0.878f, 0.816f, 1.0f); // #35E0D0
-    c[ImGuiCol_WindowBg] = ImVec4(0.039f, 0.047f, 0.071f, 1.0f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.055f, 0.067f, 0.098f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.09f, 0.11f, 0.16f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.13f, 0.16f, 0.23f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.05f, 0.06f, 0.09f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.07f, 0.08f, 0.12f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(accent.x, accent.y, accent.z, 0.28f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(accent.x, accent.y, accent.z, 0.45f);
-    c[ImGuiCol_HeaderActive] = ImVec4(accent.x, accent.y, accent.z, 0.65f);
-    c[ImGuiCol_Button] = ImVec4(0.13f, 0.16f, 0.23f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(accent.x, accent.y, accent.z, 0.55f);
-    c[ImGuiCol_ButtonActive] = ImVec4(accent.x, accent.y, accent.z, 0.8f);
-    c[ImGuiCol_Tab] = ImVec4(0.09f, 0.11f, 0.16f, 1.0f);
-    c[ImGuiCol_TabHovered] = ImVec4(accent.x, accent.y, accent.z, 0.6f);
-    c[ImGuiCol_TabActive] = ImVec4(accent.x, accent.y, accent.z, 0.75f);
-    c[ImGuiCol_CheckMark] = accent2;
-    c[ImGuiCol_SliderGrab] = accent;
-    c[ImGuiCol_Separator] = ImVec4(1, 1, 1, 0.08f);
-    c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.08f);
+    hx::apply_theme(theme);
 }
