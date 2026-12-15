@@ -118,6 +118,15 @@ PatchAdmissionStatus bounded_original(const LeafCaveCertificateData& plan) noexc
     if (!plan.original) return bad(PatchAdmissionCode::InvalidRequest, "sealed original patch certificate required");
     const auto& original = plan.original->data();
     uintptr_t end = 0, target = 0;
+    // Strict admission stores the complete exception directory; Expert vendor
+    // tolerance stores only the origin's entry at its own RVA.
+    const bool pdataEvidence = original.vendorTolerant
+        ? (!original.pdata.empty() && original.pdata.size() == size_t{12} &&
+           original.pdataEntryRva == original.pe.pdataRva +
+               size_t{original.functionIdentity.pdataEntryIndex} * 12)
+        : (!original.pdata.empty() && original.pdata.size() == original.pe.pdataSize &&
+           original.pe.pdataSize % 12 == 0 &&
+           original.pdata.size() / 12 <= patch_admission_limits::max_runtime_functions);
     if (original.kind != PatchAdmissionKind::JumpRel32 || original.cave != plan.cave ||
         original.function.size != 6 || original.patch.size != 5 || original.patch.address != original.function.address ||
         original.originalBody[0] != 0xb8 || original.originalBody[5] != 0xc3 || original.installedBody[0] != 0xe9 ||
@@ -132,8 +141,7 @@ PatchAdmissionStatus bounded_original(const LeafCaveCertificateData& plan) noexc
         original.pe.sectionCount > patch_admission_limits::max_sections ||
         original.pe.sectionTableOffset > original.headers.size() ||
         original.pe.sectionCount * size_t{40} > original.headers.size() - original.pe.sectionTableOffset ||
-        original.pdata.empty() || original.pdata.size() != original.pe.pdataSize || original.pdata.size() % 12 ||
-        original.pdata.size() / 12 > patch_admission_limits::max_runtime_functions ||
+        !pdataEvidence ||
         original.imageMappings.empty() || original.imageMappings.size() > patch_admission_limits::max_mappings ||
         original.caveMappings.empty() || original.caveMappings.size() > patch_admission_limits::max_mappings)
         return bad(PatchAdmissionCode::BoundsExceeded, "leaf original evidence or reservation exceeds its explicit bounds");
@@ -195,7 +203,7 @@ bool metadata_section(uint32_t flags) noexcept {
     return (flags & (kData | kRead)) == (kData | kRead) && !(flags & (kExecute | kWrite | kDiscardable));
 }
 
-PatchAdmissionStatus bind_callee(LeafCaveCertificateData& plan) noexcept {
+PatchAdmissionStatus bind_callee(const PatchAdmissionSource& source, LeafCaveCertificateData& plan) noexcept {
     if (plan.kind != LeafCaveKind::PollAndContinue) return good();
     const auto& original = plan.original->data();
     const auto& image = original.pe.module;
@@ -204,27 +212,91 @@ PatchAdmissionStatus bind_callee(LeafCaveCertificateData& plan) noexcept {
         return bad(PatchAdmissionCode::UnsupportedBody, "leaf poll callee must be in the same certified PE image");
     const uint32_t calleeRva = static_cast<uint32_t>(plan.callee - image.base);
     uint16_t pdataSection = 0;
-    if (!section_for(original, original.pe.pdataRva, original.pdata.size(), pdataSection) ||
+    if (!section_for(original, original.pe.pdataRva, 12, pdataSection) ||
         !metadata_section(section_flags(original, pdataSection)))
         return bad(PatchAdmissionCode::InvalidRuntimeFunctions, "leaf poll pdata lacks initialized read-only section provenance");
     uint32_t previousBegin = 0, previousEnd = 0;
     bool found = false, interior = false;
-    for (size_t i = 0; i < original.pdata.size() / 12; ++i) {
-        const auto* entry = original.pdata.data() + i * 12;
-        const uint32_t begin = u32(entry), end = u32(entry + 4), unwind = u32(entry + 8);
+    if (!original.vendorTolerant) {
+        for (size_t i = 0; i < original.pdata.size() / 12; ++i) {
+            const auto* entry = original.pdata.data() + i * 12;
+            const uint32_t begin = u32(entry), end = u32(entry + 4), unwind = u32(entry + 8);
+            uint16_t codeSection = 0, unwindSection = 0;
+            if (!begin || begin >= end || !unwind || (unwind & 3) ||
+                !section_for(original, begin, size_t{end} - begin, codeSection) || !code_section(section_flags(original, codeSection)) ||
+                !section_for(original, unwind, 4, unwindSection) || !metadata_section(section_flags(original, unwindSection)))
+                return bad(PatchAdmissionCode::InvalidRuntimeFunctions, "leaf poll function table contains invalid ranges/unwind/sections");
+            if (i && begin < previousBegin) return bad(PatchAdmissionCode::InvalidRuntimeFunctions, "leaf poll pdata is unsorted");
+            if (i && begin < previousEnd) return bad(PatchAdmissionCode::AmbiguousRuntimeFunction, "leaf poll pdata is overlapping/ambiguous");
+            previousBegin = begin; previousEnd = end;
+            if (calleeRva > begin && calleeRva < end) interior = true;
+            if (begin != calleeRva) continue;
+            if (found) return bad(PatchAdmissionCode::AmbiguousRuntimeFunction, "leaf poll has multiple pdata origins");
+            if (end - begin != kLeafPollBody.size()) return bad(PatchAdmissionCode::UnsupportedBody, "callee must be the COMPLETE nineteen-byte leaf poll function");
+            plan.calleeIdentity = {begin, end, unwind, static_cast<uint32_t>(i), codeSection, pdataSection, unwindSection};
+            found = true;
+        }
+    } else {
+        // Expert certificate: only the origin's entry is stored in the sealed
+        // evidence. Locate the callee entry with the same bounded binary search
+        // admission used (clamped to the real .pdata bytes) and verify only it.
+        const auto* section = original.headers.data() + original.pe.sectionTableOffset + pdataSection * size_t{40};
+        uint64_t available = u32(section + 8) - (original.pe.pdataRva - u32(section + 12));
+        if (original.pe.module.size > original.pe.pdataRva)
+            available = (std::min)(available, uint64_t{original.pe.module.size - original.pe.pdataRva});
+        available = (std::min)(available, uint64_t{original.pe.pdataSize});
+        const uint64_t entryCount = available / 12;
+        if (!entryCount) return bad(PatchAdmissionCode::MissingFunction, "leaf poll pdata has no complete entry");
+        auto read_entry = [&](uint64_t index, std::array<uint8_t, 12>& out) {
+            const uint32_t rva = original.pe.pdataRva + static_cast<uint32_t>(index * 12);
+            return read_exact(source, original.pe.module.base + rva, out.data(), out.size());
+        };
+        uint64_t lo = 0, hi = entryCount;
+        std::array<uint8_t, 12> probe{};
+        while (lo < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            auto status = read_entry(mid, probe);
+            if (!status) return status;
+            if (u32(probe.data()) < calleeRva) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == entryCount)
+            return bad(PatchAdmissionCode::MissingFunction, "leaf poll CALL does not target a RUNTIME_FUNCTION BeginAddress");
+        auto status = read_entry(lo, probe);
+        if (!status) return status;
+        if (u32(probe.data()) != calleeRva) {
+            if (lo) {
+                std::array<uint8_t, 12> previous{};
+                status = read_entry(lo - 1, previous);
+                if (!status) return status;
+                interior = calleeRva > u32(previous.data()) && calleeRva < u32(previous.data() + 4);
+            }
+            return bad(interior ? PatchAdmissionCode::OriginNotFunctionStart : PatchAdmissionCode::MissingFunction,
+                       "leaf poll CALL does not target a unique pdata BeginAddress");
+        }
+        if (lo) {
+            std::array<uint8_t, 12> previous{};
+            status = read_entry(lo - 1, previous);
+            if (!status) return status;
+            if (u32(previous.data()) == calleeRva)
+                return bad(PatchAdmissionCode::AmbiguousRuntimeFunction, "leaf poll has multiple pdata origins");
+        }
+        if (lo + 1 < entryCount) {
+            std::array<uint8_t, 12> next{};
+            status = read_entry(lo + 1, next);
+            if (!status) return status;
+            if (u32(next.data()) == calleeRva)
+                return bad(PatchAdmissionCode::AmbiguousRuntimeFunction, "leaf poll has multiple pdata origins");
+        }
+        const uint32_t begin = u32(probe.data()), end = u32(probe.data() + 4), unwind = u32(probe.data() + 8);
         uint16_t codeSection = 0, unwindSection = 0;
         if (!begin || begin >= end || !unwind || (unwind & 3) ||
             !section_for(original, begin, size_t{end} - begin, codeSection) || !code_section(section_flags(original, codeSection)) ||
             !section_for(original, unwind, 4, unwindSection) || !metadata_section(section_flags(original, unwindSection)))
             return bad(PatchAdmissionCode::InvalidRuntimeFunctions, "leaf poll function table contains invalid ranges/unwind/sections");
-        if (i && begin < previousBegin) return bad(PatchAdmissionCode::InvalidRuntimeFunctions, "leaf poll pdata is unsorted");
-        if (i && begin < previousEnd) return bad(PatchAdmissionCode::AmbiguousRuntimeFunction, "leaf poll pdata is overlapping/ambiguous");
-        previousBegin = begin; previousEnd = end;
-        if (calleeRva > begin && calleeRva < end) interior = true;
-        if (begin != calleeRva) continue;
-        if (found) return bad(PatchAdmissionCode::AmbiguousRuntimeFunction, "leaf poll has multiple pdata origins");
-        if (end - begin != kLeafPollBody.size()) return bad(PatchAdmissionCode::UnsupportedBody, "callee must be the COMPLETE nineteen-byte leaf poll function");
-        plan.calleeIdentity = {begin, end, unwind, static_cast<uint32_t>(i), codeSection, pdataSection, unwindSection};
+        if (end - begin != kLeafPollBody.size())
+            return bad(PatchAdmissionCode::UnsupportedBody, "callee must be the COMPLETE nineteen-byte leaf poll function");
+        plan.calleeIdentity = {begin, end, unwind, static_cast<uint32_t>(lo), codeSection, pdataSection, unwindSection};
         found = true;
     }
     if (!found) return bad(interior ? PatchAdmissionCode::OriginNotFunctionStart : PatchAdmissionCode::MissingFunction,
@@ -269,9 +341,9 @@ PatchAdmissionStatus metadata_matches(const PatchAdmissionSource& source, const 
     if (!status) return status;
     if (bytes != original.headers) return bad(PatchAdmissionCode::ChangedMetadata, "leaf full PE headers/sections changed");
     bytes.resize(original.pdata.size());
-    status = read_exact(source, original.pe.module.base + original.pe.pdataRva, bytes.data(), bytes.size());
+    status = read_exact(source, original.pe.module.base + original.pdataEntryRva, bytes.data(), bytes.size());
     if (!status) return status;
-    if (bytes != original.pdata) return bad(PatchAdmissionCode::ChangedMetadata, "leaf complete pdata changed");
+    if (bytes != original.pdata) return bad(PatchAdmissionCode::ChangedBytes, "leaf exception-directory evidence changed");
     std::array<uint8_t, 4> unwind{};
     status = image_access(original, original.functionIdentity.unwindRva, unwind.size(), false);
     if (!status) return status;
@@ -402,7 +474,7 @@ LeafCaveAdmissionResult admit_leaf_cave(const PatchAdmissionSource& input,
         std::copy(code.begin(), code.end(), plan.code.begin());
         auto status = decode_plan(plan);
         if (!status) return {status, {}};
-        status = bind_callee(plan);
+        status = bind_callee(source, plan);
         if (!status) return {status, {}};
         status = verify_current(source, plan, true, true);
         if (!status) return {status, {}};
@@ -419,7 +491,7 @@ PatchAdmissionStatus recheck_leaf_cave(const LeafCaveCertificate& certificate) n
         auto plan = certificate.data_;
         auto status = decode_plan(plan);
         if (!status) return status;
-        status = bind_callee(plan);
+        status = bind_callee(certificate.source_, plan);
         if (!status) return status;
         return verify_current(certificate.source_, plan, false, false);
     } catch (const std::bad_alloc&) {

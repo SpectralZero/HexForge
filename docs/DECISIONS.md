@@ -688,15 +688,27 @@ rediscovering the constraints.
   (rejected: brittle and spoofable); relax the checks for everyone (rejected:
   weakens the default admission contract).
 
-**Amendment (v1.2.1).** The optional header's `AddressOfEntryPoint` is image
-metadata, not the patch origin. Packers routinely strip `IMAGE_SCN_CNT_CODE`
-from the real code section, so the declared entry point lands outside every
-"code" section while the mapped code is executable and the origin's own
-provenance is valid. Expert `vendorTolerant` admission now skips the
-entry-point-in-code-section check entirely; strict admission keeps it and names
-the exact field, RVA and section flags in the refusal. The origin's section,
-`RUNTIME_FUNCTION`, unwind, mapping, session and byte-state checks are unchanged
-and still fail closed.
+**Amendment (v1.2.1).** Expert `vendorTolerant` admission now certifies the
+origin, not optional-header metadata. Packers alter several header fields that
+have nothing to do with patching one function, and each strict check revealed
+another false refusal (section ranges, `AddressOfEntryPoint`, exception
+directory size). Under Expert tolerance the skipped fields are:
+`AddressOfEntryPoint`; `SizeOfImage`/`SizeOfHeaders` alignment and preferred
+image base; every data-directory RVA/size bound except the exception
+directory's own RVA alignment; cosmetic section order/alignment/overlap; and the
+exception-directory entry count. The exception directory is no longer scanned:
+the origin's `RUNTIME_FUNCTION` is found by binary search over
+`BeginAddress` (entries are sorted per the PE/COFF spec), O(log N) bounded reads
+clamped to the real section bytes, and only that one entry is validated
+(nonempty range inside a code section, aligned unwind blob in a metadata
+section, adjacent duplicates refused). An inflated declared count or size is
+never a refusal reason. Strict admission is unchanged: it still scans and
+validates the whole directory, still refuses above
+`patch_admission_limits::max_runtime_functions`, and its bounds messages now
+name the field and the actual value and bound. The six safety checks that
+matter are untouched in both modes: origin inside an enumerated module,
+executable code-section provenance, a valid covering `RUNTIME_FUNCTION` with
+valid unwind, mapping identity, exact byte state, and session identity.
 
 ---
 

@@ -181,9 +181,14 @@ struct PatchAdmissionCertificateData {
     std::vector<uint8_t> installedBody;
     PatchAdmissionBoundaries originalBoundaries;
     PatchAdmissionBoundaries installedBoundaries;
-    // Exact loaded header/section table and COMPLETE bounded exception directory.
+    // Exact loaded header/section table and the exception-directory evidence.
+    // Strict admission stores the COMPLETE bounded directory at `pdataRva`.
+    // Expert vendor tolerance locates only the entry covering the origin by
+    // binary search, so it stores that one entry at `pdataEntryRva` and never
+    // trusts or allocates the (possibly vendor-inflated) declared size.
     std::vector<uint8_t> headers;
     std::vector<uint8_t> pdata;
+    uint32_t pdataEntryRva = 0;
     std::array<uint8_t, 4> leafUnwind{};
     std::vector<PatchAdmissionMapping> imageMappings;
     std::vector<PatchAdmissionMapping> caveMappings;

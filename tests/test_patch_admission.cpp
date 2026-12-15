@@ -559,9 +559,28 @@ void malformed_image_tests(const Check& check) {
     put32(overPdata->bytes, kSections + 2 * 40 + 8, imageSize - kPdata);
     put32(overPdata->bytes, kSections + 2 * 40 + 16, imageSize - kPdata);
     put32(overPdata->bytes, kOptional + 116 + 3 * 8, directorySize);
-    expect_refusal(check, "pdata count above bound refuses before table read/allocation", overPdata,
-                   {kBase + kFunction, replacement, {}}, Code::BoundsExceeded);
+    const uint32_t overCount = directorySize / 12;
+    for (uint32_t i = 3; i < overCount; ++i) {
+        // Keep the table sorted so the Expert binary search has spec-shaped input.
+        put32(overPdata->bytes, kPdata + i * 12, 0x1100 + i * 4);
+        put32(overPdata->bytes, kPdata + i * 12 + 4, 0x1100 + i * 4 + 4);
+    }
+    // The single unwind blob lives inside the (huge) .pdata virtual range; one
+    // filler entry's EndAddress slot overlaps it, so restore the leaf-unwind bytes
+    // after filling. Only BeginAddress values matter for the sorted search.
+    put32(overPdata->bytes, kUnwind, 1);
+    const auto overStrict = hx::admit_patch(overPdata->source(), {kBase + kFunction, replacement, {}});
+    check(!overStrict && overStrict.status.code == Code::BoundsExceeded &&
+              std::string(overStrict.status.reason_text()).find("65537") != std::string::npos &&
+              std::string(overStrict.status.reason_text()).find("65536") != std::string::npos,
+          std::string("admission bounds: oversized pdata names the count and the bound: ") +
+              overStrict.status.reason_text());
     check(overPdata->readCalls == 4, "admission bounds: oversized pdata never starts a pdata read");
+    overPdata->reset_calls();
+    const auto overExpert = hx::admit_patch(overPdata->source(), {kBase + kFunction, replacement, {}}, true);
+    check(static_cast<bool>(overExpert) && overExpert.certificate,
+          std::string("admission bounds: Expert locates the origin entry by binary search despite an inflated "
+                      "exception directory count: ") + overExpert.status.reason_text());
 }
 
 void mapping_and_source_tests(const Check& check) {
@@ -1052,6 +1071,39 @@ void vendor_pe_layout_tests(const Check& check) {
         check(static_cast<bool>(tolerantEntry) && tolerantEntry.certificate,
               std::string("admission vendor layout: Expert tolerance admits the origin regardless of PE AddressOfEntryPoint: ") +
                   tolerantEntry.status.reason_text());
+    }
+
+    // Denuvo-style combination: AddressOfEntryPoint in data, an exception
+    // directory Size inflated to 100 MB, and a vendor section overlap, all at
+    // once. Expert admission certifies the origin by binary search over the real
+    // .pdata bytes; strict refuses and names the check it hit.
+    {
+        auto image = std::make_shared<ReadOnlyImage>();
+        std::vector<uint8_t>& b = image->bytes;
+        put32(b, kOptional + 16, 0x2000);
+        put32(b, kOptional + 116 + 3 * 8, 100u * 1024u * 1024u);
+        put16(b, kNt + 6, 5);
+        const size_t s = kSections + 4 * 40;
+        std::memcpy(b.data() + s, ".vend", 5);
+        put32(b, s + 8, 0x200);
+        put32(b, s + 12, 0x4100);
+        put32(b, s + 16, 0x201);
+        put32(b, s + 20, 0x401);
+        put32(b, s + 36, kDataFlags);
+        // The .pdata section holds 42 complete entries; fill the tail with
+        // ascending BeginAddress values so the spec-shaped search has sorted input.
+        for (uint32_t i = 3; i < 0x200 / 12; ++i) {
+            put32(b, kPdata + i * 12, 0x1100 + i * 4);
+            put32(b, kPdata + i * 12 + 4, 0x1100 + i * 4 + 4);
+        }
+        const auto strictAll = hx::admit_patch(image->source(), request);
+        check(!strictAll && std::string(strictAll.status.reason_text()).find("section") != std::string::npos,
+              std::string("admission vendor layout: strict names the failed check when every anomaly is present: ") +
+                  strictAll.status.reason_text());
+        const auto expertAll = hx::admit_patch(image->source(), request, true);
+        check(static_cast<bool>(expertAll) && expertAll.certificate,
+              std::string("admission vendor layout: Expert admits the origin with entry point, inflated exception "
+                          "directory and section overlap at once: ") + expertAll.status.reason_text());
     }
 
     // Tolerance never guesses provenance: if the origin itself is covered by two

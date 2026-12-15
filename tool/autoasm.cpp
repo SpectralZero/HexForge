@@ -1198,7 +1198,7 @@ bool patch_metadata_unchanged(ScriptPatchState& state, const ScriptPreparedPatch
             std::equal(expected.begin(), expected.end(), state.scratch.begin());
     };
     if (!unchanged(evidence.pe.module.base, evidence.headers) ||
-        !unchanged(evidence.pe.module.base + evidence.pe.pdataRva, evidence.pdata) ||
+        !unchanged(evidence.pe.module.base + evidence.pdataEntryRva, evidence.pdata) ||
         !unchanged(evidence.pe.module.base + evidence.functionIdentity.unwindRva, evidence.leafUnwind)) {
         error = "owned patch PE identity or function provenance changed; byte undo refused"; return false;
     }
