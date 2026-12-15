@@ -19,6 +19,8 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-028](#adr-028) | Entity offsets come from hit context and snapshot diff, not a stepper | Accepted (deferred) |
+| [ADR-027](#adr-027) | Exported trainers defer Lua; automated logic uses admitted code caves | Accepted |
 | [ADR-026](#adr-026) | Find Writes captures full hit context and a bounded stack window | Accepted |
 | [ADR-025](#adr-025) | Expert cave admission uses a decoded stack/flag effect model | Accepted |
 | [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Accepted |
@@ -599,3 +601,54 @@ rediscovering the constraints.
   safety contract); rely on raw detours for mutation (rejected: loses Lua
   ergonomics); make `ctx` the third argument (rejected: it would shadow a
   register argument and silently disable mutation).
+
+---
+
+<a id="adr-027"></a>
+## ADR-027 — Exported trainers defer Lua; automated logic uses admitted code caves
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** The standalone runner has no injected runtime, sandbox or IPC
+  server, so ADR-019 keeps Lua cheat kind 5 Studio-only. The goal is a
+  20-option trainer that runs without the Studio, and B1 now admits complex
+  code-cave bodies under the existing Expert acknowledgement, while B3 covers
+  in-Studio mutable logic. This entry records the export decision in light of
+  those capabilities.
+- **Decision:** Do not embed a second Lua VM in the runner for this milestone.
+  Express an exported option either as a value/freeze cheat, an AOB NOP, or a
+  Kind 4 raw-detour code cave whose body was admitted by B1. Lua-authored
+  options that cannot be expressed this way stay Studio-only and are marked
+  "no" in the demo plan. The runner never runs a partial or translated script.
+- **Consequences:** Some options will not ship in the standalone build until a
+  cave form exists; the plan records exportability per option so the gap is
+  explicit. The runner stays small, sandbox-free and unchanged on its trust
+  boundary. Reopen only when a required option cannot be expressed as a cave
+  and the cost of a second sandbox is justified.
+- **Alternatives:** Embed Lua in the runner (deferred: a second sandbox,
+  allocator and lifecycle to secure); translate Lua to machine code (rejected:
+  unsound); drop export entirely (rejected: it is a core deliverable).
+
+---
+
+<a id="adr-028"></a>
+## ADR-028 — Entity offsets come from hit context and snapshot diff, not a stepper
+
+- **Date:** 2026-12-15
+- **Status:** Accepted (deferred)
+- **Context:** ADR-023 already defers an interactive stepper, caller discovery
+  and a decompiler. The 20-option plan needs player/entity offsets (health,
+  ammo, weapon state) but not single-stepping. B2 now captures the full hit
+  context plus a bounded stack window at every write, and the struct tool can
+  diff two snapshots field by field.
+- **Decision:** Confirm the deferral. Resolve an entity offset by watching the
+  write with Find Writes (B2), reading the `[reg+offset]` expression the UI
+  shows, then confirming the field with a struct snapshot diff. Do not build a
+  stepping debugger, call-graph discovery or decompiler in this milestone.
+- **Consequences:** Some analysis stays manual and depends on a reproducible
+  in-game event. The safety surface and test matrix do not grow with a debugger
+  engine. Revisit only when a concrete option cannot be resolved from the write
+  context and snapshot diff.
+- **Alternatives:** Build a stepper first (rejected: low marginal value for
+  offsets already visible at the write site); never build one (not decided;
+  deferred); use an external debugger (rejected: breaks the single-tool goal).
