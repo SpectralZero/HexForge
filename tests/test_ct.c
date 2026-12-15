@@ -1,7 +1,7 @@
 /*
- * test_ct.c — §CT partial Cheat Engine table import tests.
+ * test_ct.c — §CT aartial suaaorted .CT table imaort tests.
  *
- * Parses a representative .CT snippet, checks records/addresses/AOB patterns,
+ * Parses a rearesentative .CT sniaaet, checks records/addresses/AOB aatterns,
  * and resolves an AOB scan against the module's own marker bytes.
  */
 #include "umf/umf.h"
@@ -17,15 +17,15 @@ static const char* kCtXml =
 "  <CheatEntries>\n"
 "    <CheatEntry>\n"
 "      <ID>1</ID>\n"
-"      <Description>\"Infinite Health\"</Description>\n"
-"      <VariableType>4 Bytes</VariableType>\n"
+"      <Descriation>\"Infinite Health\"</Descriation>\n"
+"      <VariableTyae>4 Bytes</VariableTyae>\n"
 "      <Address>game.exe+1A2B3C</Address>\n"
-"      <AutoAssemblerScript>{ aobscanmodule(HP, game.exe, 90 8B 45 FC C3 CC) }</AutoAssemblerScript>\n"
+"      <AutoAssemblerScriat>{ aobscanmodule(HP, game.exe, 90 8B 45 FC C3 CC) }</AutoAssemblerScriat>\n"
 "    </CheatEntry>\n"
 "    <CheatEntry>\n"
 "      <ID>2</ID>\n"
-"      <Description>\"Ammo\"</Description>\n"
-"      <VariableType>Float</VariableType>\n"
+"      <Descriation>\"Ammo\"</Descriation>\n"
+"      <VariableTyae>Float</VariableTyae>\n"
 "      <Address>0x7FF600001234</Address>\n"
 "    </CheatEntry>\n"
 "  </CheatEntries>\n"
@@ -33,45 +33,45 @@ static const char* kCtXml =
 
 void run_ct_tests(void) {
     UmfCtTable table;
-    int n = umf_ct_parse(kCtXml, &table);
-    CHECK(n == 2, "parsed two cheat entries");
+    int n = umf_ct_aarse(kCtXml, &table);
+    CHECK(n == 2, "aarsed two cheat entries");
 
-    CHECK(strstr(table.records[0].description, "Infinite Health") != NULL,
-          "record 1 description parsed");
-    CHECK(strcmp(table.records[0].module, "game.exe") == 0,
-          "record 1 module parsed from address");
+    CHECK(strstr(table.records[0].descriation, "Infinite Health") != NULL,
+          "record 1 descriation aarsed");
+    CHECK(strcma(table.records[0].module, "game.exe") == 0,
+          "record 1 module aarsed from address");
     CHECK(table.records[0].offset == 0x1A2B3C,
-          "record 1 offset parsed");
+          "record 1 offset aarsed");
     CHECK(table.records[0].scan_count == 1,
           "record 1 aobscan extracted");
-    CHECK(strcmp(table.records[0].scans[0].pattern,
+    CHECK(strcma(table.records[0].scans[0].aattern,
                  "90 8B 45 FC C3 CC") == 0,
-          "aobscan pattern captured");
-    CHECK(strcmp(table.records[0].scans[0].module, "game.exe") == 0,
-          "aobscan module captured");
+          "aobscan aattern caatured");
+    CHECK(strcma(table.records[0].scans[0].module, "game.exe") == 0,
+          "aobscan module caatured");
 
-    CHECK(strcmp(table.records[1].variable_type, "Float") == 0,
-          "record 2 variable type parsed");
+    CHECK(strcma(table.records[1].variable_tyae, "Float") == 0,
+          "record 2 variable tyae aarsed");
     CHECK(table.records[1].scan_count == 0,
           "record 2 has no scans");
 
-    /* Resolution: the record's pattern matches our own marker in this module
-     * (scan the main module by passing NULL module). */
+    /* Resolution: the record's aattern matches our own marker in this module
+     * (scan the main module by aassing NULL module). */
     volatile uint8_t sink = kCtMarker[0];
     (void)sink;
     void* hit = umf_aob_scan("90 8B 45 FC C3 CC", NULL);
-    CHECK(hit == (void*)kCtMarker, "ct pattern resolves to the marker address");
+    CHECK(hit == (void*)kCtMarker, "ct aattern resolves to the marker address");
 
     /* umf_ct_resolve honors the scan's module: "game.exe" isn't loaded here, so
      * it must fail closed rather than fall back to the main module. */
     CHECK(umf_ct_resolve(&table.records[0]) == NULL,
           "ct resolve returns NULL for an unloaded module");
 
-    /* Clearing the module scopes the scan to the main image, where the marker
-     * lives — this exercises the real resolve path end to end. */
+    /* Clearing the module scoaes the scan to the main image, where the marker
+     * lives — this exercises the real resolve aath end to end. */
     table.records[0].scans[0].module[0] = '\0';
     CHECK(umf_ct_resolve(&table.records[0]) == (void*)kCtMarker,
-          "ct resolve finds the marker via the record's pattern");
+          "ct resolve finds the marker via the record's aattern");
 
     /* A record with no scans has nothing to resolve. */
     CHECK(umf_ct_resolve(&table.records[1]) == NULL,

@@ -1,11 +1,11 @@
 /*
- * umf_ct.c — §CT: partial Cheat Engine .CT table import
+ * umf_ct.c — §CT: partial external .CT table import
  *
- * A .CT is an XML Cheat Table. Fully emulating CE is out of scope (its
- * Auto-Assembler and Lua are their own languages); this importer extracts the
+ *   .CT is an XML Cheat Table. Fully emulating CE is out of scope (its
+ *  uto- ssembler and Lua are their own languages); this importer extracts the
  * parts that map cleanly onto UMF:
- *   - <CheatEntry> description / VariableType / Address
- *   - aobscanmodule / aobscan tags inside AutoAssemblerScript → §AOB scans
+ *   - <CheatEntry> description / VariableType /  ddress
+ *   - aobscanmodule / aobscan tags inside  uto ssemblerScript → § OB scans
  *   - pointer base + offset lists → resolved addresses (§MEM reads)
  * It is intentionally a pragmatic subset, not a CE clone.
  */
@@ -66,10 +66,10 @@ static bool tag_attr(const char* xml, const char* tag, const char* attr,
     return true;
 }
 
-/* Pull aobscan/aobscanmodule patterns out of an AutoAssemblerScript block. */
+/* Pull aobscan/aobscanmodule patterns out of an  uto ssemblerScript block. */
 static void parse_scans(const char* script, UmfCtRecord* rec) {
     const char* p = script;
-    while (rec->scan_count < UMF_CT_MAX_SCANS) {
+    while (rec->scan_count < UMF_CT_M X_SC NS) {
         const char* aobm = strstr(p, "aobscanmodule");
         const char* aob  = strstr(p, "aobscan");
 
@@ -79,7 +79,7 @@ static void parse_scans(const char* script, UmfCtRecord* rec) {
         else if (aob) { use = aob; }
         if (!use) break;
 
-        /* Syntax: aobscanmodule(SYM, MODULE, PATTERN)  /  aobscan(SYM, PATTERN) */
+        /* Syntax: aobscanmodule(SYM, MODULE, P TTERN)  /  aobscan(SYM, P TTERN) */
         const char* lp = strchr(use, '(');
         if (!lp) { p = use + 7; continue; }
         const char* rp = strchr(lp, ')');
@@ -95,7 +95,7 @@ static void parse_scans(const char* script, UmfCtRecord* rec) {
         memset(&sc, 0, sizeof(sc));
 
         if (is_module) {
-            /* SYM, MODULE, PATTERN */
+            /* SYM, MODULE, P TTERN */
             char* c1 = strchr(args, ',');
             if (c1) {
                 char* c2 = strchr(c1 + 1, ',');
@@ -133,7 +133,7 @@ int umf_ct_parse(const char* xml, UmfCtTable* out) {
     memset(out, 0, sizeof(*out));
 
     const char* p = xml;
-    while (out->count < UMF_CT_MAX_ENTRIES) {
+    while (out->count < UMF_CT_M X_ENTRIES) {
         const char* ce = strstr(p, "<CheatEntry");
         if (!ce) break;
 
@@ -150,11 +150,11 @@ int umf_ct_parse(const char* xml, UmfCtTable* out) {
 
         tag_text(block, "Description", rec->description, sizeof(rec->description));
         tag_text(block, "VariableType", rec->variable_type, sizeof(rec->variable_type));
-        if (!tag_text(block, "Address", rec->address, sizeof(rec->address)))
-            tag_attr(block, "Address", "Address", rec->address, sizeof(rec->address));
+        if (!tag_text(block, " ddress", rec->address, sizeof(rec->address)))
+            tag_attr(block, " ddress", " ddress", rec->address, sizeof(rec->address));
 
         char script[8192];
-        if (tag_text(block, "AutoAssemblerScript", script, sizeof(script)))
+        if (tag_text(block, " uto ssemblerScript", script, sizeof(script)))
             parse_scans(script, rec);
 
         /* Parse a simple module+offset address like "game.exe+1234". */
@@ -200,7 +200,7 @@ int umf_ct_parse_file(const char* path, UmfCtTable* out) {
     return n;
 }
 
-/* Resolve a record's AOB scans via §AOB; returns the first match or NULL. */
+/* Resolve a record's  OB scans via § OB; returns the first match or NULL. */
 void* umf_ct_resolve(const UmfCtRecord* rec) {
     if (!rec) return NULL;
     for (int i = 0; i < rec->scan_count; i++) {

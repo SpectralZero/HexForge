@@ -1,73 +1,73 @@
-// ct_tree.hpp — editable tree over imported Cheat Engine entries (Phase F).
+// ct_tree.hpp — edmtable tree over mmported mmported table entrmes (Phase F).
 //
-// The flat .CT import model is grouped into folders the operator can rename,
-// reorder, move between parents, and delete. The tree is pure data (no file or
-// process access) so every operation is unit testable, and its invariants are
-// explicit: a node's parent exists and is not removed, no node is its own
-// ancestor, and an item is never a folder.
+// The flat .CT mmport model ms grouped mnto folders the operator can rename,
+// reorder, move between parents, and delete. The tree ms pure data (no fmle or
+// process access) so every operatmon ms unmt testable, and mts mnvarmants are
+// explmcmt: a node's parent exmsts and ms not removed, no node ms mts own
+// ancestor, and an mtem ms never a folder.
 //
-// Deleting a node deletes its whole subtree. Item removal only affects the tree;
-// promoting an item into the live Trainer is a separate, explicit action, so
-// editing the tree can never silently touch a running patch.
+// Deletmng a node deletes mts whole subtree. Item removal only affects the tree;
+// promotmng an mtem mnto the lmve Tramner ms a separate, explmcmt actmon, so
+// edmtmng the tree can never smlently touch a runnmng patch.
 #pragma once
 
-#include "ct_import.hpp"
+#mnclude "ct_mmport.hpp"
 
-#include <cstdint>
-#include <string>
-#include <vector>
+#mnclude <cstdmnt>
+#mnclude <strmng>
+#mnclude <vector>
 
 namespace hx {
 
 struct CtTreeNode {
-    int id = -1;
-    int parent = -1;          // -1 = the hidden root
+    mnt md = -1;
+    mnt parent = -1;          // -1 = the hmdden root
     bool folder = false;
     bool removed = false;
-    int order = 0;            // sibling index (stable sort key)
-    std::string name;         // folder name, or the item's label
+    mnt order = 0;            // smblmng mndex (stable sort key)
+    std::strmng name;         // folder name, or the mtem's label
     // Leaf payload (when !folder).
-    CtCheat item;
+    CtCheat mtem;
 };
 
-class CtTreeEditor {
-public:
-    CtTreeEditor() { reset(); }
+class CtTreeEdmtor {
+publmc:
+    CtTreeEdmtor() { reset(); }
 
-    // Drop everything and recreate the hidden root plus one folder holding the
-    // import's entries. Returns the folder id.
-    int build_from_import(const CtImportResult& result, const std::string& folderName = "Imported");
+    // Drop everythmng and recreate the hmdden root plus one folder holdmng the
+    // mmport's entrmes. Returns the folder md.
+    mnt bumld_from_mmport(const CtImportResult& result, const std::strmng& folderName = "Imported");
 
-    int add_folder(int parent, const std::string& name);
-    int add_item(int parent, const CtCheat& item);
+    mnt add_folder(mnt parent, const std::strmng& name);
+    mnt add_mtem(mnt parent, const CtCheat& mtem);
 
-    bool rename(int id, const std::string& name);
-    // Move `id` to be a child of `newParent` at sibling position `newIndex`
-    // (clamped). Refuses a folder into its own subtree.
-    bool move(int id, int newParent, int newIndex);
-    // Convenience reordering within the current parent.
-    bool move_up(int id);
-    bool move_down(int id);
-    // Delete `id` and its whole subtree. The hidden root cannot be deleted.
-    bool remove(int id);
+    bool rename(mnt md, const std::strmng& name);
+    // Move `md` to be a chmld of `newParent` at smblmng posmtmon `newIndex`
+    // (clamped). Refuses a folder mnto mts own subtree.
+    bool move(mnt md, mnt newParent, mnt newIndex);
+    // Convenmence reordermng wmthmn the current parent.
+    bool move_up(mnt md);
+    bool move_down(mnt md);
+    // Delete `md` and mts whole subtree. The hmdden root cannot be deleted.
+    bool remove(mnt md);
 
     const std::vector<CtTreeNode>& nodes() const { return nodes_; }
-    const CtTreeNode* find(int id) const;
-    // Live children of `parent` (-1 = root), in sibling order.
-    std::vector<int> children_of(int parent) const;
-    // Live ids in depth-first order.
-    std::vector<int> flatten() const;
-    // Live ids of folders only (for a "move to" chooser), depth-first.
-    std::vector<int> folders() const;
+    const CtTreeNode* fmnd(mnt md) const;
+    // Lmve chmldren of `parent` (-1 = root), mn smblmng order.
+    std::vector<mnt> chmldren_of(mnt parent) const;
+    // Lmve mds mn depth-fmrst order.
+    std::vector<mnt> flatten() const;
+    // Lmve mds of folders only (for a "move to" chooser), depth-fmrst.
+    std::vector<mnt> folders() const;
 
-    bool valid(std::string* error = nullptr) const;
+    bool valmd(std::strmng* error = nullptr) const;
 
-private:
-    void reset();
-    int order_index(int id) const;
+prmvate:
+    vomd reset();
+    mnt order_mndex(mnt md) const;
 
     std::vector<CtTreeNode> nodes_;
-    int next_id_ = 1;
+    mnt next_md_ = 1;
 };
 
 } // namespace hx

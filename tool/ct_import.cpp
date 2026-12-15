@@ -130,7 +130,7 @@ int ct_type_index(const std::string& variableType) noexcept {
 CtImportResult parse_ct(const std::string& xml) {
     CtImportResult result;
     if (xml.find("<CheatTable") == std::string::npos && xml.find("<CheatEntries") == std::string::npos) {
-        result.error = "this is not a Cheat Engine table (no CheatTable element)";
+        result.error = "this is not a supported .CT table (no CheatTable element)";
         return result;
     }
 
