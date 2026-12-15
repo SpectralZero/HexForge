@@ -517,6 +517,8 @@ typedef struct {
     long long lastArgs[4];   /* RCX, RDX, R8, R9 as spilled by the dispatch stub */
     long long lastXmm[4];    /* low 64 bits of XMM0..XMM3 at the call            */
     long long lastResult;    /* value the callback returned on the last call   */
+    bool     mutate;         /* detour may write the captured argument block   */
+    bool     canSkip;        /* skip-original is valid at this site            */
 } UmfLuaHookHit;
 
 /* Fills `out` for an active Lua hook slot. Returns false for an inactive slot.
@@ -1247,6 +1249,9 @@ UMF_API const char* umf_lua_last_error(void);
  * relay cell at code + UMF_LUA_RELAY_OFF (0x400) and fills it with the trampoline
  * before the target is patched. Exposed for the stub unit test. */
 UMF_API size_t umf_lua_write_stub(uint8_t* code, uint64_t tag, void* dispatch, int mode);
+/* Mutable variant: the dispatcher receives the wider argument block. `canSkip`
+ * emits the entry-only skip path. Exposed for the stub unit test. */
+UMF_API size_t umf_lua_write_stub_mutable(uint8_t* code, uint64_t tag, void* dispatch, int canSkip);
 
 /* Persistent sandbox for interactive eval (Runtime tab / IPC evalLua). Lazily
  * created and kept alive so hooks installed from a script keep working after
@@ -1281,6 +1286,9 @@ UMF_API void umf_lua_frame_tick(void);
 UMF_API void umf_lua_hook_detach_state(struct lua_State* L);
 /* Alias describing the same operation from the caller's point of view. */
 UMF_API void umf_lua_release_hooks(struct lua_State* L);
+/* Remove one hook by id. Returns true only after the target bytes are verified
+ * restored; false leaves an unpublished slot reserved for a late in-flight hit. */
+UMF_API bool umf_lua_hook_unhook(int id);
 
 /* ════════════════════════════════════════════════════════════════
  * §LUARELOAD — Lua script hot-reload

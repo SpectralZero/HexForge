@@ -9,8 +9,12 @@
  * return value. The dispatcher runs the Lua callback with those up to four
  * integer arguments and returns its first result.
  *
- * Scope: integer register arguments only (up to 4). Stack arguments and
- * floating-point arguments are not forwarded — documented limitation.
+ * Scope: the default detour is observational (integer and XMM arguments are
+ * forwarded to Lua, but the saved registers are restored before the original
+ * instruction runs). An opt-in mutable detour additionally lets the callback
+ * write RCX/RDX/R8/R9, XMM0-5 low 64 bits, RFLAGS and RAX, and skip the original
+ * at a function entry. Stack arguments and the upper 64 bits of XMM are not
+ * forwarded — documented limitations.
  * A single Lua state is assumed (not reentrant across threads).
  */
 
@@ -21,6 +25,7 @@
 #include <lua.h>
 #include <lualib.h>
 #include <lauxlib.h>
+#include <stdio.h>
 #include <string.h>
 
 /* UMF_MAX_LUA_HOOKS lives in umf.h so the IPC inspector can bound its scan. */
@@ -36,6 +41,8 @@ typedef struct {
     volatile LONG64 generation;/* per-allocation token baked into the stub's id, so a
                                 * dispatch from a released/reused slot is rejected */
     int          mode;         /* 0 = detour (run callback then original), 1 = force return */
+    bool         mutate;       /* detour callback may write the captured argument block */
+    bool         canSkip;      /* skip-original is valid only at a proven entry */
     /* Observability for the Studio Hook Inspector. Written in the dispatcher on
      * the game thread, read over IPC on the pipe thread; every field is a plain
      * integer with relaxed ordering, so a torn read is impossible per-field and a
@@ -149,6 +156,19 @@ static void lua_hook_rollback(int id) {
     ReleaseSRWLockExclusive(&g_lua_lock);
 }
 
+/* ── Mutable detour argument block ──
+ * The stub passes a pointer to the GP arguments. The layout after that pointer
+ * is: [0..3] rcx/rdx/r8/r9, [4..9] low 64 of xmm0..5, [10] rflags, [11] control
+ * (bit 0 = skip original), [12] rax. The dispatcher fills a Lua `ctx` table and
+ * writes changed fields back. The default observational stub keeps its 8-qword
+ * block and never touches [10..12]. */
+#define UMF_MB_GP     0
+#define UMF_MB_XMM    4
+#define UMF_MB_FLAGS  10
+#define UMF_MB_CTRL   11
+#define UMF_MB_RAX    12
+#define UMF_MB_QWORDS 13
+
 /* ── C dispatcher invoked by the generated stub ──
  * `args` points at the stub's 8-qword block: [0..3] = RCX/RDX/R8/R9,
  * [4..7] = low 64 bits of XMM0..XMM3. `tag` is the opaque slot token baked into
@@ -156,6 +176,43 @@ static void lua_hook_rollback(int id) {
  * A slot id can be reused after a hot-reload, so the generation lets a dispatch
  * from a released stub (already in flight when the id was reused) be rejected
  * instead of running the new owner's callback with stale arguments. */
+static float bits_to_float(uint64_t bits) {
+    const uint32_t low = (uint32_t)bits;
+    float value;
+    memcpy(&value, &low, sizeof(value));
+    return value;
+}
+static double bits_to_double(uint64_t bits) {
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+static uint32_t float_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+static uint64_t double_bits(double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static bool ctx_read_integer(lua_State* L, int ctx, const char* name, uint64_t* out) {
+    lua_getfield(L, ctx, name);
+    const bool present = !lua_isnil(L, -1);
+    if (present) *out = (uint64_t)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    return present;
+}
+static bool ctx_read_number(lua_State* L, int ctx, const char* name, double* out) {
+    lua_getfield(L, ctx, name);
+    const bool present = lua_isnumber(L, -1) != 0;
+    if (present) *out = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return present;
+}
+
 static uint64_t lua_dispatch(uint64_t* args, uint64_t tag) {
     const unsigned slot = (unsigned)(tag & 0xFFu);
     const uint64_t gen  = tag >> 8;
@@ -172,6 +229,15 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t tag) {
         InterlockedExchange64(&h->lastXmm[i], (LONG64)args[4 + i]);
     }
 
+    const uint64_t orig_gp[4] = {args[0], args[1], args[2], args[3]};
+    uint64_t orig_xmm[6] = {0};
+    uint64_t orig_flags = 0, orig_rax = 0;
+    if (h->mutate) {
+        for (int i = 0; i < 6; ++i) orig_xmm[i] = args[UMF_MB_XMM + i];
+        orig_flags = args[UMF_MB_FLAGS];
+        orig_rax = args[UMF_MB_RAX];
+    }
+
     umf_lua_exec_lock();   // serialize with interactive eval / other hooks
     /* Re-check under the exec lock. Teardown clears `active` and `L` while
      * holding this same lock, so a hot-reload can never destroy the state between
@@ -182,30 +248,107 @@ static uint64_t lua_dispatch(uint64_t* args, uint64_t tag) {
         umf_lua_exec_unlock();
         return 0;
     }
+    const int base = lua_gettop(L);
+
+    /* The ctx table must sit BELOW the function on the stack: pcall's function
+     * is at top - nargs, so an extra item between the function and its arguments
+     * would make the table the callee. */
+    int ctx = 0;
+    if (h->mutate) {
+        lua_createtable(L, 0, 24);
+        ctx = lua_gettop(L);
+        lua_pushinteger(L, (lua_Integer)orig_gp[0]); lua_setfield(L, ctx, "rcx");
+        lua_pushinteger(L, (lua_Integer)orig_gp[1]); lua_setfield(L, ctx, "rdx");
+        lua_pushinteger(L, (lua_Integer)orig_gp[2]); lua_setfield(L, ctx, "r8");
+        lua_pushinteger(L, (lua_Integer)orig_gp[3]); lua_setfield(L, ctx, "r9");
+        for (int i = 0; i < 6; ++i) {
+            char name[24];
+            lua_pushnumber(L, (lua_Number)bits_to_float(orig_xmm[i]));
+            snprintf(name, sizeof(name), "xmm%d", i);
+            lua_setfield(L, ctx, name);
+            lua_pushnumber(L, (lua_Number)bits_to_double(orig_xmm[i]));
+            snprintf(name, sizeof(name), "xmm%dd", i);
+            lua_setfield(L, ctx, name);
+            lua_pushinteger(L, (lua_Integer)orig_xmm[i]);
+            snprintf(name, sizeof(name), "xmm%d_bits", i);
+            lua_setfield(L, ctx, name);
+        }
+        lua_pushinteger(L, (lua_Integer)(uint32_t)orig_flags); lua_setfield(L, ctx, "flags");
+        lua_pushinteger(L, (lua_Integer)orig_rax); lua_setfield(L, ctx, "rax");
+        lua_pushboolean(L, 0); lua_setfield(L, ctx, "skip");
+        lua_pushboolean(L, h->canSkip ? 1 : 0); lua_setfield(L, ctx, "can_skip");
+    }
+
     push_hooks_table(L);
     lua_rawgeti(L, -1, (lua_Integer)slot + 1);
     lua_remove(L, -2);
-    if (!lua_isfunction(L, -1)) { lua_pop(L, 1); umf_lua_exec_unlock(); return 0; }
+    if (!lua_isfunction(L, -1)) { lua_settop(L, base); umf_lua_exec_unlock(); return 0; }
 
     for (int i = 0; i < 4; i++)
         lua_pushinteger(L, (lua_Integer)args[i]);
+    if (ctx) lua_pushvalue(L, ctx);
 
     int prev = t_current_hook;
     t_current_hook = (int)slot;
-    int rc = umf_lua_sandboxed_pcall(L, 4, 1, 0);
+    int rc = umf_lua_sandboxed_pcall(L, ctx ? 5 : 4, 1, 0);
     t_current_hook = prev;
 
     if (rc != LUA_OK) {
         const char* err = lua_tostring(L, -1);
         UMF_ERROR("Lua hook %u error: %s", slot, err ? err : "?");
-        lua_pop(L, 1);
+        lua_settop(L, base);
         umf_lua_exec_unlock();
         return 0;
     }
 
     uint64_t result = (uint64_t)lua_tointeger(L, -1);
     InterlockedExchange64(&h->lastResult, (LONG64)result);
-    lua_pop(L, 1);
+
+    if (ctx) {
+        const int result_index = lua_gettop(L);
+        for (int i = 0; i < 4; ++i) {
+            static const char* const names[4] = {"rcx", "rdx", "r8", "r9"};
+            uint64_t value = 0;
+            if (ctx_read_integer(L, ctx, names[i], &value) && value != orig_gp[i])
+                args[i] = value;
+        }
+        for (int i = 0; i < 6; ++i) {
+            char name[24];
+            double number = 0.0;
+            uint64_t value = 0;
+            snprintf(name, sizeof(name), "xmm%d", i);
+            if (ctx_read_number(L, ctx, name, &number)) {
+                const uint32_t bits = float_bits((float)number);
+                if (bits != (uint32_t)orig_xmm[i])
+                    args[UMF_MB_XMM + i] =
+                        (orig_xmm[i] & 0xFFFFFFFF00000000ull) | bits;
+            }
+            snprintf(name, sizeof(name), "xmm%dd", i);
+            if (ctx_read_number(L, ctx, name, &number)) {
+                const uint64_t bits = double_bits(number);
+                if (bits != orig_xmm[i]) args[UMF_MB_XMM + i] = bits;
+            }
+            snprintf(name, sizeof(name), "xmm%d_bits", i);
+            if (ctx_read_integer(L, ctx, name, &value) && value != orig_xmm[i])
+                args[UMF_MB_XMM + i] = value;
+        }
+        uint64_t value = 0;
+        if (ctx_read_integer(L, ctx, "flags", &value) && (uint32_t)value != (uint32_t)orig_flags)
+            args[UMF_MB_FLAGS] = (uint32_t)value;
+        if (ctx_read_integer(L, ctx, "rax", &value) && value != orig_rax)
+            args[UMF_MB_RAX] = value;
+
+        lua_getfield(L, ctx, "skip");
+        const bool skip = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        if (skip) {
+            if (h->canSkip) args[UMF_MB_CTRL] |= 1;
+            else UMF_WARN("Lua hook %u ignored skip at a non-entry site", slot);
+        }
+        lua_settop(L, result_index);
+    }
+
+    lua_settop(L, base);
     umf_lua_exec_unlock();
     return result;
 }
@@ -220,6 +363,8 @@ bool umf_lua_hook_inspect(int id, UmfLuaHookHit* out) {
     out->hitCount = (long long)InterlockedCompareExchange(&h->hitCount, 0, 0);
     out->lastTickMsc = InterlockedCompareExchange64(&h->lastTickMsc, 0, 0);
     out->lastResult = InterlockedCompareExchange64(&h->lastResult, 0, 0);
+    out->mutate = h->mutate;
+    out->canSkip = h->canSkip;
     for (int i = 0; i < 4; ++i)
         out->lastArgs[i] = InterlockedCompareExchange64(&h->lastArgs[i], 0, 0);
     for (int i = 0; i < 4; ++i)
@@ -317,6 +462,65 @@ void umf_lua_hook_detach_state(struct lua_State* state) {
     /* Reclaim any PENDING_FREE slot whose owner has drained; the GC defers a slot
      * that any thread is still executing. */
     umf_trampoline_gc(&g_trampoline_pool);
+}
+
+/* Remove one hook by id. The three phases mirror the state teardown so a
+ * game-thread dispatch can never observe a half-removed hook:
+ *   A) unpublish under the exec lock, clear the registry callback;
+ *   B) remove the chain entry and apply once;
+ *   C) release the stub slot only after the target bytes are proven restored,
+ *      otherwise keep the slot reserved so a late hit still lands on valid code.
+ * Returns true only when the original bytes were verified restored. */
+bool umf_lua_hook_unhook(int id) {
+    if (id < 0 || id >= UMF_MAX_LUA_HOOKS) return false;
+    LuaHook* h = &g_lua_hooks[id];
+
+    void* target = NULL;
+    void* stub = NULL;
+    UmfTrampolineSlot* slot = NULL;
+    lua_State* owner = NULL;
+
+    umf_lua_exec_lock();
+    AcquireSRWLockExclusive(&g_lua_lock);
+    const bool published = lh_active(h) != 0;
+    if (!published && (!h->target || !h->stub)) {
+        ReleaseSRWLockExclusive(&g_lua_lock);
+        umf_lua_exec_unlock();
+        return false;
+    }
+    lh_set_active(h, 0);
+    owner = lh_state(h);
+    lh_set_state(h, NULL);
+    target = h->target;
+    stub = h->stub;
+    slot = h->stub_slot;
+    ReleaseSRWLockExclusive(&g_lua_lock);
+
+    if (owner) {
+        push_hooks_table(owner);
+        lua_pushnil(owner);
+        lua_rawseti(owner, -2, (lua_Integer)id + 1);
+        lua_pop(owner, 1);
+    }
+    umf_lua_exec_unlock();
+
+    if (target && stub) umf_unregister_hook_entry(target, stub);
+    umf_apply_pending_batch();
+
+    const bool restored = target ? !umf_hook_target_installed(target) : true;
+    AcquireSRWLockExclusive(&g_lua_lock);
+    if (restored && slot) {
+        umf_trampoline_pool_release(&g_trampoline_pool, slot);
+        h->stub_slot = NULL;
+        h->stub = NULL;
+        if (g_lua_free_count < UMF_MAX_LUA_HOOKS) g_lua_free_ids[g_lua_free_count++] = id;
+    }
+    h->target = NULL;
+    h->original = NULL;
+    ReleaseSRWLockExclusive(&g_lua_lock);
+
+    umf_trampoline_gc(&g_trampoline_pool);
+    return restored;
 }
 
 void umf_lua_release_hooks(struct lua_State* state) {
@@ -482,6 +686,125 @@ size_t umf_lua_write_stub(uint8_t* p, uint64_t id, void* dispatch, int mode) {
     return o;
 }
 
+/* Mutable detour stub. Same save/realign discipline as the observational stub,
+ * but the dispatcher receives the wider block described above and every captured
+ * field is written back. XMM high 64 bits are restored from the full saved copy
+ * and only the low 64 bits are overlaid, so a float mutation cannot corrupt the
+ * upper lane. The optional skip path is emitted only for a proven entry site. */
+size_t umf_lua_write_stub_mutable(uint8_t* p, uint64_t id, void* dispatch, int canSkip) {
+    size_t o = 0;
+    const uint64_t disp64 = (uint64_t)(uintptr_t)dispatch;
+
+    #define E1(x)        (p[o++] = (uint8_t)(x))
+    #define EN(ptr, n)   (memcpy(p + o, (ptr), (n)), o += (n))
+    #define IMM64(v)     do { uint64_t _v = (uint64_t)(v); memcpy(p + o, &_v, 8); o += 8; } while (0)
+    #define LOAD_RBP_RAX(d32) do { \
+        p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x85; \
+        uint32_t _u = (uint32_t)(int32_t)(d32); memcpy(p + o, &_u, 4); o += 4; } while (0)
+    #define STORE_RAX(disp8) do { \
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = (uint8_t)(disp8); } while (0)
+    #define STORE_RAX_D32(disp32) do { \
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x84; p[o++] = 0x24; \
+        uint32_t _u = (uint32_t)(disp32); memcpy(p + o, &_u, 4); o += 4; } while (0)
+    #define LOAD_RSP_RAX_D32(disp32) do { \
+        p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x84; p[o++] = 0x24; \
+        uint32_t _u = (uint32_t)(disp32); memcpy(p + o, &_u, 4); o += 4; } while (0)
+    #define STORE_XMM(reg, disp8) do { \
+        p[o++] = 0x0F; p[o++] = 0x13; p[o++] = (uint8_t)(0x44 | ((reg) << 3)); \
+        p[o++] = 0x24; p[o++] = (uint8_t)(disp8); } while (0)
+    #define LOAD_XMM(reg, disp8) do { \
+        p[o++] = 0x0F; p[o++] = 0x12; p[o++] = (uint8_t)(0x44 | ((reg) << 3)); \
+        p[o++] = 0x24; p[o++] = (uint8_t)(disp8); } while (0)
+    #define LOAD_XMM_FULL(reg, d32) do { \
+        p[o++] = 0xF3; p[o++] = 0x0F; p[o++] = 0x6F; p[o++] = 0x85; \
+        uint32_t _u = (uint32_t)(int32_t)(d32); memcpy(p + o, &_u, 4); o += 4; } while (0)
+
+    /* Red zone, frame, volatile saves. */
+    E1(0x48); E1(0x81); E1(0xEC); E1(0x80); E1(0x00); E1(0x00); E1(0x00);
+    E1(0x55); E1(0x48); E1(0x89); E1(0xE5);
+    E1(0x50); E1(0x51); E1(0x52);
+    E1(0x41); E1(0x50); E1(0x41); E1(0x51); E1(0x41); E1(0x52); E1(0x41); E1(0x53);
+    E1(0x9C);
+    E1(0x48); E1(0x83); E1(0xEC); E1(0x60);
+    { static const uint8_t sv[6][6] = {
+        {0xF3,0x0F,0x7F,0x44,0x24,0x00}, {0xF3,0x0F,0x7F,0x4C,0x24,0x10},
+        {0xF3,0x0F,0x7F,0x54,0x24,0x20}, {0xF3,0x0F,0x7F,0x5C,0x24,0x30},
+        {0xF3,0x0F,0x7F,0x64,0x24,0x40}, {0xF3,0x0F,0x7F,0x6C,0x24,0x50} };
+      for (int i = 0; i < 6; ++i) EN(sv[i], 6); }
+
+    /* Realign and reserve the wider block (args at [rsp+0x20]). */
+    E1(0x48); E1(0x89); E1(0xEC);
+    E1(0x48); E1(0x83); E1(0xE4); E1(0xF0);
+    E1(0x48); E1(0x81); E1(0xEC); E1(0x80); E1(0x01); E1(0x00); E1(0x00);
+
+    /* Fill GP, XMM low 64, flags, RAX. */
+    LOAD_RBP_RAX(-0x10); STORE_RAX(0x20);
+    LOAD_RBP_RAX(-0x18); STORE_RAX(0x28);
+    LOAD_RBP_RAX(-0x20); STORE_RAX(0x30);
+    LOAD_RBP_RAX(-0x28); STORE_RAX(0x38);
+    STORE_XMM(0, 0x40); STORE_XMM(1, 0x48); STORE_XMM(2, 0x50);
+    STORE_XMM(3, 0x58); STORE_XMM(4, 0x60); STORE_XMM(5, 0x68);
+    E1(0x9C); E1(0x58); STORE_RAX(0x70);       /* pushfq; pop rax; [rsp+70] */
+    LOAD_RBP_RAX(-0x08); STORE_RAX_D32(0x80);
+    E1(0x48); E1(0xC7); E1(0x44); E1(0x24); E1(0x78); E1(0x00); E1(0x00); E1(0x00); E1(0x00);
+
+    /* dispatch(args, id) */
+    E1(0x48); E1(0x8D); E1(0x4C); E1(0x24); E1(0x20);
+    E1(0x48); E1(0xBA); IMM64(id);
+    E1(0x48); E1(0xB8); IMM64(disp64);
+    E1(0xFF); E1(0xD0);
+
+    /* Restore full XMM, then overlay the mutable low lane. */
+    LOAD_XMM_FULL(0, -0xA0); LOAD_XMM_FULL(1, -0x90); LOAD_XMM_FULL(2, -0x80);
+    LOAD_XMM_FULL(3, -0x70); LOAD_XMM_FULL(4, -0x60); LOAD_XMM_FULL(5, -0x50);
+    LOAD_XMM(0, 0x40); LOAD_XMM(1, 0x48); LOAD_XMM(2, 0x50);
+    LOAD_XMM(3, 0x58); LOAD_XMM(4, 0x60); LOAD_XMM(5, 0x68);
+
+    /* GP arguments from the block. */
+    E1(0x48); E1(0x8B); E1(0x4C); E1(0x24); E1(0x20);
+    E1(0x48); E1(0x8B); E1(0x54); E1(0x24); E1(0x28);
+    E1(0x4C); E1(0x8B); E1(0x44); E1(0x24); E1(0x30);
+    E1(0x4C); E1(0x8B); E1(0x4C); E1(0x24); E1(0x38);
+    LOAD_RBP_RAX(-0x30); E1(0x49); E1(0x89); E1(0xC2);   /* r10 */
+
+    /* Flags, then control. LOAD/MOV/POP/LEA below preserve the test flags. */
+    E1(0xFF); E1(0x74); E1(0x24); E1(0x70);   /* push qword [rsp+70] */
+    E1(0x9D);                                  /* popfq */
+    E1(0x44); E1(0x8B); E1(0x5C); E1(0x24); E1(0x78); /* mov r11d,[rsp+78] */
+    E1(0x45); E1(0x85); E1(0xDB);              /* test r11d,r11d */
+    LOAD_RBP_RAX(-0x38); E1(0x49); E1(0x89); E1(0xC3); /* r11 = saved */
+    LOAD_RSP_RAX_D32(0x80);                    /* rax = mutable block value */
+
+    E1(0x48); E1(0x89); E1(0xEC);              /* mov rsp,rbp */
+    E1(0x5D);                                  /* pop rbp */
+    E1(0x48); E1(0x8D); E1(0xA4); E1(0x24);    /* lea rsp,[rsp+0x80] */
+    E1(0x80); E1(0x00); E1(0x00); E1(0x00);
+
+    if (canSkip) {
+        E1(0x75); E1(0x06);                     /* jne skip (over the 6-byte jmp) */
+        E1(0xFF); E1(0x25);
+        { const size_t dispPos = o; uint32_t disp = (uint32_t)(UMF_LUA_RELAY_OFF - (dispPos + 4));
+          memcpy(p + o, &disp, 4); o += 4; }
+        E1(0xC3);                               /* skip: ret */
+    } else {
+        E1(0xFF); E1(0x25);
+        { const size_t dispPos = o; uint32_t disp = (uint32_t)(UMF_LUA_RELAY_OFF - (dispPos + 4));
+          memcpy(p + o, &disp, 4); o += 4; }
+    }
+
+    #undef E1
+    #undef EN
+    #undef IMM64
+    #undef LOAD_RBP_RAX
+    #undef STORE_RAX
+    #undef STORE_RAX_D32
+    #undef LOAD_RSP_RAX_D32
+    #undef STORE_XMM
+    #undef LOAD_XMM
+    #undef LOAD_XMM_FULL
+    return o;
+}
+
 /* ── "dll!func" resolution ── */
 static void* resolve_target(const char* name) {
     const char* bang = strchr(name, '!');
@@ -542,7 +865,8 @@ static int l_umf_hook(lua_State* L) {
 
     int priority = 0;
     int mode = 0;            /* 0 = detour (safe default), 1 = force return */
-    bool allowAny = false;   /* bypass the entry heuristic for force return */
+    bool allowAny = false;   /* bypass the entry heuristic for force return/skip */
+    bool mutate = false;     /* detour callback may write the captured arguments */
     if (lua_istable(L, 3)) {
         lua_getfield(L, 3, "priority");
         if (lua_isnumber(L, -1)) priority = (int)lua_tointeger(L, -1);
@@ -559,7 +883,14 @@ static int l_umf_hook(lua_State* L) {
         lua_getfield(L, 3, "allow_any");
         allowAny = lua_toboolean(L, -1) != 0;
         lua_pop(L, 1);
+        lua_getfield(L, 3, "mutate");
+        mutate = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
     }
+
+    if (mutate && mode == 1)
+        return luaL_error(L, "umf.hook: {mutate=true} and force-return are separate modes; "
+                              "use the default detour with mutate, or force-return without it");
 
     /* Force return `ret`s out of the target. That is only correct at a function
      * entry; at a mid-function instruction it pops a non-return address and
@@ -570,6 +901,9 @@ static int l_umf_hook(lua_State* L) {
                               "entry; that would corrupt the stack. Use the default detour "
                               "mode, or pass {allow_any=true} if you are certain", target);
     }
+    /* Skipping the original is only safe when a return address is on the stack.
+     * Mutation without skip stays available at any site. */
+    const bool canSkip = mutate && (looks_like_entry(target) || allowAny);
 
     /* Allocate a slot id. Reuse a reclaimed id first so repeated hot-reloads do
      * not exhaust the fixed table; otherwise take the next fresh id. */
@@ -592,6 +926,8 @@ static int l_umf_hook(lua_State* L) {
     lh_set_state(h, L);       /* stored now; dispatch is still gated by active == 0 */
     h->target = target;
     h->mode = mode;
+    h->mutate = mutate;
+    h->canSkip = canSkip;
     ReleaseSRWLockExclusive(&g_lua_lock);
 
     /* Opaque dispatch token baked into the stub: slot id in the low byte, the
@@ -616,7 +952,9 @@ static int l_umf_hook(lua_State* L) {
     if (!h->stub_slot) { lua_hook_rollback(id); return luaL_error(L, "umf.hook: no trampoline slot"); }
 
     h->stub = h->stub_slot->code;
-    size_t stubLen = umf_lua_write_stub(h->stub, tag, (void*)&lua_dispatch, mode);
+    size_t stubLen = mutate
+        ? umf_lua_write_stub_mutable(h->stub, tag, (void*)&lua_dispatch, canSkip ? 1 : 0)
+        : umf_lua_write_stub(h->stub, tag, (void*)&lua_dispatch, mode);
     if (stubLen >= UMF_LUA_RELAY_OFF) {
         lua_hook_rollback(id);
         return luaL_error(L, "umf.hook: stub overlaps its relay cell");
@@ -641,6 +979,17 @@ static int l_umf_hook(lua_State* L) {
     umf_apply_pending_batch();
 
     lua_pushinteger(L, id);
+    return 1;
+}
+
+/* ── umf.unhook(id) ── */
+static int l_umf_unhook(lua_State* L) {
+    const int id = (int)luaL_checkinteger(L, 1);
+    if (id < 0 || id >= UMF_MAX_LUA_HOOKS)
+        return luaL_error(L, "umf.unhook: invalid hook id %d", id);
+    if (!umf_lua_hook_unhook(id))
+        return luaL_error(L, "umf.unhook: hook %d is not active or the original bytes could not be restored", id);
+    lua_pushboolean(L, 1);
     return 1;
 }
 
@@ -1427,6 +1776,7 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     lua_pushlightuserdata(L, mod);
     lua_pushcclosure(L, l_umf_hook, 1);
     lua_setfield(L, -2, "hook");
+    lua_pushcfunction(L, l_umf_unhook); lua_setfield(L, -2, "unhook");
 
     lua_pushcfunction(L, l_umf_call_original); lua_setfield(L, -2, "call_original");
     lua_pushcfunction(L, l_umf_log);           lua_setfield(L, -2, "log");

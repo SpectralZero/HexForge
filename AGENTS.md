@@ -47,7 +47,7 @@ cave lifetime.
 | Disasm / xref notes | `tool/ui_disasm.cpp`, `tool/xref_index.*` | decode, follow, label/comment store | `tests/test_xref_index.cpp` |
 | Debugger / Find Writes | `tool/debug_controller.*`, `tool/backend.cpp`, `tool/ui_watch.cpp` | `DebugController`, `DebugWatch`, `DebugHit` (full context + stack) | `tests/test_debug_controller.cpp`, `tests/test_debugger_native.cpp` |
 | Trampoline engine | `src/core/hooks/umf_trampoline_*`, `umf_unwind.c` | `umf_build_trampoline_code`, pool, GC | `tests/test_trampoline_pool.c`, `tests/test_hook_inline.c` |
-| Lua sandbox | `src/sandbox/umf_lua_*` | `umf.*` Lua API, `umf.hook`, `umf.call_original` | `tests/test_lua_hook.c`, `tests/test_lua_reload.c` |
+| Lua sandbox | `src/sandbox/umf_lua_*` | `umf.*` Lua API, `umf.hook` (observational default, opt-in `{mutate=true}` ctx), `umf.unhook`, `umf.call_original` | `tests/test_lua_hook.c`, `tests/test_lua_reload.c` |
 | IPC | `src/ipc/umf_ipc.c`, `tool/app_ipc.cpp`, `tool/ipc.cpp` | JSON-RPC methods | `tests/test_ipc.c` |
 | Overlay | `src/overlay/*`, `src/core/hooks/umf_vtable.c` | Present hook, input | `tests/test_overlay_dx11.cpp`, `tests/test_gdi_overlay.c` |
 | Trainer | `tool/trainer.*`, `tool/trainer_runner.cpp`, `tool/ui_trainer.cpp` | `.hexforge` document, export, runner | `tests/test_trainer.cpp`, `tests/test_trainer_layout.cpp` |

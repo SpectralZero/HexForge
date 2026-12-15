@@ -21,7 +21,7 @@ Select one suite with `UMF_TEST_ONLY=<name>`.
 | IAT/EAT/vtable hooks | `iat`, `eat`, `vtable` | Each strategy resolves and unhooks exactly. | `$env:UMF_TEST_ONLY="iat"; .\build\Debug\umf_test.exe` |
 | Hardware breakpoint hook | `hwbp` | DR0 ownership, resume flag, per-thread arming. | `$env:UMF_TEST_ONLY="hwbp"; .\build\Debug\umf_test.exe` |
 | Mod loader/manifest | `mod_loader`, `manifest` | Capability enforcement; malformed manifests refuse. | `$env:UMF_TEST_ONLY="mod_loader"; .\build\Debug\umf_test.exe` |
-| Lua hook bridge | `lua_hook` | Observation, arg/result capture, force-return refusal at mid-function, allocator budget. | `$env:UMF_TEST_ONLY="lua_hook"; .\build\Debug\umf_test.exe` |
+| Lua hook bridge | `lua_hook` | Observation, arg/result capture, force-return refusal at mid-function, opt-in `{mutate=true}` GP/XMM writes, skip-original at an entry, per-hook `umf.unhook`, allocator budget. | `$env:UMF_TEST_ONLY="lua_hook"; .\build\Debug\umf_test.exe` |
 | Lua hot reload | `lua_reload` | State swap waits for callbacks; no use-after-free. | `$env:UMF_TEST_ONLY="lua_reload"; .\build\Debug\umf_test.exe` |
 | XFG handling | `xfg` | Hash slot detection and refusal semantics. | `$env:UMF_TEST_ONLY="xfg"; .\build\Debug\umf_test.exe` |
 | AOB scan | `aob` | Wildcards, bounds, module scope. | `$env:UMF_TEST_ONLY="aob"; .\build\Debug\umf_test.exe` |

@@ -183,6 +183,13 @@ umf.off_frame(id)
 umf.hook(target, function(rcx, rdx, r8, r9) ... end)                     -- observe + run original
 umf.hook(target, function() return 0 end, { mode = 'return', allow_any = true })  -- force-return (advanced)
 
+-- opt-in mutation: ctx is the FIFTH argument after the four register args
+id = umf.hook(target, function(rcx, rdx, r8, r9, ctx)
+  ctx.xmm0 = ctx.xmm0 * 0.5   -- write a captured register/float before the original runs
+  ctx.skip = false            -- true only at an entry, or with allow_any, skips the original
+end, { mutate = true, allow_any = true })
+umf.unhook(id)                -- remove one hook; true only after the bytes are verified restored
+
 -- experimental, Expert-gated reversible clock scaling
 umf.speed(2.0)   umf.speed_off()
 ```

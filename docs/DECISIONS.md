@@ -21,7 +21,7 @@ rediscovering the constraints.
 |---|---|---|
 | [ADR-026](#adr-026) | Find Writes captures full hit context and a bounded stack window | Accepted |
 | [ADR-025](#adr-025) | Expert cave admission uses a decoded stack/flag effect model | Accepted |
-| [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Proposed |
+| [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Accepted |
 | [ADR-023](#adr-023) | Defer the interactive debugger, caller discovery and decompiler | Accepted (deferred) |
 | [ADR-022](#adr-022) | Widen the certified cave publisher with an effect model | Superseded by ADR-025 |
 | [ADR-021](#adr-021) | No third-party product names in user-facing content | Accepted |
@@ -569,15 +569,33 @@ rediscovering the constraints.
 ## ADR-024 — Mutable Lua hooks are opt-in and separate from observation
 
 - **Date:** 2026-12-15
-- **Status:** Proposed
+- **Status:** Accepted
 - **Context:** ADR-003 keeps Lua hooks observational. A float-based damage or
-  recoil cheat needs to write an XMM argument or return a float.
-- **Decision (proposed):** Add an option table that lets a callback write back
-  `rcx/rdx/r8/r9`, XMM0–5 and flags, optionally skip the original, and return a
-  64-bit float in XMM0. Observation remains the default. Add a per-hook
-  `umf.unhook(id)` that restores the original bytes safely.
-- **Consequences:** Existing scripts keep their behavior. New scripts must opt in
-  and are responsible for the ABI they touch. Tests must cover read-only,
-  write-args, skip-original and unhook.
-- **Alternatives:** Make every hook mutable (rejected: breaks the default safety
-  contract); rely on raw detours for mutation (rejected: loses Lua ergonomics).
+  recoil cheat needs to write an XMM argument and skip the original, and a
+  per-hook teardown is needed for scripts that toggle one cheat at runtime.
+- **Decision:** A hook opts in with `{ mutate = true }`; the default remains the
+  observed detour. A mutable hook installs a separate stub and dispatches a
+  wider argument block. The callback receives the four register arguments
+  first, so the `ctx` table is the **fifth** argument:
+  `function(rcx, rdx, r8, r9, ctx)`. `ctx` exposes `rcx/rdx/r8/r9`, `rax`,
+  `flags`, `xmm0..5` (float), `xmm0d..5d` (double) and `xmm0_bits..5_bits`
+  (raw low 64 bits) for reading and writing, plus `skip` (request) and
+  `can_skip` (read-only capability). Only the low 64 bits of an XMM lane are
+  overlaid; the upper lane is restored from the full save, so a float write
+  cannot corrupt it. `skip` is honored only when `can_skip` is set — a proven
+  function entry, or a site the operator explicitly allowed with
+  `{ allow_any = true }`; elsewhere it is logged and ignored. Mutate and
+  force-return stay separate modes. `umf.unhook(id)` removes one hook through
+  the same three phases as state detach: unpublish under the exec lock, remove
+  the chain entry and apply once, then release the stub slot only after the
+  target bytes are verified restored. It returns true only after that check;
+  otherwise the slot stays reserved for a late in-flight hit.
+- **Consequences:** Existing scripts keep their behavior. New scripts must opt
+  in, declare five parameters to reach `ctx`, and are responsible for the ABI
+  they touch. `UmfLuaHookHit` reports `mutate` and `canSkip` so the Studio can
+  show capability alongside hits. Tests cover read-only, write-args,
+  skip-original, float mutation and per-hook unhook.
+- **Alternatives:** Make every hook mutable (rejected: breaks the default
+  safety contract); rely on raw detours for mutation (rejected: loses Lua
+  ergonomics); make `ctx` the third argument (rejected: it would shadow a
+  register argument and silently disable mutation).
