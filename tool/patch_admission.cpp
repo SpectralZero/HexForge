@@ -197,18 +197,28 @@ bool metadata_section(const Section& section) noexcept {
 
 bool find_section(const std::vector<Section>& sections, uint32_t rva, size_t size,
                   uint16_t& index) noexcept {
-    auto it = std::upper_bound(sections.begin(), sections.end(), rva,
-        [](uint32_t at, const Section& section) { return at < section.rva; });
-    if (it == sections.begin()) return false;
-    --it;
-    const uint32_t offset = rva - it->rva;
-    if (!size || offset >= it->virtualSize || size > it->virtualSize - offset ||
-        offset >= it->rawSize || size > it->rawSize - offset) return false;
-    index = static_cast<uint16_t>(it - sections.begin());
+    if (!size) return false;
+    // Linear, uniqueness-checked lookup. A vendor image may list sections out of
+    // RVA order or overlap unrelated ranges; what matters is that the queried
+    // range is covered by exactly one initialized section, so provenance is
+    // never guessed from a sorted-order assumption.
+    int found = -1;
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const Section& section = sections[i];
+        if (rva < section.rva) continue;
+        const uint32_t offset = rva - section.rva;
+        if (offset >= section.virtualSize || size > section.virtualSize - offset ||
+            offset >= section.rawSize || size > section.rawSize - offset) continue;
+        if (found >= 0) return false;   // ambiguous: the range is in two sections
+        found = static_cast<int>(i);
+    }
+    if (found < 0) return false;
+    index = static_cast<uint16_t>(found);
     return true;
 }
 
-PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vector<Section>& sections) {
+PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vector<Section>& sections,
+                                   bool vendorTolerant) {
     const auto* headers = data.headers.data();
     const size_t nt = data.pe.ntHeaderOffset;
     const auto* optional = headers + nt + kNtPrefixSize;
@@ -230,26 +240,36 @@ PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vec
         const auto* raw = headers + data.pe.sectionTableOffset + i * kSectionSize;
         Section section{u32(raw + 12), u32(raw + 8), 0, u32(raw + 36), u32(raw + 20), u32(raw + 16)};
         section.extent = (std::max)(section.virtualSize, section.rawSize);
-        if (!section.virtualSize || !section.extent || section.rva % sectionAlignment ||
-            section.rva < previousEnd || !rva_fits(section.rva, section.extent, data.pe.sizeOfImage) ||
+        /* Bounds and overflow are always required: they keep every later RVA
+         * lookup inside the captured image. */
+        if (!section.virtualSize || !section.extent ||
+            !rva_fits(section.rva, section.extent, data.pe.sizeOfImage) ||
             (!section.rawSize && section.rawAddress) ||
-            (section.rawSize && (section.rawSize % fileAlignment || section.rawAddress % fileAlignment ||
-                                section.rawAddress < data.pe.sizeOfHeaders ||
-                                section.rawSize > UINT32_MAX - section.rawAddress)))
-            return refuse(PatchAdmissionCode::InvalidPeImage, "malformed/overlapping PE section ranges");
-        for (const auto& previous : sections) {
-            if (section.rawSize && previous.rawSize &&
-                section.rawAddress < uint64_t{previous.rawAddress} + previous.rawSize &&
-                previous.rawAddress < uint64_t{section.rawAddress} + section.rawSize)
-                return refuse(PatchAdmissionCode::InvalidPeImage, "overlapping section file provenance");
+            (section.rawSize && section.rawSize > UINT32_MAX - section.rawAddress))
+            return refuse(PatchAdmissionCode::InvalidPeImage, "malformed PE section ranges");
+        if (!vendorTolerant) {
+            /* Clean-image layout: ordered, alignment-respecting, non-overlapping
+             * virtual and file ranges. Expert admission relaxes these cosmetic
+             * checks; the origin/pdata/unwind lookups still require unique
+             * initialized-section provenance through find_section. */
+            if (section.rva % sectionAlignment || section.rva < previousEnd ||
+                (section.rawSize && (section.rawSize % fileAlignment || section.rawAddress % fileAlignment ||
+                                     section.rawAddress < data.pe.sizeOfHeaders)))
+                return refuse(PatchAdmissionCode::InvalidPeImage, "malformed/overlapping PE section ranges");
+            for (const auto& previous : sections) {
+                if (section.rawSize && previous.rawSize &&
+                    section.rawAddress < uint64_t{previous.rawAddress} + previous.rawSize &&
+                    previous.rawAddress < uint64_t{section.rawAddress} + section.rawSize)
+                    return refuse(PatchAdmissionCode::InvalidPeImage, "overlapping section file provenance");
+            }
         }
         previousEnd = (uint64_t{section.rva} + section.extent + sectionAlignment - 1) &
                       ~(uint64_t{sectionAlignment} - 1);
-        if (previousEnd > data.pe.sizeOfImage)
+        if (!vendorTolerant && previousEnd > data.pe.sizeOfImage)
             return refuse(PatchAdmissionCode::InvalidPeImage, "section alignment extends past SizeOfImage");
         sections.push_back(section);
     }
-    if (previousEnd != data.pe.sizeOfImage)
+    if (!vendorTolerant && previousEnd != data.pe.sizeOfImage)
         return refuse(PatchAdmissionCode::InvalidPeImage, "SizeOfImage does not describe the checked sections");
     const uint32_t entry = u32(optional + 16);
     uint16_t entrySection = 0;
@@ -269,8 +289,9 @@ PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vec
 }
 
 PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const PatchAdmissionSession& session,
-                                  uintptr_t origin, PatchAdmissionCertificateData& data) {
+                                  uintptr_t origin, PatchAdmissionCertificateData& data, bool vendorTolerant) {
     data.session = session;
+    data.vendorTolerant = vendorTolerant;
     auto status = select_module(source, origin, data.pe.module);
     if (!status) return status;
     status = capture_mappings(source, {data.pe.module.base, data.pe.module.size}, kImage, data.imageMappings);
@@ -317,7 +338,7 @@ PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const Pat
     data.pe.sectionTableOffset = static_cast<uint32_t>(sectionOffset);
     data.pe.sectionCount = sectionCount;
     std::vector<Section> sections;
-    status = parse_headers(data, sections);
+    status = parse_headers(data, sections, vendorTolerant);
     if (!status) return status;
     if (!data.pe.pdataRva || !data.pe.pdataSize)
         return refuse(PatchAdmissionCode::MissingFunction, "bounded PE exception directory required");
@@ -608,7 +629,8 @@ PatchAdmissionStatus verify_patch_admission_body(std::span<const uint8_t> body,
 PatchAdmissionCertificate::PatchAdmissionCertificate(PatchAdmissionSource source, PatchAdmissionCertificateData data)
     : source_(std::move(source)), data_(std::move(data)) {}
 
-PatchAdmissionResult admit_patch(const PatchAdmissionSource& source, const PatchAdmissionRequest& request) noexcept {
+PatchAdmissionResult admit_patch(const PatchAdmissionSource& source, const PatchAdmissionRequest& request,
+                                 bool expertVendorPe) noexcept {
     try {
         uintptr_t end = 0;
         if (!range_end(request.origin, 6, end))
@@ -619,7 +641,7 @@ PatchAdmissionResult admit_patch(const PatchAdmissionSource& source, const Patch
         auto status = check_session(source, nullptr, session);
         if (!status) return {status, {}};
         PatchAdmissionCertificateData data;
-        status = inspect_image(source, session, request.origin, data);
+        status = inspect_image(source, session, request.origin, data, expertVendorPe);
         if (!status) return {status, {}};
         status = install_body(request, data);
         if (!status) return {status, {}};
@@ -661,7 +683,7 @@ PatchAdmissionStatus recheck_patch_admission(const PatchAdmissionCertificate& ce
         status = check_session(source, &data.session, current);
         if (!status) return status;
         PatchAdmissionCertificateData actual;
-        status = inspect_image(source, current, data.function.address, actual);
+        status = inspect_image(source, current, data.function.address, actual, data.vendorTolerant);
         if (!status) return status;
         status = compare_metadata(data, actual);
         if (!status) return status;

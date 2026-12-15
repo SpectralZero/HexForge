@@ -78,7 +78,7 @@ $env:HX_DATA_TEST_ONLY="native"; .\build\Debug\hexforge_data_test.exe
 
 | Feature | Binary | What it proves | Command |
 |---|---|---|---|
-| Patch admission / leaf cave | `hexforge_patch_admission_test.exe` | Certified origin, exact bytes, cave forms, refusal reasons, undo recheck. | `.\build\Debug\hexforge_patch_admission_test.exe` |
+| Patch admission / leaf cave | `hexforge_patch_admission_test.exe` | Certified origin, exact bytes, cave forms, refusal reasons, undo recheck, Expert vendor-PE tolerance with unique origin provenance. | `.\build\Debug\hexforge_patch_admission_test.exe` |
 | Debug controller ownership | `hexforge_controller_test.exe` | Barrier, orphan recovery, DR0 ownership, no false success. | `.\build\Debug\hexforge_controller_test.exe` |
 | UI stack depth | `hexforge_ui_stack_test.exe` | No `0xC00000FD` in deep Studio paths. | `.\build\Debug\hexforge_ui_stack_test.exe` |
 | Injection ownership | `hexforge_injection_test.exe` | Load path, patch admission glue, string replace, cleanup. | `.\build\Debug\hexforge_injection_test.exe` |

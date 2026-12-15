@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-029](#adr-029) | Expert cave admission tolerates a vendor-shaped PE section table | Accepted |
 | [ADR-028](#adr-028) | Entity offsets come from hit context and snapshot diff, not a stepper | Accepted (deferred) |
 | [ADR-027](#adr-027) | Exported trainers defer Lua; automated logic uses admitted code caves | Accepted |
 | [ADR-026](#adr-026) | Find Writes captures full hit context and a bounded stack window | Accepted |
@@ -652,3 +653,36 @@ rediscovering the constraints.
 - **Alternatives:** Build a stepper first (rejected: low marginal value for
   offsets already visible at the write site); never build one (not decided;
   deferred); use an external debugger (rejected: breaks the single-tool goal).
+
+---
+
+<a id="adr-029"></a>
+## ADR-029 — Expert cave admission tolerates a vendor-shaped PE section table
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** A commercial packer can leave a loaded image with a section table
+  that a clean-PE validator rejects — sections out of RVA order, unrelated
+  overlap, raw sizes that are not file-aligned, or a rounded end that does not
+  equal `SizeOfImage`. The origin, exception directory and unwind bytes can still
+  be perfectly valid, so a strict table check blocked a real Expert cave on a
+  protected image while the default leaf path was unaffected.
+- **Decision:** Add an Expert-only `vendorTolerant` mode to `admit_patch`. It
+  relaxes only the cosmetic section-table layout checks (order, RVA/file
+  alignment, unrelated raw overlap, and the rounded `SizeOfImage` equality). It
+  keeps every bound/overflow check, the `SizeOfImage == module.size` identity,
+  and the requirement that the origin, entrypoint, every `RUNTIME_FUNCTION`
+  range and every unwind record resolve to exactly one initialized section with
+  the expected code/metadata classification. The certificate records the mode so
+  `recheck_patch_admission` re-inspects with the same tolerance; all mapping,
+  session, byte-state and undo gates are unchanged. Non-Expert admission stays
+  strict.
+- **Consequences:** Expert can certify a code cave on a vendor-shaped image, and
+  the default path still refuses a malformed table. An ambiguous origin (two
+  sections covering the same bytes) is still refused in both modes, so tolerance
+  never guesses provenance. Covered by the vendor-layout cases in
+  `tests/test_patch_admission.cpp`.
+- **Alternatives:** Bypass the PE checks entirely under Expert (rejected: loses
+  provenance and pdata/unwind validation); whitelist a vendor image name
+  (rejected: brittle and spoofable); relax the checks for everyone (rejected:
+  weakens the default admission contract).

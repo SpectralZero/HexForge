@@ -1813,19 +1813,19 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 }
             }
         }
-        const auto admitted = admit_patch(state->source, request);
+        const auto admitted = admit_patch(state->source, request, expert);
         if (!admitted) {
             std::string reason = admitted.status.reason ? admitted.status.reason : "admission refused";
-            // Name the offending address, and add guidance for the two refusals an
-            // operator is most likely to hit with a hand-written absolute origin:
-            // the address is not inside any loaded module, or it is inside a module
-            // whose in-memory PE HexForge cannot certify for patching. Both mean the
-            // absolute address does not point where the operator thinks it does.
+            // Name the offending address, and add guidance only for the refusal
+            // that actually means "this is not a module address". A section-table
+            // refusal can happen on a valid in-module origin (vendor PE layout),
+            // so it must not claim the address is outside a loaded module.
             char tail[160];
             std::snprintf(tail, sizeof(tail), "  [origin 0x%llX]",
                           (unsigned long long)(uintptr_t)s.addr);
             reason += tail;
-            if (reason.find("PE section") != std::string::npos || reason.find("not in an enumerated") != std::string::npos)
+            if (reason.find("not in an enumerated") != std::string::npos ||
+                reason.find("overlapping module") != std::string::npos)
                 reason += "  - the origin is not a patchable address in a loaded module; use the game's main "
                           "executable and \"module.exe\"+offset (Find Writes -> Disasm addresses are image RVAs)";
             res.error = reason;

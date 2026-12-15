@@ -1009,6 +1009,50 @@ void complete_read_and_drift_tests(const Check& check) {
     }
 }
 
+void vendor_pe_layout_tests(const Check& check) {
+    // A vendor packer may list an extra section out of RVA order with a
+    // virtual/file overlap, misaligned raw bytes and a raw pointer inside the
+    // headers. Strict admission still refuses that table; Expert admission
+    // accepts a valid origin because the origin/pdata/unwind ranges stay unique.
+    auto strict = std::make_shared<ReadOnlyImage>();
+    auto tolerant = std::make_shared<ReadOnlyImage>();
+    for (ReadOnlyImage* image : {strict.get(), tolerant.get()}) {
+        std::vector<uint8_t>& b = image->bytes;
+        put16(b, kNt + 6, 5);
+        const size_t s = kSections + 4 * 40;
+        std::memcpy(b.data() + s, ".vend", 5);
+        put32(b, s + 8, 0x200);       // virtual size
+        put32(b, s + 12, 0x4100);     // RVA after .xdata, overlapping its rounded end
+        put32(b, s + 16, 0x201);      // raw size, not file-aligned
+        put32(b, s + 20, 0x401);      // raw pointer, unaligned and in the headers
+        put32(b, s + 36, kDataFlags);
+    }
+    const hx::PatchAdmissionRequest request{kBase + kFunction, mov(27), {}};
+    const auto strictResult = hx::admit_patch(strict->source(), request);
+    check(!strictResult && !strictResult.certificate,
+          "admission vendor layout: strict clean-image validation still refuses");
+    const auto tolerantResult = hx::admit_patch(tolerant->source(), request, true);
+    check(static_cast<bool>(tolerantResult) && tolerantResult.certificate,
+          "admission vendor layout: Expert tolerance admits a valid origin despite benign section-table anomalies");
+
+    // Tolerance never guesses provenance: if the origin itself is covered by two
+    // overlapping sections, both modes still refuse.
+    auto ambiguous = std::make_shared<ReadOnlyImage>();
+    {
+        std::vector<uint8_t>& b = ambiguous->bytes;
+        put16(b, kNt + 6, 5);
+        const size_t s = kSections + 4 * 40;
+        std::memcpy(b.data() + s, ".clash", 6);
+        put32(b, s + 8, 0x1000);
+        put32(b, s + 12, 0x1000);     // same RVA as .text
+        put32(b, s + 16, 0x200);
+        put32(b, s + 20, 0x400);
+        put32(b, s + 36, kCodeFlags);
+    }
+    check(!hx::admit_patch(ambiguous->source(), request, true),
+          "admission vendor layout: an ambiguous origin section is still refused under Expert");
+}
+
 } // namespace
 
 void test_patch_admission(const std::function<void(bool, const std::string&)>& check) {
@@ -1016,6 +1060,7 @@ void test_patch_admission(const std::function<void(bool, const std::string&)>& c
     certificate_tests(check);
     unsupported_origin_and_patch_tests(check);
     malformed_image_tests(check);
+    vendor_pe_layout_tests(check);
     mapping_and_source_tests(check);
     stopped_view_and_changed_evidence_tests(check);
     cave_tests(check);
