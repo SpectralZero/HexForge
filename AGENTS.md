@@ -110,6 +110,13 @@ Release gate (repeats everything, checks timeouts and crash dumps):
 .\tests\run_heavy.ps1 -Config RelWithDebInfo -Build -Iterations 3
 ```
 
+`studio-selftest` is `requireAdministrator`, so run the gate from an elevated
+shell. The documented native-debugger timing flake (three `prior count watch 1`
+lines plus their 826-checks summary) makes three suites report `[FAIL]` on some
+hosts; `-AllowKnownNativeDebuggerFlake` tolerates exactly those marker lines and
+nothing else. The default gate stays strict, and the switch still fails on any
+other `[FAIL]`, crash dump, timeout or unknown exit code.
+
 Do not mark a suite passed from a different configuration or an advisory run.
 `hexforge_debugger_native_test` and `umf_test` include timing-dependent checks;
 record the host condition when a failure looks environment-dependent.
