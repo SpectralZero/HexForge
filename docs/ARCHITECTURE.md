@@ -366,6 +366,7 @@ HexForge/
     images/
     releases/
       v1.1.0.md
+      v1.2.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md
