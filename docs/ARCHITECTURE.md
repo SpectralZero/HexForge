@@ -356,6 +356,8 @@ HexForge/
     gen_index.py
     update_map.ps1
   docs/
+    demo/
+      re3_20_option_plan.md
     images/
     releases/
       v1.1.0.md
