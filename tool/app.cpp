@@ -1124,10 +1124,10 @@ static void drawFindWrites(App& app) {
     ImGui::Text("Instructions seen: %zu", hits.size());
     const auto xmm_low = [](const CONTEXT& c, int index) -> uint64_t {
         switch (index) {
-            case 0: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm0.Low);
-            case 1: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm1.Low);
-            case 2: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm2.Low);
-            case 3: return static_cast<uint64_t>(c.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm3.Low);
+            case 0: return static_cast<uint64_t>(c.Xmm0.Low);
+            case 1: return static_cast<uint64_t>(c.Xmm1.Low);
+            case 2: return static_cast<uint64_t>(c.Xmm2.Low);
+            case 3: return static_cast<uint64_t>(c.Xmm3.Low);
             default: return 0;
         }
     };
