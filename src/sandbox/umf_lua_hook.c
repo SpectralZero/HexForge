@@ -984,12 +984,13 @@ static int l_umf_hook(lua_State* L) {
 
 /* ── umf.unhook(id) ── */
 static int l_umf_unhook(lua_State* L) {
-    const int id = (int)luaL_checkinteger(L, 1);
-    if (id < 0 || id >= UMF_MAX_LUA_HOOKS)
-        return luaL_error(L, "umf.unhook: invalid hook id %d", id);
-    if (!umf_lua_hook_unhook(id))
-        return luaL_error(L, "umf.unhook: hook %d is not active or the original bytes could not be restored", id);
-    lua_pushboolean(L, 1);
+    const lua_Integer requested = luaL_checkinteger(L, 1);
+    bool ok = false;
+    if (requested >= 0 && requested < UMF_MAX_LUA_HOOKS)
+        ok = umf_lua_hook_unhook((int)requested);
+    /* Boolean result, not an error: a script may safely unhook twice or hold a
+     * stale id. Ids are slot-based and reused, so clear the variable after true. */
+    lua_pushboolean(L, ok ? 1 : 0);
     return 1;
 }
 

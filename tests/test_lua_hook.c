@@ -258,6 +258,10 @@ void run_lua_hook_tests(void) {
               "mutable: umf.unhook removes the hook");
         CHECK((int)call_mut(1, 2) == 5,
               "mutable: the original behavior is restored after unhook");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(MUTID) == false)"),
+              "mutable: a second unhook returns false instead of raising");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(999999) == false)"),
+              "unhook: an out-of-range id returns false instead of raising");
     }
 
     {

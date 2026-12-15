@@ -1287,7 +1287,10 @@ UMF_API void umf_lua_hook_detach_state(struct lua_State* L);
 /* Alias describing the same operation from the caller's point of view. */
 UMF_API void umf_lua_release_hooks(struct lua_State* L);
 /* Remove one hook by id. Returns true only after the target bytes are verified
- * restored; false leaves an unpublished slot reserved for a late in-flight hit. */
+ * restored; false leaves an unpublished slot reserved for a late in-flight hit.
+ * The Lua binding `umf.unhook(id)` returns this boolean and never raises for an
+ * inactive or out-of-range id. Ids are slot-based and reused after a hook is
+ * released, so a script should clear its id variable after a true result. */
 UMF_API bool umf_lua_hook_unhook(int id);
 
 /* ════════════════════════════════════════════════════════════════
