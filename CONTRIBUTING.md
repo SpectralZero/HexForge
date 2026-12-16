@@ -76,6 +76,27 @@ Guidelines:
   use the provided fixtures rather than a real game.
 - If a check is environment-dependent (e.g. spawning a 32-bit process), document it in the test.
 
+### CI checks
+
+The CI workflow runs on Windows x64 using the `RelWithDebInfo` configuration.
+
+**Required CI checks:**
+- Build
+- Data / backend suite (core)
+- Patch admission suite
+- Controller suite
+- UI stack suite
+- Injection ownership suite
+- Code-write probe
+- 32-bit detection probe
+- Scan benchmark / equivalence
+
+**Advisory CI checks:**
+- Native debugger suite
+- Runtime suite
+
+Advisory checks use `continue-on-error`, so failures are reported but do not fail the overall CI workflow. Required checks must pass for the workflow to succeed.
+
 ## Pull request checklist
 
 - [ ] Focused change with a clear description of the problem and the fix.
