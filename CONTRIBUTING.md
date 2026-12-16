@@ -18,7 +18,7 @@ games or to harass anyone.
 
 ## Development setup
 
-See the **Build** section of the [README](README.md). Short version:
+See the **Build** section of the [README](README.md) for prerequisites and build details. You need CMake 3.25 or newer, Visual Studio 2022 with the Desktop development with C++ workload, and vcpkg.
 
 ```powershell
 $env:VCPKG_ROOT = "C:\path\to\vcpkg"
@@ -26,7 +26,12 @@ cmake --preset x64-debug
 cmake --build build --config Debug
 ```
 
-Use the `x64-release` preset for performance-sensitive testing.
+### Release build with debug information
+
+```powershell
+cmake --preset x64-release
+cmake --build build --config RelWithDebInfo
+```
 
 ## Project layout
 
@@ -40,7 +45,7 @@ Use the `x64-release` preset for performance-sensitive testing.
 
 ## Coding guidelines
 
-- Match the surrounding style. The runtime is C11; the tool is C++17. Avoid new dependencies
+- Match the surrounding style. The project uses the C17 standard for C code and C++20 for C++ code. Avoid new dependencies
   unless they are added to `vcpkg.json` and justified in the issue.
 - **Safety is non-negotiable.** Patching, hooking and scanning are fail-closed. A change must not
   weaken a refusal path (for example: never write before admission, never free a retained cave
@@ -50,7 +55,7 @@ Use the `x64-release` preset for performance-sensitive testing.
 
 ## Tests
 
-Run the full suite before opening a pull request; all of it must pass:
+Run the default local test suites before opening a pull request. These include the core runtime suite and the native debugger suite:
 
 ```powershell
 .\build\Debug\hexforge_data_test.exe           # data/backend/model suite
