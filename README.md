@@ -140,6 +140,11 @@ Primary artifacts land in `build\Debug\` (or `build\RelWithDebInfo\`):
 - `umf_runtime.dll` — the injectable runtime
 - `hexforge_trainer.exe` — trainer template used by **Export Trainer**
 
+### Language standards
+
+- C source files use the **C17** standard.
+- C++ source files use the **C++20** standard.
+
 > Tip: build the Studio and the trainer template before exporting, so the exporter can embed
 > your document into a current `hexforge_trainer.exe`.
 
