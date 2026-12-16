@@ -113,7 +113,7 @@ To add a tab: put the renderer in a new `tool/ui_<name>.cpp`, declare it in `too
 
 - Windows 10/11 x64
 - Visual Studio 2022 (Build Tools or full IDE) with the **Desktop development with C++** workload
-- [CMake](https://cmake.org/) ≥ 3.21
+- [CMake](https://cmake.org/) ≥ 3.25
 - [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set
 
 Dependencies (Zydis, Lua 5.4, Dear ImGui with DX11/Win32 backends) are pinned in
