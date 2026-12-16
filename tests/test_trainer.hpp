@@ -19,7 +19,7 @@ void test_xref_index(const std::function<void(bool, const std::string&)>& check)
 void test_signature(const std::function<void(bool, const std::string&)>& check);
 void test_recipe(const std::function<void(bool, const std::string&)>& check);
 
-// Phase F: Cheat Engine .CT import (tests/test_ct_import.cpp).
+// Phase F: external .CT import (tests/test_ct_import.cpp).
 void test_ct_import(const std::function<void(bool, const std::string&)>& check);
 
 // Phase F: Lua editor text analysis (tests/test_lua_text.cpp).

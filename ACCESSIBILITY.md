@@ -43,7 +43,7 @@ want the documentation (README, CONTRIBUTING, issues) to be readable by everyone
   dragging the overlay, resizing splitters). Keyboard equivalents exist for the
   core actions (context menus, buttons), but not for every drag gesture yet.
 - Embedded screenshots in the README may not all have alternative text while we
-  are still producing them; see `docs/images/README.md`.
+  are still producing them; see the images directory under `docs/images/`.
 
 We would rather list these honestly than claim conformance we have not verified.
 

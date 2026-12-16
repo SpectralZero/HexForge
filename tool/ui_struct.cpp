@@ -146,7 +146,7 @@ std::string rtti_class_name(App& app, uintptr_t base) {
 
 // Guess a field layout by looking at the memory. Pointers and plausible floats
 // are recognised; everything else falls back to integers. It is a starting
-// point you then rename - exactly how ReClass is used in practice.
+// point you then rename - exactly how a struct layout is built in practice.
 void struct_analyze(App& app, uintptr_t base) {
     clear_struct_layout(app);
     if (!base || !app.target.attached()) return;

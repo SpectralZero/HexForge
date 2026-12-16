@@ -118,8 +118,14 @@ enum class PatchAdmissionCode {
 
 struct PatchAdmissionStatus {
     PatchAdmissionCode code = PatchAdmissionCode::InvalidRequest;
-    const char* reason = "no admission result";
+    // Bounded, allocation-free diagnostic text. A refusal sets either a static
+    // literal or this buffer (which can name exact RVAs/flags); reason_text()
+    // always reads the owning object's own bytes, so a status copied out of a
+    // noexcept path never dangles.
+    char detail[192] = {};
+    const char* literal = "no admission result";
     explicit operator bool() const noexcept { return code == PatchAdmissionCode::Accepted; }
+    const char* reason_text() const noexcept { return detail[0] ? detail : literal; }
 };
 
 // Offsets enumerate instruction starts and the exclusive function-end sentinel,
@@ -175,12 +181,21 @@ struct PatchAdmissionCertificateData {
     std::vector<uint8_t> installedBody;
     PatchAdmissionBoundaries originalBoundaries;
     PatchAdmissionBoundaries installedBoundaries;
-    // Exact loaded header/section table and COMPLETE bounded exception directory.
+    // Exact loaded header/section table and the exception-directory evidence.
+    // Strict admission stores the COMPLETE bounded directory at `pdataRva`.
+    // Expert vendor tolerance locates only the entry covering the origin by
+    // binary search, so it stores that one entry at `pdataEntryRva` and never
+    // trusts or allocates the (possibly vendor-inflated) declared size.
     std::vector<uint8_t> headers;
     std::vector<uint8_t> pdata;
+    uint32_t pdataEntryRva = 0;
     std::array<uint8_t, 4> leafUnwind{};
     std::vector<PatchAdmissionMapping> imageMappings;
     std::vector<PatchAdmissionMapping> caveMappings;
+    // True when admission accepted a vendor-shaped section table under Expert;
+    // recheck must re-inspect with the same tolerance or a valid certificate
+    // would fail its own metadata comparison.
+    bool vendorTolerant = false;
 };
 
 struct PatchAdmissionThread {
@@ -215,8 +230,12 @@ PatchAdmissionStatus verify_patch_admission_body(std::span<const uint8_t> body,
 // Read-only preparation, not authority to publish. Requires a unique validated
 // AMD64 RUNTIME_FUNCTION covering the entire supported body and leaf unwind.
 // Used ranges must fit both virtual and initialized raw section extents.
+// `expertVendorPe` relaxes only the cosmetic section-table layout checks for a
+// vendor-shaped image; the origin/pdata/unwind still need unique initialized
+// section provenance, and every mapping/byte/undo gate is unchanged.
 PatchAdmissionResult admit_patch(const PatchAdmissionSource& source,
-                                 const PatchAdmissionRequest& request) noexcept;
+                                 const PatchAdmissionRequest& request,
+                                 bool expertVendorPe = false) noexcept;
 
 class PatchAdmissionCertificate {
 public:
@@ -224,7 +243,7 @@ public:
     std::shared_ptr<void> session_owner() const noexcept { return source_.owner; }
 
 private:
-    friend PatchAdmissionResult admit_patch(const PatchAdmissionSource&, const PatchAdmissionRequest&) noexcept;
+    friend PatchAdmissionResult admit_patch(const PatchAdmissionSource&, const PatchAdmissionRequest&, bool) noexcept;
     friend PatchAdmissionStatus recheck_patch_admission(const PatchAdmissionCertificate&,
         const PatchAdmissionStoppedView&, PatchAdmissionByteState) noexcept;
     PatchAdmissionCertificate(PatchAdmissionSource source, PatchAdmissionCertificateData data);

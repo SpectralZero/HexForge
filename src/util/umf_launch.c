@@ -36,7 +36,7 @@ bool umf_enable_debug_privilege(void) {
     }
 
     LUID luid;
-    if (!LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &luid)) {
+    if (!LookupPrivilegeValueW(NULL, SE_DEBUG_NAME, &luid)) {
         CloseHandle(token);
         return false;
     }
@@ -47,6 +47,7 @@ bool umf_enable_debug_privilege(void) {
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
 
     bool ok = false;
+    SetLastError(ERROR_SUCCESS);
     if (AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL)) {
         /* AdjustTokenPrivileges returns TRUE even when nothing changed; the
          * real result is GetLastError() == ERROR_SUCCESS. */

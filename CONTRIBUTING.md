@@ -47,6 +47,9 @@ cmake --build build --config RelWithDebInfo
 
 - Match the surrounding style. The project uses the C17 standard for C code and C++20 for C++ code. Avoid new dependencies
   unless they are added to `vcpkg.json` and justified in the issue.
+- **If you add, move or rename a file, run `.\tools\update_map.ps1` and commit the regenerated
+  `docs/SYMBOLS.md` and `docs/ARCHITECTURE.md`.** CI runs the same check with `-Check`; a stale
+  map fails the build.
 - **Safety is non-negotiable.** Patching, hooking and scanning are fail-closed. A change must not
   weaken a refusal path (for example: never write before admission, never free a retained cave
   under a live target, never ignore a failed undo).

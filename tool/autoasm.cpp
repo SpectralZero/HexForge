@@ -1,4 +1,4 @@
-// autoasm.cpp — Cheat-Engine-style auto assembler (see autoasm.hpp).
+// autoasm.cpp — auto assembler (see autoasm.hpp).
 //
 // Pipeline:
 //   1. directives   : alloc(...) reserves code caves (so their addresses are
@@ -45,7 +45,7 @@ std::string lower_copy(std::string s) {
     return s;
 }
 
-// Remove ';' / '//' trailing comments and CE's {...} inline comments.
+// Remove ';' / '//' trailing comments and the format's {...} inline comments.
 std::string strip_comment(const std::string& in) {
     std::string s = in;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -414,7 +414,7 @@ std::vector<std::string> split_args(const std::string& s) {
     return out;
 }
 
-// CE directives we accept and intentionally do nothing with (Disable is
+// Directives we accept and intentionally do nothing with (Disable is
 // automatic here, and symbol registration is tool-local).
 bool is_ignored_directive(const std::string& line) {
     static const char* kIgnore[] = {
@@ -1095,12 +1095,56 @@ bool relative_target(uintptr_t instruction, size_t length, const uint8_t* displa
     return add_signed(instruction + length, (int64_t)offset, target);
 }
 
-bool verify_leaf_cave(const ScriptPreparedCave& cave, uintptr_t returnAddress, std::string& error) {
-    uintptr_t target = 0;
-    if (cave.codeSize == 10 && cave.bytes[0] == 0xb8 && cave.bytes[5] == 0xe9 &&
-        relative_target(cave.allocation.addr + 5, 5, cave.bytes.data() + 6, target) && target == returnAddress) return true;
-    error = "unsupported cave: only a verified stack-unchanged leaf body and exact continuation are admitted";
-    return false;
+bool verify_cave_body(const ScriptPreparedCave& cave, uintptr_t returnAddress,
+                      bool expert, std::string& error) {
+    if (!cave.codeSize || cave.codeSize > cave.allocation.size) {
+        error = "cave body size is outside its owned allocation";
+        return false;
+    }
+    const CaveBodyEffects effects = analyze_cave_body(
+        cave.bytes.data(), cave.codeSize, cave.allocation.addr, returnAddress);
+    if (!effects.decoded) {
+        error = "cave body refused: " + effects.reason;
+        return false;
+    }
+    if (effects.hasRipRelative) {
+        error = "cave body refused: " + effects.reason;
+        return false;
+    }
+    if (!effects.stackBalanced) {
+        error = "cave body refused: " + effects.reason;
+        return false;
+    }
+    if (!effects.endsAtContinuation) {
+        error = "cave body refused: " + effects.reason;
+        return false;
+    }
+    if (!effects.branchesStayInside) {
+        error = "cave body refused: " + effects.reason;
+        return false;
+    }
+    if (!expert) {
+        if (effects.hasCall) {
+            error = "cave body calls another function; enable the Expert cave acknowledgement to admit it";
+            return false;
+        }
+        if (effects.hasBranch) {
+            error = "cave body has an internal branch; enable the Expert cave acknowledgement to admit it";
+            return false;
+        }
+        if (effects.writesFlags) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail),
+                          " (decoded=%d stack=%d ends=%d call=%d branch=%d rip=%d)",
+                          effects.decoded ? 1 : 0, effects.stackBalanced ? 1 : 0,
+                          effects.endsAtContinuation ? 1 : 0, effects.hasCall ? 1 : 0,
+                          effects.hasBranch ? 1 : 0, effects.hasRipRelative ? 1 : 0);
+            error = "cave body changes CPU flags; enable the Expert cave acknowledgement to admit it";
+            error += detail;
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -1154,7 +1198,7 @@ bool patch_metadata_unchanged(ScriptPatchState& state, const ScriptPreparedPatch
             std::equal(expected.begin(), expected.end(), state.scratch.begin());
     };
     if (!unchanged(evidence.pe.module.base, evidence.headers) ||
-        !unchanged(evidence.pe.module.base + evidence.pe.pdataRva, evidence.pdata) ||
+        !unchanged(evidence.pe.module.base + evidence.pdataEntryRva, evidence.pdata) ||
         !unchanged(evidence.pe.module.base + evidence.functionIdentity.unwindRva, evidence.leafUnwind)) {
         error = "owned patch PE identity or function provenance changed; byte undo refused"; return false;
     }
@@ -1264,7 +1308,8 @@ bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, 
 bool asm_enable(Target& t, const std::string& src, const std::string& name,
                 ActiveScript& out, AsmResult& res, bool dry,
                 const std::vector<ActiveScript>* active,
-                std::atomic<bool>* cancel, std::atomic<float>* progress) {
+                std::atomic<bool>* cancel, std::atomic<float>* progress,
+                bool expert) {
     struct AsmDiag {
         const AsmResult& result;
         ~AsmDiag() {
@@ -1761,32 +1806,40 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             if (relative_target((uintptr_t)s.addr, 5, s.bytes.data() + 1, target)) {
                 for (size_t i = 0; i < act.allocs.size(); ++i) if (act.allocs[i].addr == target) {
                     request.cave = {target, act.allocs[i].span};
-                    if (!verify_leaf_cave(state->caves[i], (uintptr_t)s.addr + 5, res.error)) {
+                    if (!verify_cave_body(state->caves[i], (uintptr_t)s.addr + 5, expert, res.error)) {
                         res.line = s.no; fail_cleanup(); return false;
                     }
                     usedCaves[i] = true;
                 }
             }
         }
-        const auto admitted = admit_patch(state->source, request);
+        const auto admitted = admit_patch(state->source, request, expert);
         if (!admitted) {
-            std::string reason = admitted.status.reason ? admitted.status.reason : "admission refused";
-            // Name the offending address, and add guidance for the two refusals an
-            // operator is most likely to hit with a hand-written absolute origin:
-            // the address is not inside any loaded module, or it is inside a module
-            // whose in-memory PE HexForge cannot certify for patching. Both mean the
-            // absolute address does not point where the operator thinks it does.
+            std::string reason = admitted.status.reason_text();
+            // Name the offending address, and add guidance only for the refusal
+            // that actually means "this is not a module address". A section-table
+            // refusal can happen on a valid in-module origin (vendor PE layout),
+            // so it must not claim the address is outside a loaded module.
             char tail[160];
             std::snprintf(tail, sizeof(tail), "  [origin 0x%llX]",
                           (unsigned long long)(uintptr_t)s.addr);
             reason += tail;
-            if (reason.find("PE section") != std::string::npos || reason.find("not in an enumerated") != std::string::npos)
+            if (reason.find("not in an enumerated") != std::string::npos ||
+                reason.find("overlapping module") != std::string::npos)
                 reason += "  - the origin is not a patchable address in a loaded module; use the game's main "
                           "executable and \"module.exe\"+offset (Find Writes -> Disasm addresses are image RVAs)";
             res.error = reason;
             res.line = s.no; fail_cleanup(); return false;
         }
         const auto& evidence = admitted.certificate->data();
+        // An Expert mid-function origin is certified by containment, not by being
+        // the function entry. Report the covering RUNTIME_FUNCTION range so the
+        // log answers "what .pdata entry did this patch bind?" without a debugger.
+        const uint32_t originRva = static_cast<uint32_t>(s.addr - evidence.pe.module.base);
+        if (evidence.vendorTolerant && evidence.functionIdentity.beginRva != originRva)
+            res.notes.push_back("mid-function origin " + hexs(s.addr) + " certified inside RUNTIME_FUNCTION " +
+                                hexs(evidence.pe.module.base + evidence.functionIdentity.beginRva) + ".." +
+                                hexs(evidence.pe.module.base + evidence.functionIdentity.endRva));
         // s.orig is the exact original bytes of the patch prefix. It must match the
         // certified function's prefix (the body may be longer: a 14-byte absolute
         // entry only needs the first fourteen bytes certified, the tail stays
@@ -1831,7 +1884,7 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         if (!stopped.complete || !recheck_script_prerequisites(state->session, state->prerequisites, error, cancel)) return DebugWorkResult::Refused;
         for (const auto& patch : state->patches) {
             const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Original);
-            if (!checked) { error = checked.reason; return DebugWorkResult::Refused; }
+            if (!checked) { error = checked.reason_text(); return DebugWorkResult::Refused; }
         }
         for (const auto& cave : state->caves) {
             state->memoryAttempted = true;
@@ -1914,7 +1967,7 @@ bool asm_disable(Target& t, ActiveScript& s, std::string* error) {
                         continue;
                     }
                     const auto checked = recheck_patch_admission(*patch.certificate, stopped, PatchAdmissionByteState::Installed);
-                    if (!checked) { failure = checked.reason; return DebugWorkResult::Refused; }
+                    if (!checked) { failure = checked.reason_text(); return DebugWorkResult::Refused; }
                 }
                 return restore_script_state(state, threads, failure);
             }, [state](const auto& threads, std::string& failure) { return restore_script_state(state, threads, failure); }, failure)) {

@@ -13,6 +13,7 @@
 #include "trainer_layout.hpp"
 #include "ct_import.hpp"
 #include "ct_tree.hpp"
+#include "theme.hpp"
 
 #include <windows.h>
 
@@ -169,6 +170,10 @@ struct App {
     std::vector<std::string> aaNotes;
     int aaErrLine = 0;
     bool aaErr = false;
+    // Admit a decoded, stack-balanced cave body that is wider than the default
+    // leaf form. Expert only removes the policy refusal; every structural check
+    // (decode, stack, continuation, branch targets, RIP-relative) still applies.
+    bool aaExpert = false;
 
     // Auto Asm runs its AOB/template work on this worker so a large module scan
     // cannot freeze the UI. The UI polls aaDone and publishes the result.
@@ -238,6 +243,8 @@ struct App {
     // (LLVM PR #115712). It is opt-in: the operator must acknowledge the
     // documented failure mode before a watch can start.
     bool watchRiskAck = false;
+    int watchSelected = -1;          // row whose captured context is being inspected
+    char watchInspectOff[16] = "20"; // signed hex offset for [reg+offset]
     // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
     bool autoTrackArmed = false;
     // Game values (health, ammo) live in heap memory, not inside the main module.
@@ -250,7 +257,8 @@ struct App {
     std::vector<hx::Cheat> watches;
 
     // settings
-    int accent = 0;              // 0 violet, 1 teal, 2 amber, 3 crimson
+    hx::ThemeId theme = hx::ThemeId::Dracula;   // curated palette, persisted by slug
+    int accent = 0;              // legacy accent index; the brand violet is now fixed
     bool settingsLoaded = false;
     // Expert mode: the operator accepted the one-time risk acknowledgement, so
     // newly created advanced features are pre-acknowledged instead of blocked.
@@ -258,9 +266,12 @@ struct App {
     bool expertPromptOpen = false;
 
     // toast notifications
-    struct Toast { std::string text; double expire; };
+    struct Toast { std::string text; double start; double expire; };
     std::vector<Toast> toasts;
-    void toast(const std::string& s) { toasts.push_back({s, (double)GetTickCount64() / 1000.0 + 3.0}); }
+    void toast(const std::string& s) {
+        const double now = (double)GetTickCount64() / 1000.0;
+        toasts.push_back({s, now, now + 3.0});
+    }
 
     // runtime (injected engine over IPC)
     hx::RuntimeClient rt;
@@ -312,7 +323,7 @@ struct App {
 
     std::vector<hx::Cheat> cheats;
     std::string trainerTarget;       // loaded table identity, independent of the current attachment
-    char trainerFile[64] = "cheats.hexforge";
+    char trainerFile[300] = "cheats.hexforge";   // bare name (next to the tool) or a full path
     char trainerTitle[64] = "My Trainer";
     char trainerGithub[160] = "https://github.com/SpectralZero/HexForge";
     char trainerDiscord[160] = "";
@@ -320,6 +331,11 @@ struct App {
     char trainerVersion[24] = "1.0";
     char trainerImage[300] = "";   // path to a cover image (png/jpg) to embed
     std::string exportStatus;
+    // Trainer file/export feedback: the last action, whether it failed, and the
+    // absolute path it touched (shown as a persistent status line + Reveal).
+    std::string trainerStatus;
+    bool trainerStatusError = false;
+    std::wstring trainerLastPath;
     bool hotkeysDirty = false;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(UMF VERSION 1.1.0 LANGUAGES C CXX)
+project(UMF VERSION 1.2.1 LANGUAGES C CXX)
 
 # ── Standards ──
 set(CMAKE_C_STANDARD 17)
@@ -251,6 +251,8 @@ add_executable(hexforge_tool WIN32
     tool/autoasm.cpp
     tool/code_effects.cpp
     tool/patch_admission.cpp
+    tool/theme.cpp
+    tool/fonts.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -265,6 +267,10 @@ if(MSVC)
     target_link_options(hexforge_tool PRIVATE
         "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
 endif()
+# The shared font loader resolves assets/fonts next to the running exe.
+add_custom_command(TARGET hexforge_tool POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:hexforge_tool>/assets)
 
 # ── Hexforge standalone trainer runner: becomes the exported trainer .exe ──
 # The main tool copies this exe and appends a cheat table as an overlay, so one
@@ -283,6 +289,8 @@ add_executable(hexforge_trainer WIN32
     tool/trainer_layout.cpp
     tool/autoasm.cpp
     tool/code_effects.cpp
+    tool/theme.cpp
+    tool/fonts.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -298,6 +306,10 @@ if(MSVC)
     target_link_options(hexforge_trainer PRIVATE
         "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
 endif()
+# Exported trainers keep the same assets/fonts layout next to their exe.
+add_custom_command(TARGET hexforge_trainer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:hexforge_trainer>/assets)
 add_dependencies(hexforge_tool hexforge_trainer hexforge_patch_fixture)
 
 # Shared data regressions also run headlessly against the test process itself.

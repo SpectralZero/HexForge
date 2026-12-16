@@ -124,6 +124,11 @@ BOOL native_get_context(void*, HANDLE thread, CONTEXT* context) noexcept {
 BOOL native_set_context(void*, HANDLE thread, const CONTEXT* context) noexcept {
     return SetThreadContext(thread, context);
 }
+bool native_read_process(void*, HANDLE process, uintptr_t address, void* out, size_t size) noexcept {
+    SIZE_T read = 0;
+    return ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), out, size, &read) &&
+           read == size;
+}
 BOOL native_close(void*, HANDLE handle) noexcept { return CloseHandle(handle); }
 DWORD native_last_error(void*) noexcept { return GetLastError(); }
 
@@ -266,6 +271,7 @@ DebugOps DebugOps::win32() {
     ops.resume_thread = native_resume;
     ops.get_context = native_get_context;
     ops.set_context = native_set_context;
+    ops.read_process = native_read_process;
     ops.close_handle = native_close;
     ops.last_error = native_last_error;
     ops.owned_handles = native_owned_handles;
@@ -872,6 +878,21 @@ struct DebugController::Impl {
         return true;
     }
 
+    // Snapshot a bounded window at the hit RSP while the thread is stopped by
+    // the debug event. Failure is evidence-free, never a hit refusal: the
+    // register context is still valid and the UI shows zero stack words.
+    void capture_hit_stack(DebugHit& hit) {
+        hit.stackWords = 0;
+        if (!ops.read_process || !binding.process || !stack_pointer(hit.context)) return;
+        uint64_t words[DebugHit::kStackWords]{};
+        if (!ops.read_process(context(), binding.process,
+                              static_cast<uintptr_t>(stack_pointer(hit.context)),
+                              words, sizeof(words)))
+            return;
+        for (size_t i = 0; i < DebugHit::kStackWords; ++i) hit.stack[i] = words[i];
+        hit.stackWords = static_cast<uint8_t>(DebugHit::kStackWords);
+    }
+
     bool snapshot(std::vector<DWORD>& tids) {
         if (process_life() != Life::Running) return false;
         tids.clear();
@@ -1270,16 +1291,20 @@ struct DebugController::Impl {
         // A late #DB was raised before our restore; it is our event to acknowledge
         // but not a live hit for this watch generation.
         if (!late) {
+            const uintptr_t rip = instruction_pointer(captured);
+            DebugHit fresh{rip, thread.tid, 1, captured};
+            capture_hit_stack(fresh);
             std::lock_guard lock(mutex);
-            uintptr_t rip = instruction_pointer(captured);
             auto hit = std::find_if(hitList.begin(), hitList.end(), [&](const DebugHit& value) {
                 return value.rip == rip && value.tid == thread.tid;
             });
             if (hit != hitList.end()) {
                 if (hit->count != std::numeric_limits<uint64_t>::max()) ++hit->count;
-                hit->context = captured;
+                hit->context = fresh.context;
+                hit->stackWords = fresh.stackWords;
+                for (size_t i = 0; i < DebugHit::kStackWords; ++i) hit->stack[i] = fresh.stack[i];
             } else if (hitList.size() < kMaxHits) {
-                hitList.push_back(DebugHit{rip, thread.tid, 1, captured});
+                hitList.push_back(fresh);
             }
         }
         // The original registers were already restored. This exception was

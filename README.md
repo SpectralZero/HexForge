@@ -29,14 +29,29 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 | Area | What you get |
 |---|---|
 | **Scanner** | Typed value scans (i8–i64, float, double) with AVX2 fast paths, unknown-value scans, AOB and text scoping. |
-| **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address (opt-in; see [Known limitations](#known-limitations)). |
+| **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address, with full register context, a four-word stack snapshot, and `[reg+offset]` inspection in Hex/Struct (opt-in; see [Known limitations](#known-limitations)). |
 | **Disassembly** | Zydis decode, jump/call following, module+RVA navigation, persistent annotations. |
-| **Auto Asm** | Cheat-Engine-style scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. |
+| **Auto Asm** | Auto-assembler scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. An explicit Expert path admits decoded multi-instruction bodies. |
 | **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites. |
 | **Lua engine** | Injected async sandbox: `read/write`, `aob`, `nop`/`restore`, pointer chains, typed cancellable `scan`, `hook`, per-frame `on_frame`, and an experimental monotonic speedhack. |
 | **Trainer** | Value, AOB-NOP, pointer-chain and Lua cheats with in-game overlay toggles; exports a standalone `.exe` that re-resolves its targets each session. |
-| **Structs** | ReClass-style object dissector with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
+| **Structs** | Struct-dissector view with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
 | **Overlay** | DirectX 11 in-game overlay that mirrors the trainer list and hotkeys. |
+| **Appearance** | Five curated dark themes (Dracula default) with a fixed brand violet, switchable live and persisted to `hexforge.ini`; Inter for UI and JetBrains Mono for code, hex and script surfaces. Exported trainers embed the selected theme. |
+
+## Appearance
+
+Settings offers five professional palettes — Dracula (default), Catppuccin Mocha,
+One Dark Pro, Tokyo Night and Gruvbox Dark. The brand violet `#7D5CFF` stays fixed
+in every theme; only the backgrounds, surfaces, text and semantic colours change.
+The choice persists in `hexforge.ini` and is written into every exported trainer
+as a `#THEME=<slug>` block, so the standalone `.exe` opens with the same palette.
+An older trainer with no `#THEME` block falls back to Dracula.
+
+The shared `tool/theme.cpp` and `tool/fonts.cpp` are compiled into both
+`hexforge_tool.exe` and `hexforge_trainer.exe`; fonts resolve from
+`assets/fonts/` next to the running executable and fall back to the built-in
+ImGui font when absent. See `assets/fonts/README.md` for the OFL licences.
 
 ## Screenshots
 
@@ -188,6 +203,13 @@ umf.off_frame(id)
 umf.hook(target, function(rcx, rdx, r8, r9) ... end)                     -- observe + run original
 umf.hook(target, function() return 0 end, { mode = 'return', allow_any = true })  -- force-return (advanced)
 
+-- opt-in mutation: ctx is the FIFTH argument after the four register args
+id = umf.hook(target, function(rcx, rdx, r8, r9, ctx)
+  ctx.xmm0 = ctx.xmm0 * 0.5   -- write a captured register/float before the original runs
+  ctx.skip = false            -- true only at an entry, or with allow_any, skips the original
+end, { mutate = true, allow_any = true })
+umf.unhook(id)                -- true after the bytes verify restored, false if already inactive; ids are reused
+
 -- experimental, Expert-gated reversible clock scaling
 umf.speed(2.0)   umf.speed_off()
 ```
@@ -237,10 +259,11 @@ Heavy release gate — runs every suite repeatedly with timeouts and crash-dump 
   detach under heavy thread churn, Windows can deliver a breakpoint exception after detach and
   terminate the target (an upstream OS/API limitation, not a HexForge write). HexForge fails
   closed; Find Writes is opt-in with a measured warning.
-- **Partial `.CT` import.** Cheat Engine tables import fixed-address and module-relative value
+- **Partial `.CT` import.** External table files import fixed-address and module-relative value
   cheats; pointer chains and AA scripts are reported, never auto-executed.
-- **Wide cave bodies.** The publisher admits a narrow, proven cave body by design. Widening it is
-  gated on a full flag/stack/continuation effect model.
+- **Cave body policy.** The default publisher admits only a proven leaf body. The explicit
+  Expert acknowledgement admits a body that decodes fully, keeps RSP balanced and ends on the
+  exact continuation; RIP-relative operands, unbalanced stacks and returns remain refused.
 - **Speedhack** perturbs the process clock; audio/physics can desync. Expert-gated, off by default.
 
 ## Contributing

@@ -77,4 +77,30 @@ std::vector<size_t> layout_display_order(const TrainerLayout& layout, size_t che
     return order;
 }
 
+std::vector<size_t> layout_sorted_items(const TrainerLayout& layout) {
+    std::vector<size_t> indices(layout.items.size());
+    for (size_t i = 0; i < indices.size(); ++i) indices[i] = i;
+    std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        if (layout.items[a].order != layout.items[b].order)
+            return layout.items[a].order < layout.items[b].order;
+        return layout.items[a].cheat < layout.items[b].cheat;
+    });
+    return indices;
+}
+
+bool move_layout_item(TrainerLayout& layout, size_t position, int delta) {
+    if (!delta) return false;
+    const long count = static_cast<long>(layout.items.size());
+    const long target = static_cast<long>(position) + delta;
+    if (position >= layout.items.size() || target < 0 || target >= count) return false;
+    std::vector<TrainerLayout::Item> ordered;
+    ordered.reserve(layout.items.size());
+    for (size_t index : layout_sorted_items(layout)) ordered.push_back(layout.items[index]);
+    std::swap(ordered[position], ordered[static_cast<size_t>(target)]);
+    // Canonical order values keep later edits deterministic and validation cheap.
+    for (size_t i = 0; i < ordered.size(); ++i) ordered[i].order = static_cast<int>(i);
+    layout.items = std::move(ordered);
+    return true;
+}
+
 } // namespace hx

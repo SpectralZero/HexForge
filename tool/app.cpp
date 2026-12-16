@@ -2,7 +2,7 @@
 //
 // A real external memory tool: enumerate processes, attach for live memory,
 // inject the runtime, browse modules/regions, view & edit memory, and run a
-// Cheat-Engine-style first/next scanner. No simulation — every value is read
+// Value scanner with first/next narrowing. No simulation — every value is read
 // from the live target with ReadProcessMemory.
 
 #include "backend.hpp"
@@ -24,6 +24,7 @@
 #include "ui_tabs.hpp"
 #include "ui_trainer.hpp"
 #include "app_utils.hpp"
+#include "fonts.hpp"
 #include "app_ipc.hpp"
 #include "app_worker.hpp"
 #include "app_patch.hpp"
@@ -1086,7 +1087,10 @@ static void drawFindWrites(App& app) {
     if (ImGui::Combo("##fws", &sizeIdx, sizes, 4))
         app.watchSize = sizeIdx == 0 ? 1 : sizeIdx == 1 ? 2 : sizeIdx == 3 ? 8 : 4;
     ImGui::SameLine();
-    ImGui::Checkbox("writes only", &app.watchWrite);
+    ImGui::Checkbox("writes only (off = reads and writes)", &app.watchWrite);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Hardware data breakpoints can trap writes only, or reads and writes.\n"
+                          "The second mode is how you find a flag that is read but never written.");
 
     bool pending = app.watch.pending();
     if (!pending) {
@@ -1119,24 +1123,114 @@ static void drawFindWrites(App& app) {
     ImGui::Separator();
     auto hits = app.watch.hits();
     ImGui::Text("Instructions seen: %zu", hits.size());
-    ImGui::BeginChild("hits", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("fw", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-        ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 160);
-        ImGui::TableSetupColumn("Module+Offset");
-        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 55);
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 260);
+    const auto xmm_low = [](const CONTEXT& c, int index) -> uint64_t {
+        switch (index) {
+            case 0: return static_cast<uint64_t>(c.Xmm0.Low);
+            case 1: return static_cast<uint64_t>(c.Xmm1.Low);
+            case 2: return static_cast<uint64_t>(c.Xmm2.Low);
+            case 3: return static_cast<uint64_t>(c.Xmm3.Low);
+            default: return 0;
+        }
+    };
+    ImGui::BeginChild("hits", ImVec2(0, 0), true, ImGuiWindowFlags_HorizontalScrollbar);
+    const float moduleOffsetWidth =
+        (std::max)(190.0f, ImGui::CalcTextSize("module.exe+00000000").x + 20.0f);
+    if (ImGui::BeginTable("fw", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                      ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Module+Offset", ImGuiTableColumnFlags_WidthFixed, moduleOffsetWidth);
+        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 45);
+        ImGui::TableSetupColumn("RCX / RDX", ImGuiTableColumnFlags_WidthFixed, 180);
+        ImGui::TableSetupColumn("R8 / R9", ImGuiTableColumnFlags_WidthFixed, 180);
+        ImGui::TableSetupColumn("XMM0-3 (low64)", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("Stack (RSP..)", ImGuiTableColumnFlags_WidthFixed, 210);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 250);
         ImGui::TableHeadersRow();
         for (size_t i = 0; i < hits.size(); ++i) {
             ImGui::TableNextRow();
             ImGui::PushID((int)(6000 + i));
             ImGui::TableSetColumnIndex(0);
-            ImGui::Text("%016llX", (unsigned long long)hits[i].rip);
+            char ripText[24];
+            std::snprintf(ripText, sizeof(ripText), "%016llX", (unsigned long long)hits[i].rip);
+            if (ImGui::Selectable(ripText, app.watchSelected == (int)i,
+                                  ImGuiSelectableFlags_SpanAllColumns))
+                app.watchSelected = (int)i;
+            if (ImGui::BeginPopupContextItem("hitctx")) {
+                ImGui::TextUnformatted("Inspect a register + offset");
+                ImGui::SetNextItemWidth(90);
+                ImGui::InputText("hex offset", app.watchInspectOff, sizeof(app.watchInspectOff));
+                uint64_t offset = 0;
+                const bool offsetOk = hx::parse_uint64(app.watchInspectOff, 16, offset);
+                if (!offsetOk)
+                    ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "invalid hex offset (using 0)");
+                const struct { const char* name; uint64_t value; } regs[] = {
+                    {"rcx", (uint64_t)hits[i].context.Rcx},
+                    {"rdx", (uint64_t)hits[i].context.Rdx},
+                    {"r8",  (uint64_t)hits[i].context.R8},
+                    {"r9",  (uint64_t)hits[i].context.R9},
+                    {"rsp", (uint64_t)hits[i].context.Rsp},
+                };
+                for (const auto& reg : regs) {
+                    const bool representable = !offset || reg.value <= UINTPTR_MAX - offset;
+                    const uintptr_t address = representable ? (uintptr_t)(reg.value + offset) : 0;
+                    char label[64];
+                    std::snprintf(label, sizeof(label), "Hex [%s+%s]", reg.name, app.watchInspectOff);
+                    if (ImGui::MenuItem(label, nullptr, false, representable && address)) {
+                        std::snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX",
+                                      (unsigned long long)address);
+                        app.pendingTab = "Hex";
+                    }
+                    std::snprintf(label, sizeof(label), "Struct [%s+%s]", reg.name, app.watchInspectOff);
+                    if (ImGui::MenuItem(label, nullptr, false, representable && address)) {
+                        std::snprintf(app.structAddr, sizeof(app.structAddr), "%llX",
+                                      (unsigned long long)address);
+                        struct_analyze(app, address);
+                        app.pendingTab = "Struct";
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Disasm writer")) {
+                    uintptr_t wstart = hits[i].rip;
+                    int wlen = 0;
+                    if (!writer_start(app, hits[i].rip, &wstart, &wlen)) wstart = hits[i].rip;
+                    std::snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX",
+                                  (unsigned long long)wstart);
+                    app.pendingTab = "Disasm";
+                }
+                ImGui::EndPopup();
+            }
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(addr_to_module(app, hits[i].rip).c_str());
             ImGui::TableSetColumnIndex(2);
             ImGui::Text("%llu", (unsigned long long)hits[i].count);
             ImGui::TableSetColumnIndex(3);
-            if (ImGui::SmallButton("Disasm")) {
+            ImGui::Text("%016llX\n%016llX", (unsigned long long)hits[i].context.Rcx,
+                        (unsigned long long)hits[i].context.Rdx);
+            ImGui::TableSetColumnIndex(4);
+            ImGui::Text("%016llX\n%016llX", (unsigned long long)hits[i].context.R8,
+                        (unsigned long long)hits[i].context.R9);
+            ImGui::TableSetColumnIndex(5);
+            ImGui::Text("%016llX %016llX\n%016llX %016llX",
+                        (unsigned long long)xmm_low(hits[i].context, 0),
+                        (unsigned long long)xmm_low(hits[i].context, 1),
+                        (unsigned long long)xmm_low(hits[i].context, 2),
+                        (unsigned long long)xmm_low(hits[i].context, 3));
+            ImGui::TableSetColumnIndex(6);
+            if (hits[i].stackWords) {
+                ImGui::Text("rsp %016llX", (unsigned long long)hits[i].context.Rsp);
+                ImGui::Text("[+0] %016llX [+8] %016llX",
+                            (unsigned long long)hits[i].stack[0],
+                            (unsigned long long)hits[i].stack[1]);
+                ImGui::Text("[+16] %016llX [+24] %016llX",
+                            (unsigned long long)hits[i].stack[2],
+                            (unsigned long long)hits[i].stack[3]);
+            } else {
+                ImGui::TextDisabled("rsp %016llX (no stack snapshot)",
+                                    (unsigned long long)hits[i].context.Rsp);
+            }
+            ImGui::TableSetColumnIndex(7);
+            if (ImGui::Button("Disasm", ImVec2(84, 0))) {
                 // Point at the START of the writing instruction, not an arbitrary
                 // few bytes before the trap RIP (that used to land mid-instruction,
                 // so the Disasm tab opened 3-4 bytes past the hit).
@@ -1147,7 +1241,7 @@ static void drawFindWrites(App& app) {
                 app.pendingTab = "Disasm";
             }
             ImGui::SameLine();
-            if (ImGui::SmallButton("Make AOB")) {
+            if (ImGui::Button("Make AOB", ImVec2(84, 0))) {
                 int wlen = 0;
                 std::string aob = make_aob_from_rip(app, hits[i].rip, &wlen);
                 if (!aob.empty()) {
@@ -1168,8 +1262,7 @@ static void drawFindWrites(App& app) {
                     app.toast("could not rebuild the instruction");
                 }
             }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Make Sig")) {
+            if (ImGui::Button("Make Sig", ImVec2(84, 0))) {
                 int wlen = 0;
                 size_t matches = 0, fixed = 0;
                 hx::SignatureConfidence conf = hx::SignatureConfidence::Unusable;
@@ -1191,7 +1284,7 @@ static void drawFindWrites(App& app) {
                 }
             }
             ImGui::SameLine();
-            if (ImGui::SmallButton("+NOP cheat")) {
+            if (ImGui::Button("+NOP cheat", ImVec2(108, 0))) {
                 int wlen = 0;
                 std::string aob = make_aob_from_rip(app, hits[i].rip, &wlen);
                 if (!aob.empty()) {
@@ -1239,7 +1332,8 @@ static void load_settings(App& app) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-        if (k == "accent") app.accent = atoi(v.c_str());
+        if (k == "theme") app.theme = hx::theme_from_slug(v);
+        else if (k == "accent") app.accent = atoi(v.c_str());   // legacy, ignored
         else if (k == "writableOnly") app.writableOnly = atoi(v.c_str()) != 0;
         else if (k == "luaRunOnConnect") app.luaRunOnConnect = atoi(v.c_str()) != 0;
         else if (k == "expertMode") app.expertMode = atoi(v.c_str()) != 0;
@@ -1292,6 +1386,7 @@ static void drawUI(App& app) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(1280, 720), ImVec2(FLT_MAX, FLT_MAX));
     // The window itself never scrolls: the header and tab bar stay pinned, and
     // each tab page scrolls inside its own child. Previously the whole window
     // scrolled, so scrolling pushed the tab bar off-screen.
@@ -1416,7 +1511,7 @@ static void drawUI(App& app) {
         // a long page never clips the controls at the top.
         auto page = [&](const char* name, ImGuiTabItemFlags flags, void (*draw)(App&)) {
             if (ImGui::BeginTabItem(name, nullptr, flags)) {
-                ImGui::BeginChild(name, ImVec2(0, 0), false);
+                ImGui::BeginChild(name, ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
                 draw(app);
                 ImGui::EndChild();
                 ImGui::EndTabItem();
@@ -1435,7 +1530,7 @@ static void drawUI(App& app) {
         page("Disasm", tabFlags("Disasm"), draw_disasm_tab);
         page("Auto Asm", tabFlags("Auto Asm"), draw_autoasm_tab);
         page("Hex", tabFlags("Hex"), draw_hex_tab);
-        page("Struct", 0, draw_struct_tab);
+        page("Struct", tabFlags("Struct"), draw_struct_tab);
         page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, draw_modules_tab);
         page("Runtime", 0, draw_runtime_tab);
@@ -3099,11 +3194,39 @@ static int run_selftest() {
     return fails + (reportFailed ? 1 : 0);
 }
 
+// The headless suite walks deep fixture call chains (backend admission, native
+// debugger cycles, trainer lifetime). Release frames fit the default 1 MiB
+// stack, but Debug frames do not: the suite died with an access violation in
+// ntdll at the same point every run. Give the suite its own thread with a
+// generous stack so the same code is exercised in both configurations.
+namespace {
+constexpr SIZE_T kSelftestStack = 32u * 1024u * 1024u;
+
+struct SelftestRun {
+    int result = 1;
+};
+
+DWORD WINAPI selftest_thread(void* param) {
+    auto* run = static_cast<SelftestRun*>(param);
+    run->result = run_selftest();
+    return 0;
+}
+
+int run_selftest_big_stack() {
+    SelftestRun run;
+    HANDLE thread = CreateThread(nullptr, kSelftestStack, selftest_thread, &run, 0, nullptr);
+    if (!thread) return 1;
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return run.result;
+}
+} // namespace
+
 // ── entry point ──────────────────────────────────────────────────────────────
 int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     install_logging();
 
-    if (wcsstr(GetCommandLineW(), L"--selftest")) return run_selftest();
+    if (wcsstr(GetCommandLineW(), L"--selftest")) return run_selftest_big_stack();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -3132,13 +3255,14 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     StyleHexforge();
+    hx::load_ui_fonts();
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
 
     App app;
     g_app = &app;
     load_settings(app);
-    StyleHexforge(app.accent);
+    hx::apply_theme(app.theme);
     hx::enable_debug_privilege();
     app.refreshProcs();
     app.addlog("Hexforge ready. Rights: " + std::string(hx::is_elevated() ? "elevated" : "standard"));

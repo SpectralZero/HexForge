@@ -1,6 +1,6 @@
 // backend.hpp — Hexforge native tool: external process memory + injection.
 //
-// Cheat-Engine model: operate on a target via OpenProcess + ReadProcessMemory /
+// Target model: operate on a target via OpenProcess + ReadProcessMemory /
 // WriteProcessMemory / VirtualQueryEx (no injection needed to view/scan/edit
 // memory). Injection (CreateRemoteThread + LoadLibraryW) is used only to load
 // umf_runtime.dll for the advanced in-target engine features.

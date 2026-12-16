@@ -1,4 +1,4 @@
-// CT (.CT / Cheat Engine table) import: parses the values it can represent
+// CT (.CT table) import: parses the values it can represent
 // faithfully and reports the rest.
 #include "test_trainer.hpp"
 #include "../tool/ct_import.hpp"

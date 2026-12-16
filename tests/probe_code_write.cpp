@@ -179,13 +179,61 @@ int main() {
         }
     }
 
+    // B1: a multi-instruction, flag-writing cave published through Auto Asm
+    // under the Expert acknowledgement. The child counts a return of 2 as a
+    // legitimate modified call, so this proves live execution and exact undo.
+    bool expertCavePass = false;
+    {
+        char script[512];
+        std::snprintf(script, sizeof(script),
+            "[ENABLE]\nalloc(newmem,32,0x%llX)\nnewmem:\nmov eax, 1\nadd eax, 1\n"
+            "jmp returnhere\n0x%llX:\njmp newmem\nreturnhere:\n[DISABLE]\n",
+            (unsigned long long)site, (unsigned long long)site);
+
+        hx::ActiveScript refused;
+        hx::AsmResult refusedResult;
+        const bool refusedOk = hx::asm_enable(target, script, "expert cave refused", refused,
+                                              refusedResult, /*dry=*/true);
+        std::printf("expert cave gate : %s%s\n",
+                    refusedOk ? "UNEXPECTEDLY ACCEPTED" : "refused",
+                    refusedResult.error.empty() ? "" : (": " + refusedResult.error).c_str());
+
+        hx::ActiveScript active;
+        hx::AsmResult result;
+        const bool enabled = hx::asm_enable(target, script, "expert cave", active, result,
+                                            /*dry=*/false, nullptr, nullptr, nullptr, /*expert=*/true);
+        std::printf("expert cave apply: %s%s\n", enabled ? "OK" : "REFUSED",
+                    enabled ? "" : (": " + result.error).c_str());
+        if (enabled) {
+            const int64_t mod0 = child.shared->modifiedCalls;
+            const int64_t bad0e = child.shared->badResults;
+            Sleep(50);
+            const int64_t liveModified = child.shared->modifiedCalls - mod0;
+            const int64_t badE = child.shared->badResults - bad0e;
+            uint8_t e[6]{}; target.read(site, e, 6);
+            std::printf("  entry          : %02X %02X %02X %02X %02X %02X (E9)\n",
+                        e[0],e[1],e[2],e[3],e[4],e[5]);
+            std::printf("  live returns=2 : %lld in 50ms (must be > 0)\n", (long long)liveModified);
+            std::printf("  bad during     : %lld (must be 0)\n", (long long)badE);
+            std::string derr;
+            const bool undone = hx::asm_disable(target, active, &derr);
+            uint8_t r[6]{}; target.read(site, r, 6);
+            const bool restored = r[0]==0xB8 && r[1]==0x01 && r[5]==0xC3;
+            std::printf("  disable        : %s %s\n", undone ? "OK" : "FAILED", derr.c_str());
+            std::printf("  restored       : %s\n", restored ? "yes" : "NO");
+            expertCavePass = !refusedOk && refusedResult.error.find("changes CPU flags") != std::string::npos &&
+                             e[0] == 0xE9 && liveModified > 0 && badE == 0 && undone && restored;
+        }
+    }
+
     const int64_t badEnd = child.shared->badResults - bad0;
 
     target.detach(&error);
     child.stop();
 
     const bool pass = okCycles > 0 && bad == 0 && badEnd == 0 &&
-                      after[0]==0xB8 && after[1]==0x01 && after[5]==0xC3 && detourPass;
+                      after[0]==0xB8 && after[1]==0x01 && after[5]==0xC3 && detourPass &&
+                      expertCavePass;
     std::printf("\ncode-write verdict: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

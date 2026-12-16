@@ -32,7 +32,8 @@ bool             checked_span(uintptr_t base, size_t offset, size_t extent, uint
 bool             parse_hex_uint(std::string_view text, uint64_t& out);
 std::string      json_escape(const std::string& in);
 std::string      read_whole_file(const std::wstring& path);
-std::string      pick_file(bool save, const wchar_t* filter, const wchar_t* defExt);
+std::string      pick_file(bool save, const wchar_t* filter, const wchar_t* defExt,
+                           const wchar_t* initialName = nullptr);
 
 // ── cheat application (defined in app.cpp) ───────────────────────────────────
 void apply_freeze(App& app, hx::Cheat& c);
@@ -93,8 +94,8 @@ bool         write_scalar_batch(const hx::Target& target, const std::vector<uint
 void         add_cheat_from(App& app, uintptr_t addr, int type);
 
 // ── theme / patch / disasm / xref / settings ─────────────────────────────────
-ImVec4       accent_color(int a);
-void         StyleHexforge(int accentIdx = 0);
+ImVec4       accent_color(int a);   // legacy index; the brand violet is fixed
+void         StyleHexforge(hx::ThemeId theme = hx::ThemeId::Dracula);
 std::vector<hx::ActiveScript> code_patch_owners(const App& app);
 void         disassemble_at(App& app, uintptr_t a);
 hx::XrefBuildStamp module_stamp(const hx::Target& target, const hx::ModuleEntry& m);

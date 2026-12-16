@@ -107,6 +107,7 @@ static void* scan_module(const UmfAobPattern* pat, HMODULE mod, bool first_only,
         if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0) break;
 
         uint8_t* region_end = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
+        if (region_end <= p) break;   /* guarantee forward progress */
         uint8_t* scan_end = region_end < mod_end ? region_end : mod_end;
 
         DWORD prot = mbi.Protect & 0xFF;

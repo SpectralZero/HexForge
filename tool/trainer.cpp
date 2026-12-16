@@ -430,6 +430,11 @@ std::string serialize_trainer(const TrainerDoc& doc) {
     if (!doc.author.empty())    o += "#AUTHOR=" + sanitize(doc.author) + "\n";
     if (!doc.version.empty())   o += "#VERSION=" + sanitize(doc.version) + "\n";
     if (!doc.imageName.empty()) o += "#IMAGE=" + sanitize(doc.imageName) + "\n";
+    // Always embed the palette so the exported runner matches the Studio. Older
+    // documents without this block fall back to Dracula when parsed.
+    o += "#THEME=";
+    o += theme_slug(doc.theme);
+    o += "\n";
     // Optional window layout. Omitting it when it is default keeps older files and
     // the common case unchanged. An empty item list means "document order", which
     // is also the default, so it is not a difference.
@@ -523,6 +528,9 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 if (dest) {
                     if (value.size() > kMaxTrainerMetadata || value.find('\r') != value.npos) return fail("invalid metadata");
                     dest->assign(value);
+                } else if (key == "THEME") {
+                    if (value.size() > 32 || value.find('\r') != value.npos) return fail("invalid theme");
+                    parsed.theme = theme_from_slug(value);
                 } else if (key == "LAYOUT") {
                     // version|cols|bw|bh|spacing|accenthex|cheat:order:hidden,...
                     std::string s(value);

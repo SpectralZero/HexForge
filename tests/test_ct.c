@@ -1,5 +1,5 @@
 /*
- * test_ct.c — §CT partial Cheat Engine table import tests.
+ * test_ct.c — §CT partial .CT table import tests.
  *
  * Parses a representative .CT snippet, checks records/addresses/AOB patterns,
  * and resolves an AOB scan against the module's own marker bytes.

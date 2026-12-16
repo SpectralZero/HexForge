@@ -517,6 +517,8 @@ typedef struct {
     long long lastArgs[4];   /* RCX, RDX, R8, R9 as spilled by the dispatch stub */
     long long lastXmm[4];    /* low 64 bits of XMM0..XMM3 at the call            */
     long long lastResult;    /* value the callback returned on the last call   */
+    bool     mutate;         /* detour may write the captured argument block   */
+    bool     canSkip;        /* skip-original is valid at this site            */
 } UmfLuaHookHit;
 
 /* Fills `out` for an active Lua hook slot. Returns false for an inactive slot.
@@ -705,7 +707,7 @@ UMF_API bool umf_xfg_copy_hash(void* target, void* hook, bool* out_did);
  * §AOB — Array-of-bytes (byte-pattern) scanning
  *
  * Finds code/data by byte signature instead of a fixed address, so mods
- * survive module rebuilds (the technique trainers and CE tables rely on).
+ * survive module rebuilds (the technique table-driven workflows rely on).
  * Pattern syntax: whitespace-separated tokens of 1–2 nibbles with '?'/'x'
  * wildcards. Examples:
  *     "48 8B ?? 89 05"   full-byte wildcard
@@ -727,7 +729,7 @@ UMF_API int   umf_aob_scan_all(const char* pattern, const char* module_name,
 /* ════════════════════════════════════════════════════════════════
  * §MEM — Capability-gated memory access + region enumeration
  *
- * The scanner, trainers, and CE-table importer build on this. Reads/writes
+ * The scanner, trainers, and table importer build on this. Reads/writes
  * are fault-guarded (an unmapped address returns false, never crashes) and
  * gated by the active mod's capabilities: when an owner is set with
  * umf_mem_set_owner(), reads require UMF_CAP_READ_MEM and writes require
@@ -758,7 +760,7 @@ UMF_API int  umf_mem_enum_regions(UmfMemRegion* out, int max);
 UMF_API bool umf_mem_query(const void* addr, UmfMemRegion* out);
 
 /* ════════════════════════════════════════════════════════════════
- * §SCAN — Value scanner (Cheat-Engine-style first/next scan)
+ * §SCAN — Value scanner (first/next value scan)
  *
  * Scan for a value across committed memory, then narrow the result set as
  * the value changes. No coding required: find health, freeze it, edit it.
@@ -841,11 +843,11 @@ UMF_API bool umf_scan_is_cancelled(UmfScanSession* s);
 UMF_API void umf_scan_free(UmfScanSession* s);
 
 /* ════════════════════════════════════════════════════════════════
- * §CT — Partial Cheat Engine .CT table import
+ * §CT — Partial external .CT table import
  *
  * Parses a .CT (XML) table into records: description, variable type,
  * address (with module+offset), and any aobscan/aobscanmodule patterns from
- * embedded AutoAssemblerScript blocks. This is a pragmatic subset — the CE
+ * embedded AutoAssemblerScript blocks. This is a pragmatic subset — the original format's
  * Auto-Assembler and Lua are NOT executed; records map onto the §AOB, §MEM,
  * and hook APIs instead.
  * ════════════════════════════════════════════════════════════════ */
@@ -1247,6 +1249,9 @@ UMF_API const char* umf_lua_last_error(void);
  * relay cell at code + UMF_LUA_RELAY_OFF (0x400) and fills it with the trampoline
  * before the target is patched. Exposed for the stub unit test. */
 UMF_API size_t umf_lua_write_stub(uint8_t* code, uint64_t tag, void* dispatch, int mode);
+/* Mutable variant: the dispatcher receives the wider argument block. `canSkip`
+ * emits the entry-only skip path. Exposed for the stub unit test. */
+UMF_API size_t umf_lua_write_stub_mutable(uint8_t* code, uint64_t tag, void* dispatch, int canSkip);
 
 /* Persistent sandbox for interactive eval (Runtime tab / IPC evalLua). Lazily
  * created and kept alive so hooks installed from a script keep working after
@@ -1281,6 +1286,12 @@ UMF_API void umf_lua_frame_tick(void);
 UMF_API void umf_lua_hook_detach_state(struct lua_State* L);
 /* Alias describing the same operation from the caller's point of view. */
 UMF_API void umf_lua_release_hooks(struct lua_State* L);
+/* Remove one hook by id. Returns true only after the target bytes are verified
+ * restored; false leaves an unpublished slot reserved for a late in-flight hit.
+ * The Lua binding `umf.unhook(id)` returns this boolean and never raises for an
+ * inactive or out-of-range id. Ids are slot-based and reused after a hook is
+ * released, so a script should clear its id variable after a true result. */
+UMF_API bool umf_lua_hook_unhook(int id);
 
 /* ════════════════════════════════════════════════════════════════
  * §LUARELOAD — Lua script hot-reload

@@ -1256,7 +1256,8 @@ void find_writes(NativeCase& owner, Report& report, const std::string& label) {
             valid = valid && hit.tid && hit.tid != owner.fixture->primaryTID && hit.tid != owner.held->tid && hit.rip &&
                 hit.context.Rip == hit.rip && hit.context.Rsp && hit.count && hit.context.Dr0 == watchedAddress &&
                 (hit.context.Dr6 & 1) && (hit.context.Dr7 & 1) &&
-                (hit.context.ContextFlags & (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS)) == (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS);
+                (hit.context.ContextFlags & (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS)) == (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS) &&
+                hit.stackWords == hx::DebugHit::kStackWords;
             repeated = repeated || hit.count >= 2;
         }
         report.require(valid && repeated && owner.fixture->alive(), pass + " captures genuine RIP/TID/full-context/count evidence, never the held worker: " +

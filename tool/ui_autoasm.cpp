@@ -2,6 +2,7 @@
 #include "app_patch.hpp"
 #include "app_state.hpp"
 #include "app_utils.hpp"
+#include "fonts.hpp"
 #include "ui_tabs.hpp"
 
 #include "imgui.h"
@@ -79,8 +80,17 @@ void draw_autoasm_tab(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Clear")) { app.aaCode[0] = 0; app.aaNotes.clear(); }
 
+    hx::push_code_font();
     ImGui::InputTextMultiline("##aacode", app.aaCode, sizeof(app.aaCode), ImVec2(-1, 270),
                               ImGuiInputTextFlags_AllowTabInput);
+    hx::pop_code_font();
+    ImGui::Checkbox("Expert: admit a decoded, stack-balanced cave body", &app.aaExpert);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Allows flag writes, calls and internal branches when the body\n"
+                          "still decodes fully, keeps RSP balanced and ends on the exact\n"
+                          "continuation. RIP-relative operands and unbalanced bodies stay refused.");
+    ImGui::SameLine();
+    ImGui::TextDisabled("default: the proven leaf body only");
 
     // Launch the script on a worker. A large module AOB scan runs here, not on the
     // UI thread, and can be cancelled. The UI polls and publishes when it finishes.
@@ -91,6 +101,7 @@ void draw_autoasm_tab(App& app) {
         std::vector<hx::ActiveScript> busy = code_patch_owners(app);
         std::string source(app.aaCode);
         std::string name(app.aaName);
+        const bool expert = app.aaExpert;
         app.aaActive.reserve(app.aaActive.size() + 1);
         app.aaErr = false;
         app.aaErrLine = 0;
@@ -104,14 +115,14 @@ void draw_autoasm_tab(App& app) {
             app.aaJobDry = dry;
         }
         app.aaRunning = true;
-        app.aaThread = std::thread([&app, dry, busy = std::move(busy), source = std::move(source),
+        app.aaThread = std::thread([&app, dry, expert, busy = std::move(busy), source = std::move(source),
                                     name = std::move(name)]() mutable {
             hx::ActiveScript act;
             hx::AsmResult res;
             bool ok = false;
             try {
                 ok = hx::asm_enable(app.target, source, name, act, res, dry, &busy,
-                                    &app.aaCancel, &app.aaProgress);
+                                    &app.aaCancel, &app.aaProgress, expert);
             } catch (const std::bad_alloc&) {
                 res.error = "not enough memory to prepare this script";
             } catch (...) {
@@ -173,10 +184,10 @@ void draw_autoasm_tab(App& app) {
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) app.aaCancel = true;
     }
-    ImGui::SameLine();
+    ImGui::Spacing();
     // The pipeline's last step: a cave script becomes a real trainer cheat, so
     // it can be hotkeyed, saved to .hexforge, and shipped in an exported .exe.
-    if (ImGui::Button("Add to Trainer")) {
+    if (ImGui::Button("Add to Trainer", ImVec2(132, 0))) {
         hx::Cheat c;
         std::string_view source, name;
         if (!ui_buffer_text(app.aaCode, sizeof(app.aaCode), source) ||
@@ -199,16 +210,15 @@ void draw_autoasm_tab(App& app) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Turns this script into a trainer cheat (hotkey + Export Trainer).\n"
                           "It re-applies itself every session, so it survives target restarts.");
-    ImGui::SameLine();
-    ImGui::TextDisabled("Check validates caves/labels/encodings without touching the target.");
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Check validates caves/labels/encodings without touching the target.");
+    ImGui::PopStyleColor();
 
     if (!app.aaStatus.empty()) {
-        ImGui::TextColored(app.aaErr ? ImVec4(1.0f, 0.42f, 0.42f, 1) : ImVec4(0.35f, 0.9f, 0.55f, 1),
-                           "%s", app.aaStatus.c_str());
-        if (app.aaErr && app.aaErrLine > 0) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(line %d)", app.aaErrLine);
-        }
+        ImGui::PushStyleColor(ImGuiCol_Text, app.aaErr ? ImVec4(1.0f, 0.42f, 0.42f, 1) : ImVec4(0.35f, 0.9f, 0.55f, 1));
+        ImGui::TextWrapped("%s", app.aaStatus.c_str());
+        ImGui::PopStyleColor();
+        if (app.aaErr && app.aaErrLine > 0) ImGui::TextDisabled("(line %d)", app.aaErrLine);
     }
 
     if (!app.aaNotes.empty()) {
@@ -325,6 +335,6 @@ void draw_autoasm_tab(App& app) {
     }
 
     if (!app.aaActive.empty())
-        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the target (like Cheat Engine). "
+        ImGui::TextDisabled("Note: closing Hexforge leaves active patches in the target (by design). "
                             "Disable them first to restore the original code.");
 }

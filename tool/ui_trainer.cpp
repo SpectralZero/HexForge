@@ -10,14 +10,48 @@
 
 #include "imgui.h"
 
+#include <windows.h>
+#include <shellapi.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cwctype>
+#include <iterator>
 #include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+// Resolve a user-typed trainer path: an absolute path (drive letter or UNC) is
+// honored as typed; a bare name is resolved next to the tool. `full` always
+// receives the canonical absolute path for logs, the status line and Reveal.
+static std::wstring resolve_trainer_path(const std::string& file, std::wstring& full) {
+    const std::wstring raw = widen(file);
+    const bool absolute = (raw.size() >= 3 && raw[1] == L':' && (raw[2] == L'\\' || raw[2] == L'/')) ||
+                          (!raw.empty() && (raw[0] == L'\\' || raw[0] == L'/'));
+    const std::wstring candidate = absolute ? raw : exe_dir() + raw;
+    wchar_t buffer[1024]{};
+    const DWORD n = GetFullPathNameW(candidate.c_str(), (DWORD)std::size(buffer), buffer, nullptr);
+    full = (n && n < std::size(buffer)) ? std::wstring(buffer, n) : candidate;
+    return candidate;
+}
+
+// One place for trainer-action feedback: persistent status line + toast + log,
+// because a Log-only confirmation is invisible while the Log tab is closed.
+static void trainer_feedback(App& app, std::string text, bool error) {
+    app.trainerStatus = std::move(text);
+    app.trainerStatusError = error;
+    app.addlog(app.trainerStatus);
+    app.toast(app.trainerStatus);
+}
+
+static void reveal_path(const std::wstring& path) {
+    if (path.empty()) return;
+    const std::wstring args = L"/select,\"" + path + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
 
 using hx::Cheat;
 static int hk_index(int vk) { return hx::hk_key_index(hx::hk_vk_of(vk)); }
@@ -50,6 +84,7 @@ bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error) {
         // invalid layout is saved as default rather than baked broken into an .exe.
         if (hx::validate_layout(app.layout, app.cheats.size()).ok) staged.layout = app.layout;
         else staged.layout = hx::default_layout(app.cheats.size());
+        staged.theme = app.theme;
         out = std::move(staged);
         return true;
     } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare the trainer document"); }
@@ -60,17 +95,26 @@ void save_trainer(App& app) {
     hx::TrainerDoc doc;
     std::string error;
     if (!ui_buffer_text(app.trainerFile, sizeof(app.trainerFile), file) || file.empty()) {
-        app.addlog("trainer save failed: missing or unterminated filename");
+        trainer_feedback(app, "trainer save failed: missing or unterminated filename", true);
         return;
     }
-    if (!trainer_doc(app, doc, &error)) { app.addlog("trainer save failed: " + error); return; }
+    if (!trainer_doc(app, doc, &error)) {
+        trainer_feedback(app, "trainer save failed: " + error, true);
+        return;
+    }
     std::string text = hx::serialize_trainer(doc);
-    if (text.empty()) { app.addlog("trainer save failed: invalid document or exceeded trainer budgets"); return; }
-    if (!hx::save_file(exe_dir() + widen(std::string(file)), text, &error)) {
-        app.addlog("trainer save failed: " + error);
+    if (text.empty()) {
+        trainer_feedback(app, "trainer save failed: invalid document or exceeded trainer budgets", true);
         return;
     }
-    app.addlog("saved " + std::string(file) + " (" + std::to_string(app.cheats.size()) + " cheats)");
+    std::wstring full;
+    const std::wstring path = resolve_trainer_path(std::string(file), full);
+    if (!hx::save_file(path, text, &error)) {
+        trainer_feedback(app, "trainer save failed: " + error + " (" + w2u(full) + ")", true);
+        return;
+    }
+    app.trainerLastPath = full;
+    trainer_feedback(app, "saved " + w2u(full) + " (" + std::to_string(app.cheats.size()) + " cheats)", false);
 }
 
 static bool publish_trainer_doc(App& app, hx::TrainerDoc&& doc, std::string* error = nullptr) {
@@ -116,37 +160,40 @@ bool load_trainer_text(App& app, const std::string& text, std::string* error) {
 static void load_trainer(App& app) {
     std::string_view file;
     if (!ui_buffer_text(app.trainerFile, sizeof(app.trainerFile), file) || file.empty()) {
-        app.addlog("trainer load failed: missing or unterminated filename");
+        trainer_feedback(app, "trainer load failed: missing or unterminated filename", true);
         return;
     }
+    std::wstring full;
+    const std::wstring path = resolve_trainer_path(std::string(file), full);
     std::string text, error;
-    if (!hx::read_file(exe_dir() + widen(std::string(file)), hx::kMaxTrainerText, text, &error)) {
-        app.addlog("trainer load failed: " + error);
+    if (!hx::read_file(path, hx::kMaxTrainerText, text, &error)) {
+        trainer_feedback(app, "trainer load failed: " + error + " (" + w2u(full) + ")", true);
         return;
     }
+    app.trainerLastPath = full;
     if (load_trainer_text(app, text))
-        app.addlog("loaded " + std::string(file) + " (" + std::to_string(app.cheats.size()) + " cheats)");
+        trainer_feedback(app, "loaded " + w2u(full) + " (" + std::to_string(app.cheats.size()) + " cheats)", false);
+    else
+        trainer_feedback(app, "trainer load failed: " + w2u(full) + " (see log for the reason)", true);
 }
 
 // The shared exporter prepares runner + overlay and publishes one atomic file.
-static void export_trainer(App& app) {
-    if (app.cheats.empty()) { app.exportStatus = "add at least one cheat first"; return; }
+// `chosen` is the Export As... path; null means the fast path next to the tool.
+static void export_trainer(App& app, const std::wstring* chosen = nullptr) {
+    if (app.cheats.empty()) { trainer_feedback(app, "export failed: add at least one cheat first", true); return; }
     hx::TrainerDoc d;
     std::string error;
     if (!trainer_doc(app, d, &error)) {
-        app.exportStatus = "trainer export failed: " + error;
-        app.addlog(app.exportStatus);
+        trainer_feedback(app, "trainer export failed: " + error, true);
         return;
     }
     if (d.target.empty()) {
-        app.exportStatus = "attach to the target first so the trainer knows which process to find";
-        app.addlog(app.exportStatus);
+        trainer_feedback(app, "attach to the target first so the trainer knows which process to find", true);
         return;
     }
     std::wstring base = exe_dir() + L"hexforge_trainer.exe";
     if (GetFileAttributesW(base.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        app.exportStatus = "hexforge_trainer.exe not found next to the tool (rebuild to generate it)";
-        app.addlog(app.exportStatus);
+        trainer_feedback(app, "export failed: hexforge_trainer.exe not found next to the tool (rebuild to generate it)", true);
         return;
     }
     // Output filename from the title, stripped to filesystem-safe characters.
@@ -154,20 +201,18 @@ static void export_trainer(App& app) {
     for (char c : d.title)
         safe += (isalnum((unsigned char)c) || c == ' ' || c == '-' || c == '_') ? c : '_';
     if (safe.empty()) safe = "Hexforge Trainer";
-    std::wstring outPath = exe_dir() + widen(safe) + L".exe";
+    std::wstring outPath = chosen && !chosen->empty() ? *chosen : exe_dir() + widen(safe) + L".exe";
 
     // Embed an optional cover image (read the raw PNG/JPG bytes).
     std::string_view imagePath;
     if (!ui_buffer_text(app.trainerImage, sizeof(app.trainerImage), imagePath)) {
-        app.exportStatus = "trainer export failed: unterminated cover image path";
-        app.addlog(app.exportStatus);
+        trainer_feedback(app, "trainer export failed: unterminated cover image path", true);
         return;
     }
     if (!imagePath.empty()) {
         std::string bytes;
         if (!hx::read_file(widen(std::string(imagePath)), hx::kMaxTrainerImage, bytes, &error) || bytes.empty()) {
-            app.exportStatus = "image read failed: " + (error.empty() ? "empty image file" : error);
-            app.addlog(app.exportStatus);
+            trainer_feedback(app, "image read failed: " + (error.empty() ? "empty image file" : error), true);
             return;
         }
         try {
@@ -175,32 +220,32 @@ static void export_trainer(App& app) {
             size_t slash = imagePath.find_last_of("\\/");
             d.imageName.assign(slash == std::string_view::npos ? imagePath : imagePath.substr(slash + 1));
         } catch (const std::bad_alloc&) {
-            app.exportStatus = "trainer export failed: not enough memory to prepare the cover image";
-            app.addlog(app.exportStatus);
+            trainer_feedback(app, "trainer export failed: not enough memory to prepare the cover image", true);
             return;
         }
     }
 
     if (!hx::export_trainer(outPath, base, d, &error)) {
-        app.exportStatus = "trainer export failed: " + error;
-        app.addlog(app.exportStatus);
+        trainer_feedback(app, "trainer export failed: " + error + " (" + w2u(outPath) + ")", true);
         return;
     }
-    app.exportStatus = "exported " + safe + ".exe  (targets " + d.target + ", " +
+    app.trainerLastPath = outPath;
+    app.exportStatus = "exported " + w2u(outPath) + "  (targets " + d.target + ", " +
                        std::to_string(d.cheats.size()) + " cheats" +
-                       (d.image.empty() ? "" : ", +image") + ") next to the tool";
-    app.addlog(app.exportStatus);
+                       (d.image.empty() ? "" : ", +image") + ", theme " +
+                       hx::theme_of(d.theme).name + ")";
+    trainer_feedback(app, app.exportStatus, false);
 }
 
 // ── Trainer Wizard: a guided front-end over the scanner ──────────────────────
 
 
-// Import value cheats from a Cheat Engine .CT table. Fixed-address entries become
+// Import value cheats from an external .CT table. Fixed-address entries become
 // absolute value cheats; module-relative entries are resolved against the attached
 // modules' current base when possible. Pointer chains and scripts are reported,
 // never silently converted, because they need the user's own verification.
 static void import_ct_table(App& app) {
-    const std::string path = pick_file(false, L"Cheat Engine table (*.CT)\0*.CT\0All files\0*.*\0", L"CT");
+    const std::string path = pick_file(false, L"Table file (*.CT)\0*.CT\0All files\0*.*\0", L"CT");
     if (path.empty()) return;
     std::string bytes;
     std::string error;
@@ -428,12 +473,14 @@ void draw_trainer_tab(App& app) {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(170);
     ImGui::InputText("file", app.trainerFile, sizeof(app.trainerFile));
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Bare names save next to this tool; a full path (C:\\folder\\cheats.hexforge)\nsaves there. The resolved absolute path is logged and shown below.");
     ImGui::SameLine(); if (ImGui::Button("Save")) save_trainer(app);
     ImGui::SameLine(); if (ImGui::Button("Load")) load_trainer(app);
     ImGui::SameLine();
     if (ImGui::Button("Import .CT")) import_ct_table(app);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Import value cheats from a Cheat Engine .CT table.\n"
+        ImGui::SetTooltip("Import value cheats from an external .CT table.\n"
                           "Fixed-address and module-relative entries are added;\n"
                           "pointer chains and scripts are reported, not converted.");
     draw_ct_tree(app);
@@ -495,10 +542,29 @@ void draw_trainer_tab(App& app) {
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.27f, 0.70f, 0.42f, 1.0f));
     if (ImGui::Button("Export Trainer (.exe)")) export_trainer(app);
     ImGui::PopStyleColor(2);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Fast path: writes the trainer next to this tool.\nThe full path is shown in the status line below.");
+    ImGui::SameLine();
+    if (ImGui::Button("Export As...")) {
+        std::string defaultName;
+        for (const char* p = app.trainerTitle; *p; ++p)
+            defaultName += (isalnum((unsigned char)*p) || *p == ' ' || *p == '-' || *p == '_') ? *p : '_';
+        if (defaultName.empty()) defaultName = "Hexforge Trainer";
+        defaultName += ".exe";
+        const std::string picked = pick_file(true, L"Trainer executable (*.exe)\0*.exe\0All files\0*.*\0",
+                                             L"exe", widen(defaultName).c_str());
+        if (!picked.empty()) {
+            const std::wstring chosen = widen(picked);
+            export_trainer(app, &chosen);
+        }
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Choose the folder and file name for the exported trainer.");
     ImGui::SameLine();
     const char* tgt = !app.attachedName.empty() ? app.attachedName.c_str()
                       : (app.selectedName.empty() ? "(attach a target)" : app.selectedName.c_str());
     ImGui::TextDisabled("target: %s", tgt);
+    ImGui::TextDisabled("Theme: %s (change it in Settings before exporting)", hx::theme_of(app.theme).name);
 
     // Branding that gets baked into the exported trainer.
     ImGui::SetNextItemWidth(150); ImGui::InputTextWithHint("##gh", "GitHub URL", app.trainerGithub, sizeof(app.trainerGithub));
@@ -544,27 +610,30 @@ void draw_trainer_tab(App& app) {
             app.layout.items = std::move(fresh.items);
             app.layoutDirty = true;
         }
-        for (size_t i = 0; i < app.cheats.size(); ++i) {
-            auto& item = app.layout.items[i];
-            ImGui::PushID((int)i);
-            ImGui::Text("%2zu", i);
+        // Rows are drawn in layout order (hidden included), so up/down moves the
+        // row the user sees instead of silently editing an order field. The move
+        // itself is applied once after the loop: it rewrites the item vector, so
+        // applying it mid-iteration would invalidate the row references.
+        int moveRow = -1, moveDelta = 0;
+        const auto rows = hx::layout_sorted_items(app.layout);
+        for (size_t row = 0; row < rows.size(); ++row) {
+            hx::TrainerLayout::Item& item = app.layout.items[rows[row]];
+            const size_t cheat = item.cheat;
+            ImGui::PushID((int)cheat);
+            ImGui::Text("%2zu", row);
             ImGui::SameLine();
             bool hidden = item.hidden;
             if (ImGui::Checkbox("hidden", &hidden)) { item.hidden = hidden; app.layoutDirty = true; }
             ImGui::SameLine();
-            if (ImGui::SmallButton("up") && i > 0) {
-                std::swap(app.layout.items[i].order, app.layout.items[i - 1].order);
-                app.layoutDirty = true;
-            }
+            if (ImGui::SmallButton("up")) { moveRow = (int)row; moveDelta = -1; }
             ImGui::SameLine();
-            if (ImGui::SmallButton("down") && i + 1 < app.layout.items.size()) {
-                std::swap(app.layout.items[i].order, app.layout.items[i + 1].order);
-                app.layoutDirty = true;
-            }
+            if (ImGui::SmallButton("down")) { moveRow = (int)row; moveDelta = 1; }
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", app.cheats[i].label);
+            ImGui::TextDisabled("%s", cheat < app.cheats.size() ? app.cheats[cheat].label : "(removed)");
             ImGui::PopID();
         }
+        if (moveRow >= 0 && hx::move_layout_item(app.layout, (size_t)moveRow, moveDelta))
+            app.layoutDirty = true;
         auto check = hx::validate_layout(app.layout, app.cheats.size());
         if (!check.ok)
             ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "layout invalid: %s", check.error.c_str());
@@ -582,8 +651,22 @@ void draw_trainer_tab(App& app) {
         ImGui::TextDisabled("image: none");
     }
 
-    if (!app.exportStatus.empty())
-        ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", app.exportStatus.c_str());
+    // Persistent action feedback: the Log tab is usually closed, so the last
+    // Save/Load/Export (and its absolute path) stays visible here.
+    ImGui::Separator();
+    if (app.trainerStatus.empty()) {
+        ImGui::TextDisabled("Last: no trainer action yet.");
+    } else {
+        ImGui::TextColored(app.trainerStatusError ? ImVec4(1.0f, 0.45f, 0.45f, 1.0f)
+                                                  : ImVec4(0.24f, 0.86f, 0.52f, 1.0f),
+                           "Last: %s", app.trainerStatus.c_str());
+    }
+    if (!app.trainerLastPath.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reveal in Explorer")) reveal_path(app.trainerLastPath);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", w2u(app.trainerLastPath).c_str());
+    }
     ImGui::TextDisabled("To change an amount (e.g. ammo), just edit its Value box and click Set - keep the same cheat, no need to add a new one. "
                         "Mode Toggle = Freeze/hotkey locks the value on/off (god mode, infinite ammo). Mode Set once = hotkey writes it one time. "
                         "Per-row [i] adds a note (e.g. in-game caps). GitHub/Discord/image are baked into the exported .exe.");

@@ -1,0 +1,749 @@
+# Architecture Decision Log
+
+This file is the project's decision memory. It records **why** the code is shaped
+the way it is, so a future session can change it deliberately instead of
+rediscovering the constraints.
+
+## Rules
+
+- One entry per architectural decision. A small bug fix does not need one.
+- Newest entries go at the top of the index; append the entry body below.
+- Every entry uses the same five fields: **Date**, **Status**, **Context**,
+  **Decision**, **Consequences**, **Alternatives**.
+- Changing a decision requires a new entry that supersedes the old one. Do not
+  rewrite history; mark the old entry `Superseded by ADR-NNN`.
+- If code and this log disagree, the code is the current truth and the log is a
+  bug: fix both in the same change.
+
+## Index
+
+| ID | Title | Status |
+|---|---|---|
+| [ADR-030](#adr-030) | One shared theme/font module serves the Studio and exported trainers | Accepted |
+| [ADR-029](#adr-029) | Expert cave admission tolerates a vendor-shaped PE section table | Accepted |
+| [ADR-028](#adr-028) | Entity offsets come from hit context and snapshot diff, not a stepper | Accepted (deferred) |
+| [ADR-027](#adr-027) | Exported trainers defer Lua; automated logic uses admitted code caves | Accepted |
+| [ADR-026](#adr-026) | Find Writes captures full hit context and a bounded stack window | Accepted |
+| [ADR-025](#adr-025) | Expert cave admission uses a decoded stack/flag effect model | Accepted |
+| [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Accepted |
+| [ADR-023](#adr-023) | Defer the interactive debugger, caller discovery and decompiler | Accepted (deferred) |
+| [ADR-022](#adr-022) | Widen the certified cave publisher with an effect model | Superseded by ADR-025 |
+| [ADR-021](#adr-021) | No third-party product names in user-facing content | Accepted |
+| [ADR-020](#adr-020) | Keep the project map live, not hand-maintained | Accepted |
+| [ADR-019](#adr-019) | Lua trainer cheats stay Studio-only | Accepted |
+| [ADR-018](#adr-018) | XREF notes are module+RVA annotations, not a discovery engine | Accepted |
+| [ADR-017](#adr-017) | Raw detour is the exported "trust-the-author" path | Accepted |
+| [ADR-016](#adr-016) | Widen the encoder, keep cave publication narrow | Accepted |
+| [ADR-015](#adr-015) | Use Zydis for decode and a local encoder for emit | Accepted |
+| [ADR-014](#adr-014) | Near trampolines must be granularity-aligned | Accepted |
+| [ADR-013](#adr-013) | Verified publisher is fail-closed | Accepted |
+| [ADR-012](#adr-012) | Reject N8/N9/N10 detach mitigations; certify by feature scope | Accepted |
+| [ADR-011](#adr-011) | Defer trampoline slot reclamation | Accepted |
+| [ADR-010](#adr-010) | IPC request line may be 1 MiB; reject oversize | Accepted |
+| [ADR-009](#adr-009) | Keep large module snapshots off the stack | Accepted |
+| [ADR-008](#adr-008) | Golden struct header is LF and byte-compared | Accepted |
+| [ADR-007](#adr-007) | Lua memory is budgeted and auditable | Accepted |
+| [ADR-006](#adr-006) | Sandbox removes os/io/debug and rejects bytecode | Accepted |
+| [ADR-005](#adr-005) | CI tests run RelWithDebInfo | Accepted |
+| [ADR-004](#adr-004) | Find Writes is opt-in and feature-scoped | Accepted |
+| [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
+| [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
+| [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-026"></a>
+## ADR-026 — Find Writes captures full hit context and a bounded stack window
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** A hit used to surface only RIP, thread and count in the UI even
+  though the controller already requested `CONTEXT_FULL` for its ownership
+  checks. Without registers and stack, an entity pointer cannot be identified
+  and the operator must guess.
+- **Decision:** Keep the full register context on every hit and add a bounded
+  four-qword snapshot at `RSP`, read while the thread is stopped by the debug
+  event. The read is optional (`read_process` op); a model or a failed read
+  reports zero stack words instead of refusing the hit. The Find Writes table
+  shows RCX/RDX/R8/R9, the low 64 bits of XMM0–3, RSP and the four stack words,
+  and a right-click menu opens Hex or Struct at `[reg+offset]`.
+- **Consequences:** Entity discovery takes one hit instead of a manual address
+  copy. The snapshot adds one bounded remote read per hit; it never changes the
+  hit validity or the register evidence. XMM4–15 and full 128-bit lanes remain
+  stored in the context but are not displayed yet.
+- **Alternatives:** Read the stack later from the UI (rejected: memory can change
+  after the thread resumes); widen XMM display now (deferred: the low lanes cover
+  the common float argument case and the full context is already retained).
+
+---
+
+<a id="adr-025"></a>
+## ADR-025 — Expert cave admission uses a decoded stack/flag effect model
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** ADR-002 admitted one 10-byte leaf body, which blocked multi-
+  instruction float/conditional logic. The encoder already emits SSE, integer
+  arithmetic, conditional branches and calls, and `replace_instructions` already
+  had a flag/stack model. The missing piece was an admission proof for a cave
+  body, not more encoding.
+- **Decision:** `analyze_cave_body` decodes the whole body and requires: every
+  instruction decodes; RSP has the same value at the terminal jump as at entry;
+  the terminal instruction is a direct jump to the exact continuation; every
+  other direct branch lands inside the body or on the continuation; no
+  `ret`/`leave`/`enter`/interrupt/halt; and no RIP-relative memory operand. It
+  reports flag writes, calls, internal branches and a `pushfq`/`popfq` wrapper.
+  `verify_cave_body` admits the body under an explicit Expert acknowledgement;
+  without it, a body that writes flags, calls, or branches internally is refused.
+  The structural checks are never bypassed, including in Expert mode. The leaf
+  body remains the default and still passes without acknowledgement.
+- **Consequences:** Auto Asm can publish conditional/float logic that keeps the
+  stack balanced and returns to the continuation. The live code-write probe
+  proves a flag-writing body is refused by default, admitted under Expert, runs
+  in a threaded child (returns the expected value), produces zero bad results and
+  disables to the exact original bytes. Calls are admitted only under Expert and
+  only when the cave itself has no return; the callee's ABI is the author's
+  responsibility. The publish check is not re-derived on undo, but the cave is
+  retained immutable and the entry undo restores exact bytes.
+- **Alternatives:** Keep leaf-only (rejected: blocks the target workflow); allow
+  any body under Expert (rejected: structural corruption is not a policy choice);
+  require a full control-flow graph before allowing branches (deferred; direct
+  branches are resolved and bounded, indirect branches are refused).
+
+---
+
+<a id="adr-021"></a>
+## ADR-021 — No third-party product names in user-facing content
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** Documentation, UI copy and code comments accumulated comparisons
+  to other tools by name. The product must stand on its own vocabulary and must
+  not imply affiliation, endorsement or parity with a named third party.
+- **Decision:** New user-facing text, docs, comments and test descriptions use
+  neutral terms ("auto-assembler script", "reference trainer suite", "external
+  disassembler", "struct layout tool"). No new occurrence of a third-party
+  product name is added. Existing occurrences are removed when the surrounding
+  file is touched, and a dedicated cleanup may remove the rest.
+- **Consequences:** Slightly longer prose in exchange for brand neutrality. No
+  behavior change. Tests must not assert on third-party names.
+- **Alternatives:** Keep names for familiarity (rejected: brand and legal risk);
+  purge everything in one sweep (deferred: a large mechanical diff that would
+  obscure functional commits).
+
+---
+
+<a id="adr-020"></a>
+## ADR-020 — Keep the project map live, not hand-maintained
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** Hand-written architecture notes go stale as files move. A stale
+  map is worse than no map because it sends a new session to the wrong place.
+- **Decision:** `docs/ARCHITECTURE.md` owns a generated file-tree block and
+  `docs/SYMBOLS.md` is generated by `tools/gen_index.py`. `tools/update_map.ps1`
+  regenerates both, verifies that every referenced path exists and every local
+  Markdown link resolves, and exits non-zero in `--check` mode when the
+  checked-in output differs. CI runs the check.
+- **Consequences:** Contributors run one command after moving a file. Generated
+  sections must not be edited by hand. The check is deterministic and offline.
+- **Alternatives:** A wiki (rejected: drifts and is not reviewed with code); a
+  full documentation generator dependency (rejected: overkill for this tree).
+
+---
+
+<a id="adr-019"></a>
+## ADR-019 — Lua trainer cheats stay Studio-only
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+- **Context:** Trainer cheat kind 5 runs an arbitrary Lua chunk. The standalone
+  runner has no injected runtime, no sandbox, and no IPC server.
+- **Decision:** Kind 5 is executed only by the Studio. The runner skips it and
+  labels it "Studio only". Complex exported logic uses kind 4 (raw detour), which
+  embeds code and an AOB location in the document.
+- **Consequences:** A trainer that needs Lua cannot be exported yet. Exporting
+  must not silently run a partial script. Revisit only if kind 4 cannot express
+  a required behavior, and record a new ADR.
+- **Alternatives:** Embed the Lua VM in the runner (deferred: a second sandbox,
+  allocator and lifecycle to secure); translate Lua to code (rejected: unsound).
+
+---
+
+<a id="adr-018"></a>
+## ADR-018 — XREF notes are module+RVA annotations, not a discovery engine
+
+- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Context:** Labels and comments must survive ASLR and process restarts but must
+  not be trusted after a rebuild.
+- **Decision:** `XrefStore` keys entries by module name + RVA, records a build
+  stamp per module, and marks a rebuilt module's entries stale instead of showing
+  them as current. It stores author labels and comments only; it does not scan
+  the image for callers or build a call graph.
+- **Consequences:** Persistent annotations are safe across restarts. Automatic
+  caller discovery and a class/vtable browser are still absent and are tracked as
+  a separate capability (see ADR-023).
+- **Alternatives:** Absolute addresses (rejected: break on ASLR); auto-discovery
+  in the same store (rejected: mixes measured evidence with author intent).
+
+---
+
+<a id="adr-017"></a>
+## ADR-017 — Raw detour is the exported "trust-the-author" path
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Context:** The certified publisher intentionally admits a narrow cave body.
+  Some trainer authors need a patch the tool cannot prove safe.
+- **Decision:** Trainer kind 4 embeds an assembly body plus an AOB location. It is
+  applied through `replace_instructions(..., advanced=true)`: the site's whole
+  instructions are replaced, a back-jump is appended, and the author's explicit
+  acknowledgement is required before it can be enabled or exported. It keeps
+  thread-stopped writes and exact byte undo.
+- **Consequences:** Exported trainers can carry complex straight-line logic
+  without Lua. The body has no labels, no relative branches and is assembled at
+  address 0, so branchy logic must be expressed as a sequence that does not need
+  them. This is an author-responsibility path, not a certified one.
+- **Alternatives:** Loosen the certified publisher for everyone (rejected: one
+  bad body would affect every user); no escape hatch (rejected: leaves complex
+  trainer options impossible to export).
+
+---
+
+<a id="adr-016"></a>
+## ADR-016 — Widen the encoder, keep cave publication narrow
+
+- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Context:** The reference workflow needs SSE, conditional branches and more
+  integer forms, but the safety proof only covers a body that changes neither
+  stack nor flags and returns to the exact continuation.
+- **Decision:** Expand `src/mem/umf_asm.c` (integer, SIMD, setcc, bit-test forms)
+  and verify every form by decode and execution tests. Keep cave publication on
+  the proven leaf body. `replace_instructions` is the wider authoring path, and
+  it wraps arbitrary code in `pushfq`/`popfq` and refuses an unbalanced stack in
+  safe mode.
+- **Consequences:** Authors can encode more logic than they can publish through
+  the certified path. That gap is deliberate and is closed only by an effect
+  model (ADR-025), not by removing checks.
+- **Alternatives:** Publish whatever the encoder accepts (rejected: no effect
+  proof); freeze the encoder (rejected: blocks legitimate research).
+
+---
+
+<a id="adr-015"></a>
+## ADR-015 — Use Zydis for decode and a local encoder for emit
+
+- **Date:** 2026-10-04
+- **Status:** Accepted
+- **Context:** The project needs instruction decoding for relocation and
+  disassembly, and instruction emission for scripts and caves, without a
+  vendored assembler.
+- **Decision:** Use Zydis (vcpkg) for decoding and length measurement. Emit bytes
+  with the dependency-free encoder in `include/umf/umf_asm.h`, covering a
+  practical subset and refusing unknown forms with a clear message. Relative
+  branches always encode as rel32 so a two-pass assembler has fixed sizes.
+- **Consequences:** Every supported form is testable without a second library.
+  Unsupported mnemonics fail closed instead of emitting wrong bytes. A future
+  form must be added to the encoder and its decode/execute matrix.
+- **Alternatives:** Vendor a full assembler (rejected: dependency, licence and
+  size); use the OS disassembler (rejected: no encoder).
+
+---
+
+<a id="adr-014"></a>
+## ADR-014 — Near trampolines must be granularity-aligned
+
+- **Date:** 2026-12-14
+- **Status:** Accepted
+- **Context:** The proximity allocator walked page-aligned region ends and passed
+  them to `VirtualAlloc`, which requires 64 KiB allocation granularity. On about
+  one ASLR layout in five this returned `ERROR_INVALID_ADDRESS`, leaving the pool
+  empty and cascading into hook failures.
+- **Decision:** Align every candidate to allocation granularity and cap it to
+  user space before calling `VirtualAlloc`.
+- **Consequences:** Near allocation succeeds across layouts. The allocator is
+  still proximity-first; a failed near allocation remains an error, not a silent
+  far fallback.
+- **Alternatives:** Retry with random addresses (rejected: nondeterministic);
+  fall back to a far allocation (rejected: rel32 hooks cannot reach it).
+
+---
+
+<a id="adr-013"></a>
+## ADR-013 — Verified publisher is fail-closed
+
+- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Context:** Early builds could write to private scratch pages and undo bytes
+  the tool had not certified. A wrong write corrupts a live process.
+- **Decision:** A patch origin must be inside a certified PE image with valid
+  section, `.pdata` and function provenance. Code is written only while the
+  target's threads are stopped, after an expected-byte recheck. Every patch
+  snapshots exact original bytes. Published caves are retained until that exact
+  process exits. Anything unproven is refused and nothing is written.
+- **Consequences:** Some legacy NOP and uncertified byte-undo workflows are
+  refused; the raw-detour path exists for authors who accept the risk. Tests
+  assert the refusal paths, not just the success paths.
+- **Alternatives:** Best-effort writes with a warning (rejected: converts a
+  visible failure into silent corruption); free caves when a script is disabled
+  (rejected: user-mode cannot prove no thread still executes them).
+
+---
+
+<a id="adr-012"></a>
+## ADR-012 — Reject N8/N9/N10 detach mitigations; certify by feature scope
+
+- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Context:** Windows can deliver a queued owned `#DB` after the debugger
+  detaches, terminating the target (`STATUS_SINGLE_STEP`). The pattern matches
+  LLVM PR #115712 (merged 2024-11-15: detach must follow `ContinueDebugEvent` for
+  the last event). Measured rate: 1/40 on an idle host, 5/40 under contention.
+- **Decision:** Do not ship heuristic mitigations. Rejected after measurement:
+  N8, a DR6 architectural-bit legality check (0/40); N9, quiesce gated on the
+  sentinel's `EXIT_THREAD`; N10, a stopped-only re-read of every `armAttempted`
+  record. Keep the pre-detach flush/quiesce as a fail-closed detector, not as a
+  guarantee. Certify by feature scope: every non-watchpoint path is certified;
+  Find Writes is opt-in with a measured warning.
+- **Consequences:** Find Writes remains the only feature with this residual risk.
+  No other feature may inherit the warning. A CI gate for this class must state
+  host load or it is not meaningful.
+- **Alternatives:** Silent retries and longer timeouts (rejected: hide an
+  unclassified path); suspend-all-then-detach freeze (measured: regressed to
+  3/40 versus the 1/40 anchor); removing Find Writes (rejected: it is a core
+  discovery feature).
+
+---
+
+<a id="adr-011"></a>
+## ADR-011 — Defer trampoline slot reclamation
+
+- **Date:** 2026-10-04
+- **Status:** Accepted
+- **Context:** A thread can still be executing a trampoline when its hook is
+  removed. Freeing or reusing the slot immediately is a use-after-free.
+- **Decision:** Slots move `FREE -> ACTIVE -> PENDING_FREE -> GC -> FREE`.
+  Release marks the slot pending instead of freeing it. The collector checks
+  thread RIPs, waits for a timeout, and retries a bounded number of times before
+  reclaiming. A slot owned by a live hook is never collected.
+- **Consequences:** Memory is held longer than the hook lifetime. Reclamation is
+  asynchronous, so a stress test must account for pending slots.
+- **Alternatives:** Free on release (rejected: use-after-free); never reclaim
+  (rejected: unbounded growth under reload).
+
+---
+
+<a id="adr-010"></a>
+## ADR-010 — IPC request line may be 1 MiB; reject oversize
+
+- **Date:** 2026-12-14
+- **Status:** Accepted
+- **Context:** A long Lua chunk was truncated at 8 KiB, so a stress script ran
+  only its first sections and reported success on a prefix.
+- **Decision:** `UMF_IPC_LINE_MAX` is 1 MiB for a full request line including the
+  Lua code. The runtime sizes the chunk dynamically and refuses an oversize
+  request instead of executing a truncated prefix. Responses remain bounded at
+  64 KiB.
+- **Consequences:** Whole-process scripts fit. The transport allocates the line
+  buffer per connection, not per request. Truncation must remain impossible by
+  construction, not by convention.
+- **Alternatives:** Raise the old fixed chunk (rejected: still truncates);
+  stream a chunk in pieces (deferred: more protocol state for little gain).
+
+---
+
+<a id="adr-009"></a>
+## ADR-009 — Keep large module snapshots off the stack
+
+- **Date:** 2026-12-14
+- **Status:** Accepted
+- **Context:** Two 4,096-entry `HMODULE` snapshots (64 KiB) lived on the stack.
+  A deep `DebugWatch::start -> reserve_debugger -> modules` call chain left about
+  63 KiB of stack and produced `0xC00000FD`.
+- **Decision:** Keep module enumeration snapshots on the heap and keep `App` and
+  other large state out of deep stack frames. The UI-stack fixture asserts that
+  the path returns without exhausting the caller's stack.
+- **Consequences:** Debugger attach works in deep call chains. Allocation failure
+  at that point must be handled as a normal refusal.
+- **Alternatives:** Raise the thread stack (rejected: hides the growth); split the
+  call chain only (rejected: any new caller can recreate it).
+
+---
+
+<a id="adr-008"></a>
+## ADR-008 — Golden struct header is LF and byte-compared
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Context:** The struct codegen emits a header that is compiled as proof. A
+  checkout with CRLF made a byte comparison fail even though the content was
+  correct.
+- **Decision:** Force `tests/generated/player_sample_golden.h` to LF in
+  `.gitattributes`, keep the generator's output LF, and compare bytes each run.
+  `HX_WRITE_GOLDEN` regenerates the file intentionally.
+- **Consequences:** The check is deterministic across platforms and editors. A
+  generator change is an explicit golden update, never a silent rewrite.
+- **Alternatives:** Compare normalized lines (rejected: weakens the proof);
+  exclude the file from version control (rejected: the compile proof needs it).
+
+---
+
+<a id="adr-007"></a>
+## ADR-007 — Lua memory is budgeted and auditable
+
+- **Date:** 2026-10-06
+- **Status:** Accepted
+- **Context:** A script must not exhaust the target's address space or make
+  memory accounting unverifiable.
+- **Decision:** The sandbox installs a custom allocator with a 64 MiB limit.
+  Fresh allocations ignore Lua's type-tag `osize`; shrink never fails; an
+  over-budget grow is refused and leaves the counter unchanged. Accounting is
+  exposed for tests (`umf_lua_bytes_in_use`) and self-tested.
+- **Consequences:** A script that exceeds the budget fails cleanly. The limit is
+  per state, not global, so a reload gets a fresh budget after the old state is
+  destroyed.
+- **Alternatives:** Rely on the OS allocator (rejected: no bound, no
+  accounting); a lower limit (rejected: large scans and tables need headroom).
+
+---
+
+<a id="adr-006"></a>
+## ADR-006 — Sandbox removes os/io/debug and rejects bytecode
+
+- **Date:** 2026-10-06
+- **Status:** Accepted
+- **Context:** Mods are untrusted input. A mod that can touch the filesystem,
+  load bytecode or reach the C debug API defeats the sandbox.
+- **Decision:** Remove `os`, `io`, `debug`, `package`, `ffi`, `coroutine`,
+  `load`, `loadstring`, `loadfile` and `dofile`; replace raw table access with
+  protected-key versions; load text only (`"t"` mode rejects precompiled
+  bytecode); cap each call at 100M instructions.
+- **Consequences:** A mod cannot escape the VM through a standard library. Any
+  new library registration must be checked against the forbidden set by a test.
+  Scripts must ship source, not compiled bytecode.
+- **Alternatives:** Blacklist only `os.execute` (rejected: incomplete); allow
+  bytecode (rejected: it bypasses text-only validation).
+
+---
+
+<a id="adr-005"></a>
+## ADR-005 — CI tests run RelWithDebInfo
+
+- **Date:** 2026-12-07
+- **Status:** Accepted
+- **Context:** Debug binaries need the non-redistributable Debug CRT
+  (`msvcp140d`/`ucrtbased`), which is not reliably present on a hosted runner.
+- **Decision:** Configure and test in RelWithDebInfo on a pinned `windows-2022`
+  runner, with vcpkg applocal disabled and the two third-party runtime DLLs
+  staged deterministically before the tests.
+- **Consequences:** CI links the release CRT already present in System32. Local
+  Debug builds remain the fast inner loop. A missing staged DLL fails loudly.
+- **Alternatives:** Install the Debug CRT (rejected: fragile and slower); test in
+  Release (rejected: no symbols for diagnostics).
+
+---
+
+<a id="adr-004"></a>
+## ADR-004 — Find Writes is opt-in and feature-scoped
+
+- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Context:** The hardware-watchpoint debugger inherits the Windows detach
+  window described in ADR-012. The risk is real but confined to that feature.
+- **Decision:** Arm Find Writes only after the operator acknowledges a measured
+  warning. Do not present the feature as safe and do not cite the non-watchpoint
+  certification as permission for it. Keep the read-watch mode available
+  (DR7 RW=3); label the checkbox by intent, not by a hidden default.
+- **Consequences:** Find Writes can still terminate a target under churn; the
+  operator accepted that. Every other feature stays certified.
+- **Alternatives:** Remove the feature (rejected: it is the primary way to find
+  the writing instruction); hide the warning (rejected: dishonest).
+
+---
+
+<a id="adr-003"></a>
+## ADR-003 — Lua hooks are observational; force-return is integer-only
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+- **Context:** A Lua callback runs inside a generated stub. Letting arbitrary
+  script code mutate the interrupted register state before the original
+  instruction executes is a large safety and correctness surface.
+- **Decision:** The detour stub saves volatile GP registers, XMM0–5 and flags,
+  calls the dispatcher, restores every saved value, then jumps to the trampoline.
+  The callback observes `rcx/rdx/r8/r9` and the low 64 bits of XMM0–3 and may
+  return an integer. `force_return` (entry-only) returns that integer in RAX and
+  skips the original. Mutation of arguments, XMM or flags is not exposed.
+- **Consequences:** Hooks can log, inspect and decide whether to skip a function
+  entry, but cannot edit a float argument or a return value in XMM0. Closing that
+  gap is tracked as ADR-024 and must be opt-in, never the default.
+- **Alternatives:** Make the detour mutable immediately (deferred: changes the
+  safety contract and the stub); remove force-return (rejected: it is useful for
+  entry-level toggles).
+
+---
+
+<a id="adr-002"></a>
+## ADR-002 — Cave publication admits only a proven leaf body
+
+- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Context:** A published cave runs arbitrary bytes in the target. The tool can
+  prove a very small body changes neither the stack nor the flags and returns to
+  the exact continuation; it cannot yet prove that for arbitrary code.
+- **Decision:** The Auto Asm publish path admits only the 10-byte
+  `mov eax, imm32; jmp rel32` body whose jump lands on the exact continuation.
+  The patch-admission certificate also has three leaf templates
+  (`mov eax, imm32; ret`, the 10-byte form, and a 25-byte poll form). Everything
+  else is refused with an explicit message. The wider authoring paths
+  (`replace_instructions`, raw detour) are separate and carry their own checks or
+  an explicit acknowledgement. Widening the certified path is governed by
+  ADR-025.
+- **Consequences:** Multi-instruction cave logic through the certified path is
+  blocked by default until the Expert acknowledgement is given. The refusal is a
+  safety property, not an unfinished encoder. ADR-025 defines the widened path.
+- **Alternatives:** Admit any assembled body (rejected: no stack/flag proof);
+  allow an undocumented override (rejected: becomes the default in practice).
+
+---
+
+<a id="adr-001"></a>
+## ADR-001 — One core, two programs: Studio and injected runtime
+
+- **Date:** 2026-10-04
+- **Status:** Accepted
+- **Context:** Scanning and patch authoring are best done in a desktop UI, while
+  hooks, the overlay and per-frame Lua must run inside the target.
+- **Decision:** Ship `hexforge_tool.exe` (Studio: ImGui/DX11, scanner,
+  disassembler, patch authoring, trainer export) and `umf_runtime.dll` (injected:
+  Lua sandbox, hook/trampoline engine, overlay, IPC server). They communicate
+  over a named-pipe JSON-RPC protocol. Shared pure logic lives in headers so both
+  sides and the tests compile the same code.
+- **Consequences:** The Studio never needs to execute target code in its own
+  process. The runtime can be reloaded independently. The pipe is a security
+  boundary and must validate every request.
+- **Alternatives:** A single injected UI (rejected: larger attack surface and
+  harder debugging); a single external process with remote threads (rejected:
+  unsafe and fragile).
+
+---
+
+<a id="adr-022"></a>
+## ADR-022 — Widen the certified cave publisher with an effect model (superseded)
+
+- **Date:** 2026-12-15
+- **Status:** Superseded by ADR-025
+- **Context:** ADR-002 blocks multi-instruction logic. The runtime already has a
+  prologue relocator, near trampoline pool and unwind registration; the encoder
+  already supports SSE, conditional branches and calls.
+- **Decision (proposed):** Add an Expert-acknowledged publish path that decodes
+  the cave body, computes stack/flag effects, relocates the original site
+  through the existing trampoline engine, and admits only bodies whose terminal
+  control transfer returns to the exact continuation. Keep the leaf path as the
+  default and keep every fail-closed invariant.
+- **Consequences:** Complex float/conditional cheats become publishable without
+  weakening the default. The certificate must record the effect verdict so undo
+  re-checks it.
+- **Alternatives:** Permanently leaf-only (rejected: blocks the target use case);
+  publish without an effect model (rejected: unsafe).
+
+---
+
+<a id="adr-023"></a>
+## ADR-023 — Defer the interactive debugger, caller discovery and decompiler
+
+- **Date:** 2026-12-15
+- **Status:** Accepted (deferred)
+- **Context:** The target workflow needs entity offsets and code logic, not
+  necessarily a full stepping debugger or a decompiler.
+- **Decision:** Do not start an interactive stepper, call-graph discovery, RTTI
+  browser or decompiler now. Invest first in cave publication, hit context and
+  mutable hooks. Revisit when those are in and a concrete workflow still needs
+  stepping or caller lists.
+- **Consequences:** Some analysis remains manual. The tool stays focused and the
+  safety surface does not grow. This entry is the reason, not an oversight.
+- **Alternatives:** Build a stepper first (rejected: lower marginal value for the
+  stated goal); never build one (not decided; deferred).
+
+---
+
+<a id="adr-024"></a>
+## ADR-024 — Mutable Lua hooks are opt-in and separate from observation
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** ADR-003 keeps Lua hooks observational. A float-based damage or
+  recoil cheat needs to write an XMM argument and skip the original, and a
+  per-hook teardown is needed for scripts that toggle one cheat at runtime.
+- **Decision:** A hook opts in with `{ mutate = true }`; the default remains the
+  observed detour. A mutable hook installs a separate stub and dispatches a
+  wider argument block. The callback receives the four register arguments
+  first, so the `ctx` table is the **fifth** argument:
+  `function(rcx, rdx, r8, r9, ctx)`. `ctx` exposes `rcx/rdx/r8/r9`, `rax`,
+  `flags`, `xmm0..5` (float), `xmm0d..5d` (double) and `xmm0_bits..5_bits`
+  (raw low 64 bits) for reading and writing, plus `skip` (request) and
+  `can_skip` (read-only capability). Only the low 64 bits of an XMM lane are
+  overlaid; the upper lane is restored from the full save, so a float write
+  cannot corrupt it. `skip` is honored only when `can_skip` is set — a proven
+  function entry, or a site the operator explicitly allowed with
+  `{ allow_any = true }`; elsewhere it is logged and ignored. Mutate and
+  force-return stay separate modes. `umf.unhook(id)` removes one hook through
+  the same three phases as state detach: unpublish under the exec lock, remove
+  the chain entry and apply once, then release the stub slot only after the
+  target bytes are verified restored. It returns true only after that check;
+  otherwise the slot stays reserved for a late in-flight hit.
+- **Consequences:** Existing scripts keep their behavior. New scripts must opt
+  in, declare five parameters to reach `ctx`, and are responsible for the ABI
+  they touch. `UmfLuaHookHit` reports `mutate` and `canSkip` so the Studio can
+  show capability alongside hits. Tests cover read-only, write-args,
+  skip-original, float mutation and per-hook unhook.
+- **Alternatives:** Make every hook mutable (rejected: breaks the default
+  safety contract); rely on raw detours for mutation (rejected: loses Lua
+  ergonomics); make `ctx` the third argument (rejected: it would shadow a
+  register argument and silently disable mutation).
+
+---
+
+<a id="adr-027"></a>
+## ADR-027 — Exported trainers defer Lua; automated logic uses admitted code caves
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** The standalone runner has no injected runtime, sandbox or IPC
+  server, so ADR-019 keeps Lua cheat kind 5 Studio-only. The goal is a
+  20-option trainer that runs without the Studio, and B1 now admits complex
+  code-cave bodies under the existing Expert acknowledgement, while B3 covers
+  in-Studio mutable logic. This entry records the export decision in light of
+  those capabilities.
+- **Decision:** Do not embed a second Lua VM in the runner for this milestone.
+  Express an exported option either as a value/freeze cheat, an AOB NOP, or a
+  Kind 4 raw-detour code cave whose body was admitted by B1. Lua-authored
+  options that cannot be expressed this way stay Studio-only and are marked
+  "no" in the demo plan. The runner never runs a partial or translated script.
+- **Consequences:** Some options will not ship in the standalone build until a
+  cave form exists; the plan records exportability per option so the gap is
+  explicit. The runner stays small, sandbox-free and unchanged on its trust
+  boundary. Reopen only when a required option cannot be expressed as a cave
+  and the cost of a second sandbox is justified.
+- **Alternatives:** Embed Lua in the runner (deferred: a second sandbox,
+  allocator and lifecycle to secure); translate Lua to machine code (rejected:
+  unsound); drop export entirely (rejected: it is a core deliverable).
+
+---
+
+<a id="adr-028"></a>
+## ADR-028 — Entity offsets come from hit context and snapshot diff, not a stepper
+
+- **Date:** 2026-12-15
+- **Status:** Accepted (deferred)
+- **Context:** ADR-023 already defers an interactive stepper, caller discovery
+  and a decompiler. The 20-option plan needs player/entity offsets (health,
+  ammo, weapon state) but not single-stepping. B2 now captures the full hit
+  context plus a bounded stack window at every write, and the struct tool can
+  diff two snapshots field by field.
+- **Decision:** Confirm the deferral. Resolve an entity offset by watching the
+  write with Find Writes (B2), reading the `[reg+offset]` expression the UI
+  shows, then confirming the field with a struct snapshot diff. Do not build a
+  stepping debugger, call-graph discovery or decompiler in this milestone.
+- **Consequences:** Some analysis stays manual and depends on a reproducible
+  in-game event. The safety surface and test matrix do not grow with a debugger
+  engine. Revisit only when a concrete option cannot be resolved from the write
+  context and snapshot diff.
+- **Alternatives:** Build a stepper first (rejected: low marginal value for
+  offsets already visible at the write site); never build one (not decided;
+  deferred); use an external debugger (rejected: breaks the single-tool goal).
+
+---
+
+<a id="adr-029"></a>
+## ADR-029 — Expert cave admission tolerates a vendor-shaped PE section table
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** A commercial packer can leave a loaded image with a section table
+  that a clean-PE validator rejects — sections out of RVA order, unrelated
+  overlap, raw sizes that are not file-aligned, or a rounded end that does not
+  equal `SizeOfImage`. The origin, exception directory and unwind bytes can still
+  be perfectly valid, so a strict table check blocked a real Expert cave on a
+  protected image while the default leaf path was unaffected.
+- **Decision:** Add an Expert-only `vendorTolerant` mode to `admit_patch`. It
+  relaxes only the cosmetic section-table layout checks (order, RVA/file
+  alignment, unrelated raw overlap, and the rounded `SizeOfImage` equality). It
+  keeps every bound/overflow check, the `SizeOfImage == module.size` identity,
+  and the requirement that the origin, every `RUNTIME_FUNCTION` range and every
+  unwind record resolve to exactly one initialized section with the expected
+  code/metadata classification. The certificate records the mode so
+  `recheck_patch_admission` re-inspects with the same tolerance; all mapping,
+  session, byte-state and undo gates are unchanged. Non-Expert admission stays
+  strict.
+- **Consequences:** Expert can certify a code cave on a vendor-shaped image, and
+  the default path still refuses a malformed table. An ambiguous origin (two
+  sections covering the same bytes) is still refused in both modes, so tolerance
+  never guesses provenance. Covered by the vendor-layout cases in
+  `tests/test_patch_admission.cpp`.
+- **Alternatives:** Bypass the PE checks entirely under Expert (rejected: loses
+  provenance and pdata/unwind validation); whitelist a vendor image name
+  (rejected: brittle and spoofable); relax the checks for everyone (rejected:
+  weakens the default admission contract).
+
+**Amendment (v1.2.1).** Expert `vendorTolerant` admission now certifies the
+origin, not optional-header metadata. Packers alter several header fields that
+have nothing to do with patching one function, and each strict check revealed
+another false refusal (section ranges, `AddressOfEntryPoint`, exception
+directory size, function-entry equality). Under Expert tolerance the skipped
+fields are: `AddressOfEntryPoint`; `SizeOfImage`/`SizeOfHeaders` alignment and
+preferred image base; every data-directory RVA/size bound except the exception
+directory's own RVA alignment; cosmetic section order/alignment/overlap; file raw
+extents for mapped ranges (the loaded mapping is authoritative); the
+exception-directory entry count; and the strict whole-leaf rules (origin must be
+a `BeginAddress`, the body must end in `ret` and avoid branches/RIP-relative
+operands, and the function must carry frameless leaf unwind). The exception
+directory is no longer scanned: the origin's containing `RUNTIME_FUNCTION` is
+found by binary search for the predecessor `BeginAddress <= origin` (entries are
+sorted per the PE/COFF spec), O(log N) bounded reads clamped to the real section
+bytes. Containment — not equality with `BeginAddress` — is required, so a
+mid-function cave entry is admissible; only that one entry is validated
+(nonempty range inside a code section, aligned unwind blob in a metadata
+section, adjacent duplicates refused). An inflated declared count or size is
+never a refusal reason, and containment failures name the origin RVA and the
+predecessor `Begin`/`End`. Expert certifies a bounded whole-instruction window at
+the origin (the whole function when it fits at the entry; otherwise the first
+instruction boundary at or past the five-byte patch), and its unwind blob is
+drift evidence rather than a leaf proof. Strict admission is unchanged: it still
+requires a function-entry origin, a whole-instruction leaf body, frameless leaf
+unwind, and a complete bounded exception-directory scan, and its bounds messages
+name the field with the actual value and bound. The six safety checks that
+matter are untouched in both modes: origin inside an enumerated module,
+executable code-section provenance, a valid containing `RUNTIME_FUNCTION` with
+valid unwind, mapping identity, exact byte state, and session identity.
+
+---
+
+<a id="adr-030"></a>
+## ADR-030 — One shared theme/font module serves the Studio and exported trainers
+
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** The Studio and the standalone exported trainer are separate
+  executables, but they render the same kind of UI. Two hand-maintained style
+  tables would drift, and an exported trainer with the raw ImGui default would
+  not match the Studio the user just configured.
+- **Decision:** Curate exactly five themes (Dracula default, Catppuccin Mocha,
+  One Dark Pro, Tokyo Night, Gruvbox Dark) in `tool/theme.cpp`, compiled into
+  both executables. `tool/theme_id.hpp` keeps the enum and slug conversion free
+  of ImGui so the trainer document format does not depend on the GUI. The brand
+  accent `#7D5CFF` is fixed and is not part of a theme. The selected slug is
+  persisted in `hexforge.ini` and always serialized into the trainer document as
+  `#THEME=<slug>`; a missing or unknown block resolves to Dracula. Fonts are
+  loaded by the shared `tool/fonts.cpp` from `assets/fonts/` next to the running
+  executable, with a built-in-font fallback.
+- **Consequences:** The Studio and the exported trainer cannot disagree on
+  colours, and a session-only picker in the runner lets a user preview another
+  palette without re-exporting. The document format grows one optional line;
+  older documents stay readable. Fonts are deployment data, not compiled-in
+  blobs, and their OFL licences ship beside them.
+- **Alternatives:** Duplicate the style table per executable (rejected: drift);
+  ship raw ImGui or 30 themes (rejected: not a professional default); embed font
+  blobs in the binary (rejected: licence and size bookkeeping for no gain).

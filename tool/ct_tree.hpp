@@ -1,4 +1,4 @@
-// ct_tree.hpp — editable tree over imported Cheat Engine entries (Phase F).
+// ct_tree.hpp — editable tree over imported table entries (Phase F).
 //
 // The flat .CT import model is grouped into folders the operator can rename,
 // reorder, move between parents, and delete. The tree is pure data (no file or

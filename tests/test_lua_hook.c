@@ -26,6 +26,20 @@ static uint64_t __declspec(noinline) lua_target_sum(uint64_t a, uint64_t b) {
     return r;
 }
 
+/* Mutable-hook targets. Distinct bodies make it obvious whether the original ran. */
+static uint64_t __declspec(noinline) lua_target_mut(uint64_t a, uint64_t b) {
+    volatile uint64_t r = a * 3 + b;
+    return r;
+}
+static uint64_t __declspec(noinline) lua_target_skip(uint64_t a, uint64_t b) {
+    volatile uint64_t r = a * 100 + b;
+    return r;
+}
+static float __declspec(noinline) lua_target_scale(float x) {
+    volatile float r = x * 2.0f;
+    return r;
+}
+
 /* Target + small helper for the hot-reload teardown test (C1). */
 static volatile int g_reload_hits = 0;
 static void __declspec(noinline) lua_reload_target(void) { g_reload_hits++; }
@@ -54,6 +68,17 @@ static volatile uint64_t g_detour_rcx = 0, g_detour_id = 0;
 static uint64_t test_detour_dispatch(uint64_t* args, uint64_t id) {
     g_detour_rcx = args[0];
     g_detour_id = id;
+    return 0;
+}
+
+/* Isolated mutable-stub probe: no Lua, just the ABI and write-back. */
+static volatile uint64_t g_mut_arg0 = 0, g_mut_arg1 = 0;
+static uint64_t test_mutable_dispatch(uint64_t* args, uint64_t id) {
+    (void)id;
+    g_mut_arg0 = args[0];
+    g_mut_arg1 = args[1];
+    args[0] = 0x99;
+    args[1] = 0x88;
     return 0;
 }
 
@@ -162,6 +187,137 @@ void run_lua_hook_tests(void) {
         CHECK(before == 10 && after == 15, dbg);
         CHECK(hits1 == 1 && detour_hits == 2,
               "detour mode: the callback runs on every call");
+    }
+
+    /* ── Isolated mutable stub: proves the generated code calls the dispatcher
+     * and writes the captured GP arguments back before the trampoline. ── */
+    {
+        g_mut_arg0 = g_mut_arg1 = 0;
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        size_t pg = si.dwPageSize;
+        uint8_t* stub = (uint8_t*)VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint8_t* trap = (uint8_t*)VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint8_t* thunk = (uint8_t*)VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(stub && trap && thunk, "mutable stub: allocate RWX test pages");
+        if (stub && trap && thunk) {
+            const uint8_t trapBytes[4] = {0x48, 0x89, 0xC8, 0xC3}; /* mov rax,rcx; ret */
+            memcpy(trap, trapBytes, sizeof(trapBytes));
+            size_t n = umf_lua_write_stub_mutable(stub, 0xBEEF, (void*)test_mutable_dispatch, 0);
+            CHECK(n > 0 && n < 0x400, "mutable stub: builds and fits before its relay cell");
+            *(void**)(stub + 0x400) = trap;
+            size_t t = 0;
+            thunk[t++] = 0x48; thunk[t++] = 0xB8;
+            { uint64_t a = (uint64_t)(uintptr_t)stub; memcpy(thunk + t, &a, 8); t += 8; }
+            thunk[t++] = 0xFF; thunk[t++] = 0xD0;
+            thunk[t++] = 0xC3;
+            FlushInstructionCache(GetCurrentProcess(), stub, pg);
+            FlushInstructionCache(GetCurrentProcess(), trap, pg);
+            FlushInstructionCache(GetCurrentProcess(), thunk, pg);
+            uint64_t (*fn)(uint64_t, uint64_t) = (uint64_t(*)(uint64_t, uint64_t))thunk;
+            const uint64_t result = fn(0x111, 0x222);
+            char mdbg[128];
+            snprintf(mdbg, sizeof(mdbg),
+                     "mutable stub: dispatcher args=%llX/%llX, result=%llX (want 111/222, 99)",
+                     (unsigned long long)g_mut_arg0, (unsigned long long)g_mut_arg1,
+                     (unsigned long long)result);
+            CHECK(g_mut_arg0 == 0x111 && g_mut_arg1 == 0x222, mdbg);
+            CHECK(result == 0x99, "mutable stub: the mutated RCX reaches the trampoline");
+        }
+        if (stub) VirtualFree(stub, 0, MEM_RELEASE);
+        if (trap) VirtualFree(trap, 0, MEM_RELEASE);
+        if (thunk) VirtualFree(thunk, 0, MEM_RELEASE);
+    }
+
+    /* ── mutable detour: the callback writes captured arguments and can skip the
+     * original at a proven entry. Observation remains the default above. ── */
+    {
+        volatile add2 call_mut = lua_target_mut;
+        lua_pushlightuserdata(L, (void*)&lua_target_mut);
+        lua_setglobal(L, "MUT");
+        CHECK((int)call_mut(1, 2) == 5, "mutable: baseline before the hook");
+        /* The callback's register arguments are (rcx, rdx, r8, r9); ctx is the
+         * FIFTH argument, so it must be declared after all four register slots. */
+        CHECK(umf_lua_run_string(L,
+              "MUTID = umf.hook(MUT, function(a, b, c, d, ctx)\n"
+              "  ctx.rcx = a + 10\n"
+              "  ctx.rdx = b + 20\n"
+              "end, { mutate = true, allow_any = true })\n"),
+              "mutable: hook with {mutate=true} installs");
+        CHECK((int)call_mut(1, 2) == 55,
+              "mutable: rcx/rdx writes reach the original function");
+        lua_getglobal(L, "MUTID");
+        const int mut_id = (int)lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        UmfLuaHookHit mut_hit;
+        memset(&mut_hit, 0, sizeof(mut_hit));
+        CHECK(umf_lua_hook_inspect(mut_id, &mut_hit),
+              "mutable: the installed hook is inspectable");
+        CHECK(mut_hit.mutate && mut_hit.canSkip,
+              "mutable: the hit reports mutate and skip capability");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(MUTID))"),
+              "mutable: umf.unhook removes the hook");
+        CHECK((int)call_mut(1, 2) == 5,
+              "mutable: the original behavior is restored after unhook");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(MUTID) == false)"),
+              "mutable: a second unhook returns false instead of raising");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(999999) == false)"),
+              "unhook: an out-of-range id returns false instead of raising");
+    }
+
+    {
+        volatile add2 call_skip = lua_target_skip;
+        lua_pushlightuserdata(L, (void*)&lua_target_skip);
+        lua_setglobal(L, "SKIP");
+        CHECK((int)call_skip(1, 2) == 102, "skip: baseline before the hook");
+        CHECK(umf_lua_run_string(L,
+              "SKIPID = umf.hook(SKIP, function(a, b, c, d, ctx)\n"
+              "  ctx.rax = 777\n"
+              "  ctx.skip = true\n"
+              "end, { mutate = true, allow_any = true })\n"),
+              "skip: mutable hook installs");
+        CHECK((int)call_skip(1, 2) == 777,
+              "skip: ctx.rax is returned and the original is skipped");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(SKIPID))"),
+              "skip: umf.unhook removes the hook");
+        CHECK((int)call_skip(1, 2) == 102,
+              "skip: the original behavior returns after unhook");
+    }
+
+    {
+        typedef float (*scale1)(float);
+        volatile scale1 call_scale = lua_target_scale;
+        lua_pushlightuserdata(L, (void*)&lua_target_scale);
+        lua_setglobal(L, "SCALE");
+        CHECK(call_scale(5.0f) > 9.99f && call_scale(5.0f) < 10.01f,
+              "float: baseline before the hook");
+        CHECK(umf_lua_run_string(L,
+              "SCALEID = umf.hook(SCALE, function(a, b, c, d, ctx)\n"
+              "  ctx.xmm0 = ctx.xmm0 + 1.0\n"
+              "end, { mutate = true, allow_any = true })\n"),
+              "float: mutable XMM hook installs");
+        const float scaled = call_scale(5.0f);
+        char fmsg[128];
+        snprintf(fmsg, sizeof(fmsg),
+                 "float: XMM0 is readable and writable before the original (5 -> 6, x2 = %.3f)", scaled);
+        CHECK(scaled > 11.99f && scaled < 12.01f, fmsg);
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(SCALEID))"),
+              "float: umf.unhook removes the hook");
+        const float restored = call_scale(5.0f);
+        CHECK(restored > 9.99f && restored < 10.01f,
+              "float: the original behavior returns after unhook");
+
+        CHECK(umf_lua_run_string(L,
+              "SCALEFID = umf.hook(SCALE, function(a, b, c, d, ctx)\n"
+              "  ctx.xmm0 = 0.0\n"
+              "  ctx.skip = true\n"
+              "end, { mutate = true, allow_any = true })\n"),
+              "float: skip hook installs");
+        CHECK(call_scale(5.0f) == 0.0f,
+              "float: ctx.xmm0=0 with skip returns zero without running the original");
+        CHECK(umf_lua_run_string(L, "assert(umf.unhook(SCALEFID))"),
+              "float: umf.unhook removes the skip hook");
+        CHECK(call_scale(5.0f) > 9.99f && call_scale(5.0f) < 10.01f,
+              "float: the original behavior returns after the skip hook is removed");
     }
 
     /* ── per-frame callbacks ────────────────────────────────────────────────

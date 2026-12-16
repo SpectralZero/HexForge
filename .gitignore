@@ -32,6 +32,17 @@ imgui.ini
 
 # ── Local engineering notes / handoff archive (kept on disk, not published) ──
 /arch/
+/skill/
+
+# ── Personal / AI-agent notes (kept on disk, not published) ──
+/*.local.md
+/AGENTS.local.md
+/CONTEXT.md
+/HANDOFF.md
+/NOTES.md
+/TASKS.md
+/scratch/
+/.ai/
 
 # ── Local tooling state (Agent Manager, worktrees) ──
 .kilo/
