@@ -215,6 +215,7 @@ add_executable(hexforge_tool WIN32
     tool/ui_settings.cpp
     tool/ui_wizard.cpp
     tool/ui_struct.cpp
+    tool/ui_snapshot.cpp
     tool/ui_disasm.cpp
     tool/ui_autoasm.cpp
     tool/ui_scanner.cpp
@@ -235,6 +236,7 @@ add_executable(hexforge_tool WIN32
     tool/ct_tree.cpp
     tool/hook_expr.cpp
     tool/timer_scale.cpp
+    tool/snapshot.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tests/test_backend.cpp
@@ -247,12 +249,14 @@ add_executable(hexforge_tool WIN32
     tests/test_lua_text.cpp
     tests/test_trainer_layout.cpp
     tests/test_overlay_model.cpp
+    tests/test_snapshot.cpp
     tool/ipc.cpp
     tool/autoasm.cpp
     tool/code_effects.cpp
     tool/patch_admission.cpp
     tool/theme.cpp
     tool/fonts.cpp
+    tool/snapshot.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -330,6 +334,7 @@ add_executable(hexforge_data_test
     tests/test_ct_tree.cpp
     tests/test_hook_expr.cpp
     tests/test_timer_scale.cpp
+    tests/test_snapshot.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
@@ -343,6 +348,7 @@ add_executable(hexforge_data_test
     tool/ct_tree.cpp
     tool/hook_expr.cpp
     tool/timer_scale.cpp
+    tool/snapshot.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp
     tool/debug_controller.cpp

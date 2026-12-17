@@ -14,6 +14,7 @@
 #include "ct_import.hpp"
 #include "ct_tree.hpp"
 #include "theme.hpp"
+#include "snapshot.hpp"
 
 #include <windows.h>
 
@@ -339,6 +340,43 @@ struct App {
     bool hotkeysDirty = false;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
+
+    // ── Snapshots + semantic diff (ADR-031) ────────────────────────────────
+    // Read-only capture is done on a worker; snapshots persist as binary files
+    // under %LOCALAPPDATA%\HexForge\snapshots\ and the list is loaded at startup.
+    std::vector<hx::SnapshotFileInfo> snapshotFiles;
+    int snapshotSelected = -1;
+    int snapshotCompareA = -1;
+    int snapshotCompareB = -1;
+    int snapshotScope = 0;           // 0 process, 1 module, 2 writable, 3 range
+    char snapshotModule[128] = "";
+    char snapshotRangeBase[32] = "";
+    char snapshotRangeSize[32] = "";
+    char snapshotName[96] = "";
+    char snapshotRename[96] = "";
+    char snapshotLabelBase[32] = "";  // object base for StructLayout field labels
+    bool snapshotUseLayoutLabels = true;
+    size_t snapshotCapMb = hx::kSnapshotDefaultCap / (1024u * 1024u);
+    std::vector<hx::SnapshotChange> snapshotChanges;
+    hx::SnapshotFilter snapshotFilter;
+    int snapshotSort = 0;            // 0 address, 1 module+offset, 2 byte count, 3 group
+    std::string snapshotStatus = "no snapshot captured yet";
+    bool snapshotDiffReady = false;
+    std::thread snapshotThread;
+    std::atomic<bool> snapshotBusy{false};
+    std::atomic<bool> snapshotCancel{false};
+    std::atomic<float> snapshotProgress{0.0f};
+    std::atomic<bool> snapshotDone{false};
+    std::mutex snapshotMtx;
+    std::vector<hx::SnapshotChange> snapshotPendingChanges;
+    std::string snapshotPendingStatus;
+    bool snapshotPendingStatusError = false;
+    bool snapshotPendingIsDiff = false;
+    std::wstring snapshotPendingPath;   // saved capture path for "loaded" marker
+    std::wstring snapshotLoadedPath;
+    bool snapshotRefreshList = true;
+    bool snapshotHasLastOptions = false;
+    hx::SnapshotCaptureOptions snapshotLastOptions;
 
     // trainer wizard (guided scanner)
     int wizStep = 0;            // 0 pick, 1 first value, 2 narrow/finish

@@ -1,0 +1,563 @@
+// ui_snapshot.cpp — Snapshots tab: read-only capture, on-disk snapshot list,
+// and semantic diff view (ADR-031). Capture and diff run on a worker thread so
+// the UI does not freeze; the worker publishes results under snapshotMtx.
+#include "app_state.hpp"
+#include "app_utils.hpp"
+#include "ui_struct.hpp"
+#include "ui_tabs.hpp"
+
+#include "imgui.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using hx::SnapshotChange;
+
+namespace {
+
+std::wstring snapshot_path_for_stem(const std::string& stem) {
+    return hx::snapshot_directory() + u2w(stem) + L".hxs";
+}
+
+std::wstring snapshot_path_for_name(const std::string& name) {
+    return snapshot_path_for_stem(hx::snapshot_file_stem(name));
+}
+
+void refresh_snapshot_list(App& app) {
+    app.snapshotFiles = hx::list_snapshot_files(hx::snapshot_directory());
+    app.snapshotRefreshList = false;
+    if (app.snapshotSelected >= (int)app.snapshotFiles.size()) app.snapshotSelected = -1;
+    if (app.snapshotCompareA >= (int)app.snapshotFiles.size()) app.snapshotCompareA = -1;
+    if (app.snapshotCompareB >= (int)app.snapshotFiles.size()) app.snapshotCompareB = -1;
+}
+
+std::vector<hx::SnapshotFieldLabel> current_layout_labels(const App& app) {
+    std::vector<hx::SnapshotFieldLabel> labels;
+    if (!app.snapshotUseLayoutLabels || app.structFields.empty()) return labels;
+    for (const auto& f : app.structFields) {
+        if (f.offset < 0 || !valid_field_type(f.type)) continue;
+        std::string_view name;
+        if (!ui_buffer_text(f.name, sizeof(f.name), name) || name.empty()) continue;
+        hx::SnapshotFieldLabel l;
+        l.offset = (uint32_t)f.offset;
+        l.name = std::string(name);
+        l.size = (size_t)kFieldTypes[f.type].size;
+        labels.push_back(std::move(l));
+    }
+    return labels;
+}
+
+void start_capture(App& app, const hx::SnapshotCaptureOptions& options) {
+    if (app.snapshotBusy.load()) return;
+    std::string why;
+    if (!hx::snapshot_target_supported(app.target, &why)) {
+        app.addlog("snapshot refused: " + why);
+        app.toast("snapshot refused - see Log");
+        app.snapshotStatus = "refused: " + why;
+        return;
+    }
+    if (options.capBytes < hx::kSnapshotMinCap) {
+        app.snapshotStatus = "cap too small";
+        return;
+    }
+    if (app.snapshotThread.joinable()) app.snapshotThread.join();
+    app.snapshotCancel = false;
+    app.snapshotProgress = 0.0f;
+    app.snapshotBusy = true;
+    app.snapshotDone = false;
+    app.snapshotLastOptions = options;
+    app.snapshotHasLastOptions = true;
+    app.snapshotPendingIsDiff = false;
+    app.snapshotStatus = "capturing...";
+    app.snapshotThread = std::thread([&app, options] {
+        std::string status;
+        bool isError = false;
+        std::string stem = hx::snapshot_file_stem(options.name);
+        std::wstring path = snapshot_path_for_stem(stem);
+        auto result = hx::capture_snapshot(app.target, options, &app.snapshotCancel, &app.snapshotProgress);
+        std::string error;
+        if (!result.ok) {
+            status = "capture failed: " + result.error;
+            isError = true;
+        } else if (!hx::save_snapshot(path, result.snapshot, &error)) {
+            status = "capture saved in memory only: " + error;
+            isError = true;
+        } else {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s)",
+                     result.snapshot.name.c_str(), result.snapshot.scopeLabel.c_str(),
+                     result.snapshot.regions.size(), hx::format_snapshot_size(result.snapshot.totalBytes).c_str());
+            status = msg;
+        }
+        {
+            std::lock_guard<std::mutex> lk(app.snapshotMtx);
+            app.snapshotPendingStatus = status;
+            app.snapshotPendingStatusError = isError;
+            app.snapshotPendingPath = isError ? std::wstring() : path;
+        }
+        app.snapshotDone = true;
+        app.snapshotBusy = false;
+    });
+}
+
+void start_diff(App& app, const std::wstring& olderPath, const std::wstring& newerPath,
+                const std::string& olderName, const std::string& newerName) {
+    if (app.snapshotBusy.load()) return;
+    if (olderPath == newerPath) {
+        app.snapshotStatus = "diff refused: select two different snapshots";
+        app.toast("pick two snapshots to compare");
+        return;
+    }
+    if (app.snapshotThread.joinable()) app.snapshotThread.join();
+    app.snapshotCancel = false;
+    app.snapshotProgress = 0.0f;
+    app.snapshotBusy = true;
+    app.snapshotDone = false;
+    app.snapshotPendingIsDiff = true;
+    app.snapshotStatus = "diffing...";
+    auto labels = current_layout_labels(app);
+    uintptr_t labelBase = 0;
+    {
+        uint64_t bits = 0;
+        if (parse_hex_uint(app.snapshotLabelBase, bits) && bits <= UINTPTR_MAX) labelBase = (uintptr_t)bits;
+    }
+    app.snapshotThread = std::thread([&app, olderPath, newerPath, olderName, newerName, labels, labelBase] {
+        hx::Snapshot older, newer;
+        std::string error;
+        std::string status;
+        bool isError = false;
+        std::vector<SnapshotChange> changes;
+        if (!hx::load_snapshot(olderPath, older, &error)) {
+            status = "could not load '" + olderName + "': " + error;
+            isError = true;
+        } else if (!hx::load_snapshot(newerPath, newer, &error)) {
+            status = "could not load '" + newerName + "': " + error;
+            isError = true;
+        } else {
+            changes = hx::diff_snapshots(older, newer);
+            if (!labels.empty()) {
+                if (labelBase) hx::apply_snapshot_layout_labels(changes, labelBase, labels);
+                // Module-labelled layout: apply against each change's module+offset.
+                for (const auto& m : newer.modules) {
+                    std::string name = w2u(m.name);
+                    hx::apply_snapshot_labels(changes, name, labels);
+                }
+            }
+            char msg[256];
+            snprintf(msg, sizeof(msg), "diff of '%s' -> '%s': %zu changed block%s%s",
+                     olderName.c_str(), newerName.c_str(), changes.size(),
+                     changes.size() == 1 ? "" : "s",
+                     changes.size() >= hx::kSnapshotMaxChanges ? " (capped)" : "");
+            status = msg;
+        }
+        {
+            std::lock_guard<std::mutex> lk(app.snapshotMtx);
+            app.snapshotPendingChanges = std::move(changes);
+            app.snapshotPendingStatus = status;
+            app.snapshotPendingStatusError = isError;
+        }
+        app.snapshotDone = true;
+        app.snapshotBusy = false;
+    });
+}
+
+void poll_snapshot_worker(App& app) {
+    if (app.snapshotDone.load()) {
+        app.snapshotDone = false;
+        std::vector<SnapshotChange> changes;
+        std::string status;
+        bool isError = false;
+        std::wstring path;
+        {
+            std::lock_guard<std::mutex> lk(app.snapshotMtx);
+            if (!app.snapshotPendingChanges.empty() || app.snapshotPendingIsDiff)
+                changes.swap(app.snapshotPendingChanges);
+            status.swap(app.snapshotPendingStatus);
+            isError = app.snapshotPendingStatusError;
+            path.swap(app.snapshotPendingPath);
+        }
+        if (app.snapshotPendingIsDiff) {
+            app.snapshotChanges = std::move(changes);
+            app.snapshotDiffReady = !isError;
+        } else if (!path.empty()) {
+            app.snapshotLoadedPath = path;
+        }
+        app.snapshotStatus = status;
+        if (isError) app.toast("snapshot action failed - see Log");
+        app.addlog("snapshot: " + status);
+        app.snapshotRefreshList = true;
+        app.snapshotPendingIsDiff = false;
+    }
+}
+
+std::string bytes_to_hex(const std::vector<uint8_t>& bytes, size_t maxBytes = 16) {
+    std::string out;
+    for (size_t i = 0; i < bytes.size() && i < maxBytes; ++i) {
+        char b[4];
+        snprintf(b, sizeof(b), "%02X", bytes[i]);
+        if (!out.empty()) out.push_back(' ');
+        out += b;
+    }
+    if (bytes.size() > maxBytes) out += " ..";
+    return out;
+}
+
+} // namespace
+
+void draw_snapshot_tab(App& app) {
+    poll_snapshot_worker(app);
+    if (app.snapshotRefreshList) refresh_snapshot_list(app);
+    bool attached = app.target.attached();
+    bool busy = app.snapshotBusy.load();
+
+    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Snapshots and semantic diff");
+    ImGui::TextDisabled("Read-only capture of target memory. Act in-game, capture again, then compare to see what "
+                        "changed. Nothing is written, suspended or debugged.");
+
+    // ── capture controls ──────────────────────────────────────────────────
+    const char* scopeNames[] = { "All (whole process)", "Module", "Writable", "Range {base,size}" };
+    ImGui::SetNextItemWidth(200);
+    ImGui::Combo("scope", &app.snapshotScope, scopeNames, 4);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220);
+    ImGui::InputTextWithHint("##snapname", "snapshot name", app.snapshotName, sizeof(app.snapshotName));
+    if (app.snapshotScope == 1) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(180);
+        ImGui::InputTextWithHint("##snapmod", "module name (empty = main)", app.snapshotModule,
+                                 sizeof(app.snapshotModule));
+    } else if (app.snapshotScope == 3) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputTextWithHint("##snapbase", "base (hex)", app.snapshotRangeBase, sizeof(app.snapshotRangeBase));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputTextWithHint("##snapsize", "size (hex)", app.snapshotRangeSize, sizeof(app.snapshotRangeSize));
+    }
+    ImGui::TextDisabled("Cap: %zu MB (change in Settings). Capture is refused when the selected memory exceeds it.",
+                        app.snapshotCapMb);
+
+    bool canCapture = attached && !busy;
+    if (!attached) ImGui::BeginDisabled();
+    if (busy) ImGui::BeginDisabled();
+    if (ImGui::Button("Capture snapshot", ImVec2(150, 0))) {
+        hx::SnapshotCaptureOptions opts;
+        opts.scope = (hx::SnapshotScope)app.snapshotScope;
+        opts.moduleName = app.snapshotModule;
+        if (parse_hex_uint(app.snapshotRangeBase, opts.rangeBase) && parse_hex_uint(app.snapshotRangeSize, opts.rangeSize)) {
+        } else {
+            opts.rangeBase = 0;
+            opts.rangeSize = 0;
+        }
+        opts.capBytes = app.snapshotCapMb * 1024u * 1024u;
+        if (opts.capBytes < hx::kSnapshotMinCap) opts.capBytes = hx::kSnapshotMinCap;
+        if (opts.capBytes > hx::kSnapshotMaxCap) opts.capBytes = hx::kSnapshotMaxCap;
+        opts.pid = app.target.pid();
+        opts.targetName = app.attachedName;
+        if (app.snapshotName[0]) {
+            opts.name = app.snapshotName;
+        } else {
+            char name[96];
+            snprintf(name, sizeof(name), "snap-%s", hx::format_snapshot_time(time(nullptr)).c_str());
+            for (char* p = name; *p; ++p) if (*p == ':' || *p == ' ') *p = '-';
+            opts.name = name;
+            snprintf(app.snapshotName, sizeof(app.snapshotName), "%s", name);
+        }
+        start_capture(app, opts);
+    }
+    if (busy) ImGui::EndDisabled();
+    if (!attached) ImGui::EndDisabled();
+    (void)canCapture;
+
+    if (busy) {
+        ImGui::SameLine();
+        ImGui::ProgressBar(app.snapshotProgress.load(), ImVec2(220, 0));
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) app.snapshotCancel = true;
+    }
+    ImGui::TextDisabled("%s", app.snapshotStatus.c_str());
+    if (ImGui::IsItemHovered() && app.snapshotHasLastOptions)
+        ImGui::SetTooltip("last capture scope: %s", app.snapshotLastOptions.moduleName.c_str());
+    ImGui::Separator();
+
+    // ── snapshot list ─────────────────────────────────────────────────────
+    ImGui::Text("Saved snapshots (%zu)", app.snapshotFiles.size());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Refresh")) app.snapshotRefreshList = true;
+    ImGui::SameLine();
+    ImGui::TextDisabled("stored in %s", w2u(hx::snapshot_directory()).c_str());
+    ImGui::BeginChild("snaplist", ImVec2(0, 180), true);
+    if (ImGui::BeginTable("snaptbl", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                             ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Scope", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90);
+        ImGui::TableSetupColumn("Captured", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 90);
+        ImGui::TableSetupColumn("A / B / actions", ImGuiTableColumnFlags_WidthFixed, 330);
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < app.snapshotFiles.size(); ++i) {
+            const auto& f = app.snapshotFiles[i];
+            ImGui::TableNextRow();
+            ImGui::PushID((int)i);
+            ImGui::TableSetColumnIndex(0);
+            if (ImGui::Selectable(f.name.c_str(), app.snapshotSelected == (int)i)) {
+                app.snapshotSelected = (int)i;
+                snprintf(app.snapshotRename, sizeof(app.snapshotRename), "%s", f.name.c_str());
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", w2u(f.path).c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(f.scopeLabel.c_str());
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(hx::format_snapshot_size(f.bytes).c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(hx::format_snapshot_time(f.timestamp).c_str());
+            ImGui::TableSetColumnIndex(4);
+            const bool loaded = !app.snapshotLoadedPath.empty() && app.snapshotLoadedPath == f.path;
+            ImGui::TextColored(loaded ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.62f, 0.7f, 1),
+                               "%s", loaded ? "loaded" : "on-disk");
+            ImGui::TableSetColumnIndex(5);
+            if (ImGui::RadioButton("A##sa", app.snapshotCompareA == (int)i)) app.snapshotCompareA = (int)i;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("B##sb", app.snapshotCompareB == (int)i)) app.snapshotCompareB = (int)i;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Diff")) {
+                int a = app.snapshotCompareA >= 0 ? app.snapshotCompareA : (int)i;
+                int b = app.snapshotCompareB >= 0 ? app.snapshotCompareB : (int)i;
+                if (a == b) {
+                    // Pick the nearest other snapshot automatically when only one is selected.
+                    if ((int)i + 1 < (int)app.snapshotFiles.size()) b = (int)i + 1;
+                    else if ((int)i - 1 >= 0) a = (int)i - 1;
+                }
+                if (a >= 0 && b >= 0 && a != b && a < (int)app.snapshotFiles.size() &&
+                    b < (int)app.snapshotFiles.size()) {
+                    app.snapshotCompareA = a;
+                    app.snapshotCompareB = b;
+                    start_diff(app, app.snapshotFiles[(size_t)a].path, app.snapshotFiles[(size_t)b].path,
+                               app.snapshotFiles[(size_t)a].name, app.snapshotFiles[(size_t)b].name);
+                } else {
+                    app.snapshotStatus = "select two snapshots (A and B) first";
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Recapture")) {
+                std::string stem = hx::snapshot_file_stem(f.name);
+                hx::SnapshotCaptureOptions opts;
+                if (app.snapshotHasLastOptions) opts = app.snapshotLastOptions;
+                else {
+                    opts.scope = (hx::SnapshotScope)app.snapshotScope;
+                    opts.moduleName = app.snapshotModule;
+                    if (!parse_hex_uint(app.snapshotRangeBase, opts.rangeBase) ||
+                        !parse_hex_uint(app.snapshotRangeSize, opts.rangeSize)) {
+                        opts.rangeBase = opts.rangeSize = 0;
+                    }
+                }
+                opts.capBytes = app.snapshotCapMb * 1024u * 1024u;
+                if (opts.capBytes < hx::kSnapshotMinCap) opts.capBytes = hx::kSnapshotMinCap;
+                if (opts.capBytes > hx::kSnapshotMaxCap) opts.capBytes = hx::kSnapshotMaxCap;
+                opts.name = stem;
+                opts.pid = app.target.pid();
+                opts.targetName = app.attachedName;
+                start_capture(app, opts);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("X")) {
+                std::string error;
+                if (hx::delete_snapshot_file(f.path, &error)) {
+                    app.addlog("deleted snapshot: " + f.name);
+                    app.snapshotRefreshList = true;
+                    app.snapshotSelected = -1;
+                } else {
+                    app.addlog("snapshot delete failed: " + error);
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    if (app.snapshotFiles.empty())
+        ImGui::TextDisabled("No saved snapshots yet. Attach, click Capture snapshot, act in-game, capture again.");
+    ImGui::EndChild();
+
+    if (app.snapshotSelected >= 0 && app.snapshotSelected < (int)app.snapshotFiles.size()) {
+        ImGui::SetNextItemWidth(220);
+        ImGui::InputText("rename to", app.snapshotRename, sizeof(app.snapshotRename));
+        ImGui::SameLine();
+        if (ImGui::Button("Rename")) {
+            const auto& f = app.snapshotFiles[(size_t)app.snapshotSelected];
+            std::wstring dst = snapshot_path_for_name(app.snapshotRename);
+            std::string error;
+            if (hx::rename_snapshot_file(f.path, dst, &error)) {
+                app.addlog("renamed snapshot '" + f.name + "' -> '" + app.snapshotRename + "'");
+                app.snapshotRefreshList = true;
+            } else {
+                app.addlog("snapshot rename failed: " + error);
+                app.toast("rename failed - see Log");
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Set as A")) app.snapshotCompareA = app.snapshotSelected;
+        ImGui::SameLine();
+        if (ImGui::Button("Set as B")) app.snapshotCompareB = app.snapshotSelected;
+        ImGui::SameLine();
+        if (ImGui::Button("Diff A -> B")) {
+            if (app.snapshotCompareA >= 0 && app.snapshotCompareB >= 0 &&
+                app.snapshotCompareA < (int)app.snapshotFiles.size() &&
+                app.snapshotCompareB < (int)app.snapshotFiles.size()) {
+                start_diff(app, app.snapshotFiles[(size_t)app.snapshotCompareA].path,
+                           app.snapshotFiles[(size_t)app.snapshotCompareB].path,
+                           app.snapshotFiles[(size_t)app.snapshotCompareA].name,
+                           app.snapshotFiles[(size_t)app.snapshotCompareB].name);
+            } else {
+                app.snapshotStatus = "select snapshot A (older) and B (newer) first";
+            }
+        }
+    }
+
+    ImGui::Separator();
+    // ── diff view ─────────────────────────────────────────────────────────
+    ImGui::TextUnformatted("Diff");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(160);
+    char filterText[128] = {};
+    snprintf(filterText, sizeof(filterText), "%s", app.snapshotFilter.text.c_str());
+    if (ImGui::InputTextWithHint("##sfield", "filter text (addr/module/field)", filterText, sizeof(filterText)))
+        app.snapshotFilter.text = filterText;
+    ImGui::SameLine();
+    const char* groups[] = { "any group", "Module", "Heap", "Stack", "Other" };
+    int groupSel = app.snapshotFilter.group + 1;
+    ImGui::SetNextItemWidth(110);
+    if (ImGui::Combo("##sgroup", &groupSel, groups, 5)) app.snapshotFilter.group = groupSel - 1;
+    ImGui::SameLine();
+    const char* kinds[] = { "any kind", "bool", "int", "float", "other" };
+    int kindSel = app.snapshotFilter.kind + 1;
+    ImGui::SetNextItemWidth(100);
+    if (ImGui::Combo("##skind", &kindSel, kinds, 5)) app.snapshotFilter.kind = kindSel - 1;
+    ImGui::SameLine();
+    ImGui::Checkbox("delta ==", &app.snapshotFilter.useDelta);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(80);
+    int deltaVal = (int)app.snapshotFilter.delta;
+    if (ImGui::InputInt("##sdelta", &deltaVal)) app.snapshotFilter.delta = deltaVal;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    char fieldPat[128] = {};
+    snprintf(fieldPat, sizeof(fieldPat), "%s", app.snapshotFilter.fieldPattern.c_str());
+    if (ImGui::InputTextWithHint("##fieldpat", "field name pattern", fieldPat, sizeof(fieldPat)))
+        app.snapshotFilter.fieldPattern = fieldPat;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(130);
+    ImGui::InputTextWithHint("##rbase", "module+0x.. / range", app.snapshotLabelBase,
+                             sizeof(app.snapshotLabelBase));
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("StructLayout object base for field labels, or a range base when paired with size.");
+
+    // range filter from the label base + snapshot range size box when valid
+    uint64_t rangeBase = 0, rangeSize = 0;
+    const bool rangeOk = parse_hex_uint(app.snapshotLabelBase, rangeBase) &&
+                         parse_hex_uint(app.snapshotRangeSize, rangeSize) && rangeBase && rangeSize;
+    app.snapshotFilter.rangeBase = rangeOk ? (uintptr_t)rangeBase : 0;
+    app.snapshotFilter.rangeEnd = rangeOk ? (uintptr_t)(rangeBase + rangeSize) : 0;
+
+    ImGui::SameLine();
+    const char* sorts[] = { "address", "module+offset", "byte count", "group" };
+    ImGui::SetNextItemWidth(120);
+    ImGui::Combo("sort", &app.snapshotSort, sorts, 4);
+
+    auto filtered = hx::filter_changes(app.snapshotChanges, app.snapshotFilter);
+    std::vector<const SnapshotChange*> rows = filtered;
+    if (app.snapshotSort == 1) {
+        std::stable_sort(rows.begin(), rows.end(), [](const SnapshotChange* a, const SnapshotChange* b) {
+            if (a->module != b->module) return a->module < b->module;
+            return a->moduleOffset < b->moduleOffset;
+        });
+    } else if (app.snapshotSort == 2) {
+        std::stable_sort(rows.begin(), rows.end(), [](const SnapshotChange* a, const SnapshotChange* b) {
+            return a->length > b->length;
+        });
+    } else if (app.snapshotSort == 3) {
+        std::stable_sort(rows.begin(), rows.end(), [](const SnapshotChange* a, const SnapshotChange* b) {
+            if (a->group != b->group) return (int)a->group < (int)b->group;
+            return a->addr < b->addr;
+        });
+    }
+    ImGui::TextDisabled("%zu changed block%s%s", rows.size(), rows.size() == 1 ? "" : "s",
+                        app.snapshotDiffReady ? "" : " (capture two snapshots and diff)");
+
+    ImGui::BeginChild("snapdiff", ImVec2(0, 0), true);
+    if (ImGui::BeginTable("sdifftbl", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                             ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX)) {
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Module+Offset", ImGuiTableColumnFlags_WidthFixed, 180);
+        ImGui::TableSetupColumn("Group", ImGuiTableColumnFlags_WidthFixed, 70);
+        ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 55);
+        ImGui::TableSetupColumn("Old -> New", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 50);
+        ImGui::TableSetupColumn("First off / field", ImGuiTableColumnFlags_WidthFixed, 130);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 280);
+        ImGui::TableHeadersRow();
+        int actionAdd = -1;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const SnapshotChange& c = *rows[i];
+            ImGui::TableNextRow();
+            ImGui::PushID((int)i);
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Text("%016llX", (unsigned long long)c.addr);
+            ImGui::TableSetColumnIndex(1);
+            if (!c.module.empty()) ImGui::Text("%s+%llX", c.module.c_str(), (unsigned long long)c.moduleOffset);
+            else ImGui::TextDisabled("-");
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(hx::snapshot_group_name(c.group));
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(hx::snapshot_value_kind_name(c.kind));
+            if (c.kind == hx::SnapshotValueKind::Other) ImGui::TextDisabled("%s", bytes_to_hex(c.oldBytes, 8).c_str());
+            else if (c.kind == hx::SnapshotValueKind::Float)
+                ImGui::Text("%.6g -> %.6g", c.oldNumber, c.newNumber);
+            else
+                ImGui::Text("%lld -> %lld (%+lld)", (long long)c.oldNumber, (long long)c.newNumber,
+                            (long long)c.delta);
+            ImGui::TableSetColumnIndex(4);
+            if (c.kind == hx::SnapshotValueKind::Other)
+                ImGui::TextDisabled("%s", bytes_to_hex(c.oldBytes, 8).c_str());
+            else
+                ImGui::TextDisabled("%s -> %s", bytes_to_hex(c.oldBytes, 8).c_str(),
+                                    bytes_to_hex(c.newBytes, 8).c_str());
+            ImGui::TableSetColumnIndex(5);
+            ImGui::Text("%u", c.length);
+            ImGui::TableSetColumnIndex(6);
+            ImGui::Text("+%u%s%s", c.offset, c.fieldName.empty() ? "" : "  ", c.fieldName.c_str());
+            ImGui::TableSetColumnIndex(7);
+            if (ImGui::SmallButton("Add")) actionAdd = (int)i;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add this address as a value cheat (int32).");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Hex")) {
+                snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)c.addr);
+                app.pendingTab = "Hex";
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Struct")) {
+                snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)c.addr);
+                struct_analyze(app, c.addr);
+                app.pendingTab = "Struct";
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+        if (actionAdd >= 0 && actionAdd < (int)rows.size()) {
+            const SnapshotChange& c = *rows[(size_t)actionAdd];
+            int type = 2;
+            if (c.kind == hx::SnapshotValueKind::Float && c.length == 4) type = 4;
+            else if (c.kind == hx::SnapshotValueKind::Int && c.length == 8) type = 3;
+            add_cheat_from(app, c.addr, type);
+            app.toast("snapshot change added to Trainer");
+        }
+    }
+    ImGui::EndChild();
+}

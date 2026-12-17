@@ -42,3 +42,6 @@ void test_hook_expr(const std::function<void(bool, const std::string&)>& check);
 
 // Phase D: monotonic time-scaling core (tests/test_timer_scale.cpp).
 void test_timer_scale(const std::function<void(bool, const std::string&)>& check);
+
+// v2.0.0: snapshot capture, semantic diff and persistence (tests/test_snapshot.cpp).
+void test_snapshot(const std::wstring& directory, const std::function<void(bool, const std::string&)>& check);

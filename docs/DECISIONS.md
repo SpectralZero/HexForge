@@ -747,3 +747,39 @@ valid unwind, mapping identity, exact byte state, and session identity.
 - **Alternatives:** Duplicate the style table per executable (rejected: drift);
   ship raw ImGui or 30 themes (rejected: not a professional default); embed font
   blobs in the binary (rejected: licence and size bookkeeping for no gain).
+
+---
+
+<a id="adr-031"></a>
+## ADR-031 — Snapshots are read-only captures with chunked semantic diffs
+
+- **Date:** 2026-12-17
+- **Status:** Accepted
+- **Context:** Users need to answer "what changed in the game after I acted?"
+  without attaching a debugger, suspending threads, or writing to the target.
+  A naive byte-by-byte comparison of two process snapshots would allocate
+  gigabytes and freeze the UI, and blindly guessing field names at changed
+  offsets would present invented facts as truth.
+- **Decision:** `tool/snapshot.hpp`/`snapshot.cpp` implement an immutable
+  snapshot (regions + bytes + modules + thread-stack bounds) captured through
+  the existing `TargetSessionPin` read path only. Capture is scoped (all,
+  module, writable, {base,size}) and bounded by a configurable cap (default
+  200 MB, stored in `hexforge.ini`); a whole-process capture over the cap is
+  refused with a clear message before any byte is stored. Native x64 only:
+  WOW64/unknown architectures are refused. Diffing is a two-pointer merge of
+  address-sorted regions, page-tile `memcmp` skipping, and linear run detection
+  inside changed tiles, then semantic widening of a partial change to its
+  aligned 4/8-byte word so int/float deltas are meaningful, followed by a
+  merge of overlapping widened blocks. Persistence is a bounded binary file
+  (`HXSNAP01`) under `%LOCALAPPDATA%\HexForge\snapshots\`; malformed or
+  truncated files are refused without publishing. Semantic labels come only
+  from a StructLayout the user has open (or an explicit field map); unknown
+  offsets stay unnamed.
+- **Consequences:** Capture and diff run on a worker thread with progress and
+  cancel; the UI never freezes and the target is never modified, suspended or
+  debugged. Snapshots are independent of process lifetime and reloadable at
+  startup. The diff is O(total bytes) and memory-bounded by the cap.
+- **Alternatives:** Raw byte diffs with no alignment (rejected: missing int
+  deltas and noisy adjacent blocks); in-process diff cache (rejected: stale
+  after target exit); guessing field types from bytes (rejected: violates the
+  no-guess rule for labels).

@@ -296,6 +296,8 @@ static bool prepare_app_close() noexcept {
     if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
     app.aaCancel = true;
     if (app.aaThread.joinable()) app.aaThread.join();
+    app.snapshotCancel = true;
+    if (app.snapshotThread.joinable()) app.snapshotThread.join();
     std::string error;
     bool stopped = app.watch.stop(&error);
     if (stopped) stopped = app.target.retry_debugger_cleanup(&error);
@@ -1338,6 +1340,11 @@ static void load_settings(App& app) {
         else if (k == "luaRunOnConnect") app.luaRunOnConnect = atoi(v.c_str()) != 0;
         else if (k == "expertMode") app.expertMode = atoi(v.c_str()) != 0;
         else if (k == "luaScriptPath") snprintf(app.luaScriptPath, sizeof(app.luaScriptPath), "%s", v.c_str());
+        else if (k == "snapshotCapMb") {
+            long mb = strtol(v.c_str(), nullptr, 10);
+            if (mb >= (long)(hx::kSnapshotMinCap / (1024u * 1024u)) &&
+                mb <= (long)(hx::kSnapshotMaxCap / (1024u * 1024u))) app.snapshotCapMb = (size_t)mb;
+        }
     }
 }
 
@@ -1531,6 +1538,7 @@ static void drawUI(App& app) {
         page("Auto Asm", tabFlags("Auto Asm"), draw_autoasm_tab);
         page("Hex", tabFlags("Hex"), draw_hex_tab);
         page("Struct", tabFlags("Struct"), draw_struct_tab);
+        page("Snapshots", tabFlags("Snapshots"), draw_snapshot_tab);
         page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, draw_modules_tab);
         page("Runtime", 0, draw_runtime_tab);
@@ -3262,6 +3270,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     App app;
     g_app = &app;
     load_settings(app);
+    app.snapshotRefreshList = true;
     hx::apply_theme(app.theme);
     hx::enable_debug_privilege();
     app.refreshProcs();

@@ -244,6 +244,8 @@ HexForge/
     recipe.hpp
     signature.cpp
     signature.hpp
+    snapshot.cpp
+    snapshot.hpp
     string_replace.cpp
     string_replace.hpp
     struct_codegen.cpp
@@ -267,6 +269,7 @@ HexForge/
     ui_runtime.cpp
     ui_scanner.cpp
     ui_settings.cpp
+    ui_snapshot.cpp
     ui_struct.cpp
     ui_struct.hpp
     ui_tabs.hpp
@@ -341,6 +344,7 @@ HexForge/
     test_scan.c
     test_script_native.hpp
     test_signature.cpp
+    test_snapshot.cpp
     test_struct_codegen.cpp
     test_struct_codegen.hpp
     test_suite_selection.ps1

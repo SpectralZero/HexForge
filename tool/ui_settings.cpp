@@ -55,6 +55,21 @@ void draw_settings_tab(App& app) {
     ImGui::TextDisabled("Writable-only is faster and finds values; untick to also scan read-only/code.");
 
     ImGui::Separator();
+    ImGui::TextUnformatted("Snapshots");
+    {
+        int capMb = (int)app.snapshotCapMb;
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::SliderInt("snapshot size cap (MB)", &capMb,
+                             (int)(hx::kSnapshotMinCap / (1024u * 1024u)),
+                             (int)(hx::kSnapshotMaxCap / (1024u * 1024u)))) {
+            app.snapshotCapMb = (size_t)capMb;
+            save_settings(app);
+        }
+        ImGui::TextDisabled("Whole-process snapshots above this size are refused with a clear message.\n"
+                            "Snapshots are stored under %%LOCALAPPDATA%%\\HexForge\\snapshots.");
+    }
+
+    ImGui::Separator();
     ImGui::TextUnformatted("Expert mode");
     bool expert = app.expertMode;
     if (ImGui::Checkbox("Expert mode (advanced features pre-acknowledged)", &expert)) {

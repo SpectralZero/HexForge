@@ -106,3 +106,4 @@ a crash dump, or a timeout.
    `tests/test_trainer.cpp` (data).
 3. Add a row to this file with the exact command.
 4. Add the binary to `tests/run_heavy.ps1` if it is new.
+| Snapshots / semantic diff | `hexforge_data_test.exe` (`test_snapshot`) | Read-only capture (fake + live target), cap and 32-bit refusal, scoped capture, chunked diff/classification, filters, layout labels, binary persistence round-trip/corruption refusal, 16 MB diff performance. | `.\build\Debug\hexforge_data_test.exe` |
