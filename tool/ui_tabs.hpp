@@ -17,6 +17,7 @@ void draw_toasts(App& app);
 void draw_wizard_tab(App& app);
 void draw_struct_tab(App& app);
 void draw_snapshot_tab(App& app);
+void draw_trace_tab(App& app);
 
 // Entity clustering from a seed (ADR-033, tool/ui_cluster.cpp).
 void draw_cluster_tab(App& app);

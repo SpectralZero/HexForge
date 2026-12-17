@@ -1552,6 +1552,7 @@ static void drawUI(App& app) {
         page("Struct", tabFlags("Struct"), draw_struct_tab);
         page("Snapshots", tabFlags("Snapshots"), draw_snapshot_tab);
         page("Cluster", tabFlags("Cluster"), draw_cluster_tab);
+        page("Trace", tabFlags("Trace"), draw_trace_tab);
         page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, draw_modules_tab);
         page("Runtime", 0, draw_runtime_tab);

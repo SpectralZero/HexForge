@@ -4,6 +4,7 @@
  * The runtime is the server; UMF Studio (or any script) is the client. Each
  * message is one JSON object on a line. Supported methods:
  *     ping, getProcessInfo, getMitigations, listHooks, listMods, evalLua,
+ *     traceStart, traceStop, traceStatus, traceJson, traceReset,
  *     subscribe (streams log notifications)
  *
  * A single background thread owns the pipe: it creates one instance, waits
@@ -382,6 +383,49 @@ static void handle_request(const char* line) {    char id[64];
         if (json_get_string(line, "index", is, sizeof(is))) index = atoi(is);
         if (json_get_string(line, "on", ons, sizeof(ons))) on = atoi(ons);
         umf_overlay_model_set_on(index, on);
+        send_result(id, "{\"ok\":true}");
+
+    } else if (strcmp(method, "traceStart") == 0) {
+        char addrs[64];
+        char maxs[32];
+        if (!json_get_string(line, "address", addrs, sizeof(addrs))) {
+            send_error(id, -32602, "missing 'address'");
+            return;
+        }
+        unsigned long long addr = strtoull(addrs, NULL, 16);
+        unsigned long max_calls = 0;
+        if (json_get_string(line, "maxCalls", maxs, sizeof(maxs))) max_calls = (unsigned)strtoul(maxs, NULL, 10);
+        bool ok = umf_trace_start((uintptr_t)addr, max_calls);
+        char res[128];
+        snprintf(res, sizeof(res), "{\"ok\":%s,\"address\":\"0x%llX\"}", ok ? "true" : "false", addr);
+        send_result(id, res);
+
+    } else if (strcmp(method, "traceStop") == 0) {
+        bool restored = umf_trace_stop();
+        char res[160];
+        snprintf(res, sizeof(res), "{\"ok\":true,\"restored\":%s,\"count\":%llu,\"recorded\":%u}",
+                 restored ? "true" : "false", (unsigned long long)umf_trace_count(),
+                 umf_trace_valid_count());
+        send_result(id, res);
+
+    } else if (strcmp(method, "traceStatus") == 0) {
+        char res[160];
+        snprintf(res, sizeof(res), "{\"active\":%s,\"count\":%llu,\"recorded\":%u,\"capacity\":%llu}",
+                 umf_trace_active() ? "true" : "false", (unsigned long long)umf_trace_count(),
+                 umf_trace_valid_count(), (unsigned long long)umf_trace_capacity());
+        send_result(id, res);
+
+    } else if (strcmp(method, "traceJson") == 0) {
+        char* buf = (char*)malloc(128 * 1024);
+        if (!buf) { send_error(id, -32603, "oom"); return; }
+        if (!umf_trace_write_json(buf, 128 * 1024)) { free(buf); send_error(id, -32603, "trace json overflow"); return; }
+        send_result(id, buf);
+        free(buf);
+
+    } else if (strcmp(method, "traceReset") == 0) {
+        bool wasActive = umf_trace_active();
+        if (wasActive) umf_trace_stop();
+        umf_trace_reset();
         send_result(id, "{\"ok\":true}");
 
     } else if (strcmp(method, "subscribe") == 0) {

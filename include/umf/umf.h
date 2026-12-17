@@ -539,6 +539,46 @@ UMF_API int  umf_lua_hook_active_count(void);
  * QueryPerformanceCounter. Disable globally to make enter/exit/record no-ops.
  * ════════════════════════════════════════════════════════════════ */
 
+/* ════════════════════════════════════════════════════════════════
+ * §TRACE — Function call tracer (ADR-034)
+ *
+ * Observation-only detour that records GP registers and XMM0..3 low 64 bits
+ * per call into a fixed lock-free ring (16384 hits), plus RAX/XMM0 after the
+ * original returns and entry/return QPC ticks. No mutation, no skip, no Lua.
+ * Analysis (histograms, timing, correlation, JSON) is bounded and runs on the
+ * caller's thread after the trace is stopped or on a snapshot of the ring.
+ * ════════════════════════════════════════════════════════════════ */
+
+#define UMF_TRACE_HIT_COUNT 16384
+
+typedef struct {
+    uint64_t sequence;
+    uint64_t rcx, rdx, r8, r9;
+    uint64_t xmm0, xmm1, xmm2, xmm3;
+    uint64_t rax;           /* return value */
+    uint64_t xmm0_return;   /* XMM0 low 64 after the original returns */
+    uint64_t tick;          /* QPC at entry */
+    uint64_t end_tick;      /* QPC after return; 0 if not yet/never returned */
+} UmfTraceHit;
+
+typedef struct {
+    uint64_t lo, hi, n, retSum;
+} UmfTraceCorrBin;
+
+UMF_API bool     umf_trace_start(uintptr_t target_addr, uint32_t max_calls);
+UMF_API bool     umf_trace_stop(void);
+UMF_API bool     umf_trace_active(void);
+UMF_API void     umf_trace_reset(void);
+UMF_API uint64_t umf_trace_count(void);
+UMF_API uint32_t umf_trace_valid_count(void);
+UMF_API uint64_t umf_trace_capacity(void);
+UMF_API bool     umf_trace_read(uint32_t index, UmfTraceHit* out);
+/* reg: 0..3 rcx/rdx/r8/r9, 4..7 xmm0..3 low 64, 8 rax. Returns top entries. */
+UMF_API int      umf_trace_histogram(int reg, uint64_t* values, uint64_t* counts, int max);
+UMF_API bool     umf_trace_timing(uint64_t* min_ns, uint64_t* avg_ns, uint64_t* max_ns);
+UMF_API int      umf_trace_correlation(int arg_reg, UmfTraceCorrBin* bins, int bin_count, double* r2_out);
+UMF_API bool     umf_trace_write_json(char* out, size_t cap);
+
 #define UMF_PROF_MAX_SLOTS 256
 
 typedef struct {

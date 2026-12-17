@@ -48,6 +48,9 @@ add_library(umf_runtime SHARED
     # Hook profiler (additive instrumentation)
     src/core/hooks/umf_profiler.c
 
+    # Function call tracer (ADR-034)
+    src/core/hooks/umf_trace.c
+
     # Sandbox
     src/sandbox/umf_lua_sandbox.c
     src/sandbox/umf_lua_hook.c
@@ -151,6 +154,7 @@ add_executable(umf_test
     tests/test_profiler.c
     tests/test_arch.c
     tests/test_asm.c
+    tests/test_trace.cpp
     src/mem/umf_asm.c
 )
 
@@ -218,6 +222,7 @@ add_executable(hexforge_tool WIN32
     tool/ui_snapshot.cpp
     tool/ui_health.cpp
     tool/ui_cluster.cpp
+    tool/ui_trace.cpp
     tool/ui_disasm.cpp
     tool/ui_autoasm.cpp
     tool/ui_scanner.cpp

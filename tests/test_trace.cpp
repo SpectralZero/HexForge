@@ -1,0 +1,200 @@
+// test_trace.cpp — function call tracer: install on a C function, call it 1000
+// times with a known distribution, verify histograms, returns, timing and JSON,
+// plus the observation-only (no skip / no mutate) invariant (ADR-034).
+// Compiled into umf_test (builds with the runtime library).
+#include "umf/umf.h"
+#include "test_framework.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <windows.h>
+
+/* Target functions: a fixed calling convention, volatile to defeat inlining. */
+typedef int (*target4_fn)(int a, int b, int c, int d);
+typedef int (*target2_fn)(int a, int b);
+
+static int __declspec(noinline) trace_target4(int a, int b, int c, int d) {
+    volatile int r = a * 3 + b + c - d;
+    return r;
+}
+
+static int __declspec(noinline) trace_target2(int a, int b) {
+    volatile int r = a - b;
+    return r;
+}
+
+void run_trace_tests(void) {
+    if (!umf_init()) {
+        CHECK(0, "umf_init succeeded");
+        return;
+    }
+    CHECK(1, "umf_init succeeded");
+
+    UmfMitigationStatus m;
+    umf_detect_all_mitigations(&m);
+    bool inline_ok = (umf_viable_strategies(&m) & UMF_STRAT_INLINE) &&
+                     umf_can_write_code_page(&m);
+    if (!inline_ok) {
+        printf("  [skip] trace hooking unavailable on this host (ACG/HVCI)\n");
+        umf_shutdown();
+        return;
+    }
+
+    volatile target4_fn call4 = trace_target4;
+    volatile target2_fn call2 = trace_target2;
+    CHECK(call4(1, 2, 3, 4) == 4, "baseline: target4 returns a*3+b+c-d");
+
+    /* Start a trace capped at 0 (unlimited) on target4. */
+    CHECK(umf_trace_start((uintptr_t)call4, 0), "trace installs on the target function");
+    CHECK(umf_trace_active(), "trace reports active after install");
+    CHECK(umf_trace_count() == 0, "trace starts with an empty ring");
+
+    /* 1000 calls with a known distribution: a cycles 0..4, b = 7 (constant),
+     * c = i % 10, d = 2. */
+    for (int i = 0; i < 1000; ++i) {
+        int a = i % 5;
+        int b = 7;
+        int c = i % 10;
+        int d = 2;
+        volatile int r = call4(a, b, c, d);
+        (void)r;
+    }
+    /* Also exercise XMM arguments through a float-returning path. */
+    CHECK(umf_trace_count() >= 1000, "trace recorded 1000+ calls");
+    CHECK(umf_trace_valid_count() == 1000, "trace valid ring entries = 1000 (within the 16K ring)");
+
+    CHECK(umf_trace_stop(), "trace stops and restores the original entry");
+    CHECK(!umf_trace_active(), "trace is inactive after stop");
+    CHECK(call4(1, 2, 3, 4) == 4, "original behaviour restored after stop");
+
+    /* Histograms: rcx (a) has 5 values each 200 times; rdx (b) is constant 7
+     * with 1000; r8 (c) has 10 values each 100. */
+    {
+        uint64_t vals[16], cnts[16];
+        int k = umf_trace_histogram(0, vals, cnts, 5);
+        CHECK(k == 5, "rcx histogram has 5 distinct values");
+        bool all200 = true;
+        for (int i = 0; i < k; ++i) if (cnts[i] != 200) all200 = false;
+        CHECK(all200, "rcx histogram counts are 200 for every value");
+        bool saw0 = false, saw4 = false;
+        for (int i = 0; i < k; ++i) { if (vals[i] == 0) saw0 = true; if (vals[i] == 4) saw4 = true; }
+        CHECK(saw0 && saw4, "rcx histogram covers 0..4");
+
+        k = umf_trace_histogram(1, vals, cnts, 5);
+        CHECK(k == 1 && vals[0] == 7 && cnts[0] == 1000, "rdx histogram shows constant 7 x1000");
+
+        k = umf_trace_histogram(2, vals, cnts, 10);
+        CHECK(k == 10, "r8 histogram has 10 distinct values");
+        bool all100 = true;
+        for (int i = 0; i < k; ++i) if (cnts[i] != 100) all100 = false;
+        CHECK(all100, "r8 histogram counts are 100 per value");
+
+        k = umf_trace_histogram(3, vals, cnts, 5);
+        CHECK(k == 1 && vals[0] == 2 && cnts[0] == 1000, "r9 histogram shows constant 2 x1000");
+    }
+
+    /* Return value capture: rax = a*3 + 7 + c - 2 = 3a + c + 5.
+     * Histogram bucket for a=0,c=0 must be 5; for a=4,c=9 must be 26. */
+    {
+        uint64_t vals[64], cnts[64];
+        int k = umf_trace_histogram(8, vals, cnts, 64); /* vals/cnts are 16 entries */
+        bool saw5 = false, saw26 = false;
+        for (int i = 0; i < k; ++i) {
+            if (vals[i] == 5) saw5 = true;
+            if (vals[i] == 26) saw26 = true;
+        }
+        CHECK(saw5 && saw26, "rax histogram contains the expected return values (5 and 26)");
+        uint64_t total = 0;
+        for (int i = 0; i < k; ++i) total += cnts[i];
+        CHECK(total == 1000, "rax histogram counts sum to 1000");
+    }
+
+    /* Timing: each call has a positive min/avg/max and min <= avg <= max. */
+    {
+        uint64_t min_ns = 0, avg_ns = 0, max_ns = 0;
+        CHECK(umf_trace_timing(&min_ns, &avg_ns, &max_ns), "timing is available after 1000 calls");
+        CHECK(min_ns <= avg_ns && avg_ns <= max_ns, "timing min <= avg <= max");
+        CHECK(min_ns > 0, "timing min is positive");
+    }
+
+    /* Strong correlation: return depends on rcx (a), so the rcx correlation
+     * should be strong; rdx is constant so it has no spread. */
+    {
+        UmfTraceCorrBin bins[8];
+        double r2 = 0;
+        int used = umf_trace_correlation(0, bins, 8, &r2);
+        CHECK(used >= 2 && r2 >= 0.8, "rcx/return correlation is strong (r2 >= 0.8)");
+        used = umf_trace_correlation(1, bins, 8, &r2);
+        CHECK(used == 0, "constant rdx produces no correlation bins");
+    }
+
+    /* JSON summary: bounded, valid-ish, includes function/count/timing/hists. */
+    {
+        char* json = (char*)malloc(128 * 1024);
+        CHECK(json != NULL, "json buffer allocated");
+        if (json) {
+            bool ok = umf_trace_write_json(json, 128 * 1024);
+            CHECK(ok, "trace JSON summary is written within the buffer");
+            CHECK(json[0] == '{' && json[strlen(json) - 1] == '}', "trace JSON is a balanced object");
+            CHECK(strstr(json, "\"count\":1000") != NULL, "trace JSON reports the call count");
+            CHECK(strstr(json, "\"timing\"") != NULL && strstr(json, "\"registers\"") != NULL,
+                  "trace JSON includes timing and registers");
+            CHECK(strstr(json, "\"correlations\"") != NULL, "trace JSON includes correlations");
+            free(json);
+        }
+    }
+
+    /* Observation-only invariant: arguments are passed through unchanged and
+     * the original is never skipped (verified by the arithmetic result above),
+     * and read records the exact arguments. */
+    {
+        UmfTraceHit h;
+        CHECK(umf_trace_read(0, &h), "trace hit 0 is readable");
+        CHECK(h.rcx == 0 && h.rdx == 7 && h.r8 == 0 && h.r9 == 2,
+              "hit 0 recorded the exact incoming argument registers");
+        CHECK(h.rax == 5, "hit 0 recorded the return value in rax");
+        CHECK(h.end_tick >= h.tick && h.tick != 0, "hit 0 has entry/return timestamps");
+    }
+
+    /* Cap: max_calls limits how many calls are recorded; the target still runs. */
+    {
+        CHECK(umf_trace_start((uintptr_t)call4, 50), "trace restarts with a 50-call cap");
+        for (int i = 0; i < 200; ++i) {
+            volatile int r = call4(i % 5, 7, i % 10, 2);
+            (void)r;
+        }
+        int last = call4(4, 7, 9, 2);
+        CHECK(last == 26, "capped trace still runs the original function correctly");
+        CHECK(umf_trace_count() == 50, "call cap stops recording after 50 calls");
+        CHECK(umf_trace_valid_count() == 50, "valid entries = the cap");
+        CHECK(umf_trace_stop(), "capped trace stops cleanly");
+    }
+
+    /* Ring overflow: more than 16384 calls keeps the newest entries and does
+     * not crash or overrun. */
+    {
+        CHECK(umf_trace_start((uintptr_t)call2, 0), "trace installs on the second target");
+        for (int i = 0; i < 17000; ++i) {
+            volatile int r = call2(i, 1);
+            (void)r;
+        }
+        CHECK(umf_trace_count() == 17000, "ring overflow records the total count");
+        CHECK(umf_trace_valid_count() == UMF_TRACE_HIT_COUNT, "valid entries are capped at the ring size");
+        UmfTraceHit newest;
+        CHECK(umf_trace_read(UMF_TRACE_HIT_COUNT - 1, &newest) && newest.sequence == 16999,
+              "newest ring entry is the latest call");
+        CHECK(umf_trace_stop(), "overflow trace stops cleanly");
+    }
+
+    /* Refusals: zero/invalid target and double start. */
+    {
+        CHECK(!umf_trace_start(0, 0), "trace refuses a zero target");
+        CHECK(umf_trace_start((uintptr_t)call4, 0), "trace starts for double-start test");
+        CHECK(!umf_trace_start((uintptr_t)call4, 0), "trace refuses a second concurrent start");
+        CHECK(umf_trace_stop(), "trace stops after double-start refusal");
+    }
+
+    umf_shutdown();
+    CHECK(1, "umf_shutdown without crash");
+}

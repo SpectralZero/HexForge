@@ -57,6 +57,7 @@ int main(void) {
     if (want("profiler"))        { printf("\n[profiler]\n");       run_profiler_tests(); }
     if (want("arch"))            { printf("\n[arch]\n");           run_arch_tests(); }
     if (want("asm"))             { printf("\n[asm]\n");            run_asm_tests(); }
+    if (want("trace"))           { printf("\n[trace]\n");          run_trace_tests(); }
 
     if (!g_suite_matched) {
         fprintf(stderr, "Error: Unknown test suite '%s' specified in UMF_TEST_ONLY.\n", getenv("UMF_TEST_ONLY"));

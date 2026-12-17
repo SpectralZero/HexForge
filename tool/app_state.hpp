@@ -343,6 +343,16 @@ struct App {
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
 
+    // ── Function call tracer (ADR-034) ─────────────────────────────────────
+    char traceAddr[160] = "";
+    int traceMaxCalls = 0;          // 0 = unlimited
+    bool traceRunning = false;
+    std::string traceLabel;
+    std::string traceStatus = "enter a function address or module+offset";
+    std::string traceJson;
+    std::string traceJsonPath;
+    int traceRecorded = 0;
+
     // ── Entity clustering from a seed (ADR-033) ────────────────────────────
     char clusterSeed[32] = "";
     char clusterObjectSize[16] = "80";     // hex bytes

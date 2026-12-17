@@ -853,3 +853,47 @@ valid unwind, mapping identity, exact byte state, and session identity.
 - **Alternatives:** Exact byte-equal scanning (rejected: misses per-instance
   data); unbounded scan (rejected: OOM/UI freeze risk); automatic bulk add
   (rejected: user must opt in per action).
+
+---
+
+<a id="adr-034"></a>
+## ADR-034 — Function call tracer: observation-only detour, lock-free ring, bounded analysis
+
+- **Date:** 2026-12-17
+- **Status:** Accepted
+- **Context:** Per-register argument histograms and return correlation for a
+  hot function cannot be done through Lua per call: the callback overhead and
+  lock traffic would distort the data and stall game threads. The tracer must
+  never change behavior (no argument mutation, no skip) and must not allocate
+  in the hook path.
+- **Decision:** `src/core/hooks/umf_trace.c` installs an observation-only
+  detour through the existing hook engine (`umf_register_hook_addr_relay`, a
+  trampoline slot with a relay cell, and `umf_apply_pending_batch`). The
+  generated stub saves RCX/RDX/R8/R9, XMM0..3 low 64 bits, RAX, RFLAGS and
+  RBX into a fixed 16-byte-aligned frame, calls `trace_enter(&args,
+  returnAddress, postStub)` (interlocked sequence reservation, per-thread
+  slot claim with a TLS fast path, fixed ring `TraceRingHit[16384]`), replaces
+  the caller return address with a post-return stub, restores every register
+  and tail-jumps to the installer's trampoline so stack-passed arguments are
+  untouched. The post stub captures RAX and XMM0 low 64 after the original
+  returns and calls `trace_on_return`, which fills the ring record and returns
+  the original return address. No mutex, allocation or Lua is on the path. The
+  call cap (`max_calls`, 0 = unlimited) is enforced with a compare-exchange on
+  the sequence counter, so an over-cap call records nothing yet still runs the
+  original. Analysis (`umf_trace_histogram` top-N, `umf_trace_timing`,
+  `umf_trace_correlation` 8-bucket r2, `umf_trace_write_json`) is bounded and
+  runs off the hot path. IPC exposes `traceStart`/`traceStop`/`traceStatus`/
+  `traceJson`/`traceReset`; the Studio Trace tab resolves `0x...` or
+  `module+offset`, starts/stops, renders top-5 bars per register, the return
+  histogram, strong correlations and timing, and saves JSON to
+  `%LOCALAPPDATA%\HexForge\traces\trace-<fn>.json`.
+- **Consequences:** `tests/test_trace.cpp` installs a trace on a C function,
+  calls it 1000 times with a known distribution, verifies exact register and
+  return histograms, timing, correlation, JSON, call cap, ring overflow and
+  stop/restore. The path never mutates or skips. Ring memory is a fixed BSS
+  array (no OOM). A target that cannot be patched is refused cleanly by the
+  existing hook installer.
+- **Alternatives:** Lua hook callback with inspection data (rejected: not an
+  argument distribution and pays Lua cost per call); allocating per call
+  (rejected: hot-path lock/alloc); mutating/skip mode (rejected: a tracer must
+  be invisible).

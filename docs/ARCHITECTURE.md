@@ -158,6 +158,7 @@ HexForge/
         umf_iat.c
         umf_profiler.c
         umf_thread_freezer.c
+        umf_trace.c
         umf_trampoline_builder.c
         umf_trampoline_pool.c
         umf_unwind.c
@@ -279,6 +280,7 @@ HexForge/
     ui_struct.cpp
     ui_struct.hpp
     ui_tabs.hpp
+    ui_trace.cpp
     ui_trainer.cpp
     ui_trainer.hpp
     ui_watch.cpp
@@ -357,6 +359,7 @@ HexForge/
     test_struct_codegen.hpp
     test_suite_selection.ps1
     test_timer_scale.cpp
+    test_trace.cpp
     test_trainer.cpp
     test_trainer.hpp
     test_trainer_layout.cpp
@@ -409,7 +412,7 @@ flowchart LR
   n11["src/sandbox"]
   n12["src/util"]
   n13["tool"]
-  n1 -->|13| n0
+  n1 -->|14| n0
   n2 --> n0
   n3 --> n0
   n3 --> n8
