@@ -216,6 +216,7 @@ add_executable(hexforge_tool WIN32
     tool/ui_wizard.cpp
     tool/ui_struct.cpp
     tool/ui_snapshot.cpp
+    tool/ui_health.cpp
     tool/ui_disasm.cpp
     tool/ui_autoasm.cpp
     tool/ui_scanner.cpp
@@ -237,6 +238,7 @@ add_executable(hexforge_tool WIN32
     tool/hook_expr.cpp
     tool/timer_scale.cpp
     tool/snapshot.cpp
+    tool/cheat_health.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tests/test_backend.cpp
@@ -256,7 +258,6 @@ add_executable(hexforge_tool WIN32
     tool/patch_admission.cpp
     tool/theme.cpp
     tool/fonts.cpp
-    tool/snapshot.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -295,6 +296,8 @@ add_executable(hexforge_trainer WIN32
     tool/code_effects.cpp
     tool/theme.cpp
     tool/fonts.cpp
+    tool/snapshot.cpp
+    tool/cheat_health.cpp
     src/mem/umf_asm.c
     tool/hexforge.rc
 )
@@ -335,6 +338,7 @@ add_executable(hexforge_data_test
     tests/test_hook_expr.cpp
     tests/test_timer_scale.cpp
     tests/test_snapshot.cpp
+    tests/test_cheat_health.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
@@ -349,6 +353,7 @@ add_executable(hexforge_data_test
     tool/hook_expr.cpp
     tool/timer_scale.cpp
     tool/snapshot.cpp
+    tool/cheat_health.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp
     tool/debug_controller.cpp

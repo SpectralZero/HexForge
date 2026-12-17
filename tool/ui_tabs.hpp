@@ -17,6 +17,17 @@ void draw_toasts(App& app);
 void draw_wizard_tab(App& app);
 void draw_struct_tab(App& app);
 void draw_snapshot_tab(App& app);
+
+// Cheat health + versioning (ADR-032, tool/ui_health.cpp).
+void health_validate_all(App& app);
+void health_validate_one(App& app, size_t index);
+void health_record_version(App& app, size_t index);
+void health_apply_suggestion(App& app, size_t index);
+void health_disable_cheat(App& app, size_t index);
+void health_dismiss(App& app, size_t index);
+void health_validate_on_attach(App& app);
+bool health_row_controls(App& app, size_t index);
+void health_draw_banner(App& app);
 void draw_disasm_tab(App& app);
 void draw_autoasm_tab(App& app);
 void draw_targets(App& app);

@@ -290,6 +290,46 @@ static std::string unesc_script(const std::string& in) {
     return o;
 }
 
+// #VERSION fields are hex byte lists; parse into bytes with a fixed bound.
+static bool parse_hex_bytes(const std::string& text, std::vector<uint8_t>& out, size_t limit) {
+    out.clear();
+    size_t at = 0;
+    while (at < text.size()) {
+        while (at < text.size() && text[at] == ' ') ++at;
+        if (at >= text.size()) break;
+        if (text[at] == '?' && at + 1 < text.size() && text[at + 1] == '?') {
+            out.push_back(0);
+            at += 2;
+            if (out.size() > limit) return false;
+            continue;
+        }
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        if (at + 1 >= text.size()) return false;
+        int hi = nib(text[at]), lo = nib(text[at + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back((uint8_t)((hi << 4) | lo));
+        at += 2;
+        if (out.size() > limit) return false;
+    }
+    return true;
+}
+
+static std::string format_hex_bytes(const std::vector<uint8_t>& bytes) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (i) out.push_back(' ');
+        out.push_back(hex[(bytes[i] >> 4) & 0xF]);
+        out.push_back(hex[bytes[i] & 0xF]);
+    }
+    return out;
+}
+
 static std::string module_utf8(const std::wstring& name) {
     if (name.empty() || name.size() > kMaxTrainerMetadata) return {};
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), (int)name.size(), nullptr, 0, nullptr, nullptr);
@@ -461,6 +501,34 @@ std::string serialize_trainer(const TrainerDoc& doc) {
             o += '\n';
         }
     }
+    for (size_t i = 0; i < doc.cheats.size(); ++i) {
+        const Cheat& vc = doc.cheats[i];
+        if (!vc.version.present) continue;
+        if (vc.version.tag.size() > 128 || vc.version.aob.size() > 64 || vc.version.aobMask.size() > 64 ||
+            vc.version.bytesAtMatch.size() > 64) return {};
+        std::string aobText;
+        for (size_t k = 0; k < vc.version.aob.size(); ++k) {
+            if (k) aobText.push_back(' ');
+            const bool fixed = k >= vc.version.aobMask.size() || vc.version.aobMask[k] != 0;
+            if (fixed) {
+                char b[4];
+                snprintf(b, sizeof(b), "%02X", vc.version.aob[k]);
+                aobText += b;
+            } else {
+                aobText += "??";
+            }
+        }
+        char head[256];
+        snprintf(head, sizeof(head), "#VERSION=%zu|%s|%08X|%08X|%08X|",
+                 i, sanitize(vc.version.tag).c_str(), (unsigned)vc.version.moduleTimeDateStamp,
+                 (unsigned)vc.version.moduleSizeOfImage, (unsigned)vc.version.exeHash32);
+        o += head;
+        o += aobText;
+        o += '|';
+        o += format_hex_bytes(vc.version.bytesAtMatch);
+        o += '\n';
+        if (o.size() > kMaxTrainerText) return {};
+    }
     for (const auto& c : doc.cheats) {
         // Built with std::string, not a fixed buffer: field 12 can hold a
         // multi-kilobyte cave script.
@@ -503,6 +571,8 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
     if (text.size() > kMaxTrainerText || text.find('\0') != text.npos) return fail("oversized text or embedded NUL");
     try {
         TrainerDoc parsed;
+        struct PendingVersion { size_t index; CheatVersion version; };
+        std::vector<PendingVersion> pendingVersions;
         bool sawHeader = false;
         std::string_view input(text);
         while (!input.empty()) {
@@ -523,7 +593,8 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 auto key = line.substr(1, eq - 1), value = line.substr(eq + 1);
                 std::string* dest = key == "TITLE" ? &parsed.title : key == "TARGET" ? &parsed.target
                     : key == "GITHUB" ? &parsed.github : key == "DISCORD" ? &parsed.discord
-                    : key == "AUTHOR" ? &parsed.author : key == "VERSION" ? &parsed.version
+                    : key == "AUTHOR" ? &parsed.author
+                    : key == "VERSION" && value.find('|') == value.npos ? &parsed.version
                     : key == "IMAGE" ? &parsed.imageName : nullptr;
                 if (dest) {
                     if (value.size() > kMaxTrainerMetadata || value.find('\r') != value.npos) return fail("invalid metadata");
@@ -531,6 +602,61 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 } else if (key == "THEME") {
                     if (value.size() > 32 || value.find('\r') != value.npos) return fail("invalid theme");
                     parsed.theme = theme_from_slug(value);
+                } else if (key == "VERSION") {
+                    // index|tag|TimeDateStamp|SizeOfImage|hash32|aob text|bytes hex
+                    std::string s(value);
+                    std::vector<std::string> parts;
+                    size_t start = 0;
+                    for (;;) {
+                        size_t bar = s.find('|', start);
+                        parts.push_back(s.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+                        if (bar == std::string::npos) break;
+                        start = bar + 1;
+                    }
+                    if (parts.size() != 7) return fail("malformed version record");
+                    uint64_t idx = 0, stamp = 0, image = 0, hash = 0;
+                    if (!parse_uint64(parts[0], 10, idx) || idx > kMaxTrainerEntries ||
+                        !parse_uint64(parts[2], 16, stamp) || stamp > UINT32_MAX ||
+                        !parse_uint64(parts[3], 16, image) || image > UINT32_MAX ||
+                        !parse_uint64(parts[4], 16, hash) || hash > UINT32_MAX)
+                        return fail("invalid version numbers");
+                    if (parts[1].size() > 128 || parts[1].find('\r') != std::string::npos)
+                        return fail("invalid version tag");
+                    CheatVersion cv;
+                    cv.tag = parts[1];
+                    cv.moduleTimeDateStamp = (uint32_t)stamp;
+                    cv.moduleSizeOfImage = (uint32_t)image;
+                    cv.exeHash32 = (uint32_t)hash;
+                    cv.aob.clear();
+                    cv.aobMask.clear();
+                    {
+                        size_t at = 0;
+                        while (at < parts[5].size()) {
+                            while (at < parts[5].size() && parts[5][at] == ' ') ++at;
+                            if (at >= parts[5].size()) break;
+                            if (at + 1 < parts[5].size() && parts[5][at] == '?' && parts[5][at + 1] == '?') {
+                                cv.aob.push_back(0);
+                                cv.aobMask.push_back(0);
+                                at += 2;
+                            } else {
+                                auto nib = [](char c) -> int {
+                                    if (c >= '0' && c <= '9') return c - '0';
+                                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                                    return -1;
+                                };
+                                if (at + 1 >= parts[5].size()) return fail("invalid version aob");
+                                int hi = nib(parts[5][at]), lo = nib(parts[5][at + 1]);
+                                if (hi < 0 || lo < 0) return fail("invalid version aob");
+                                cv.aob.push_back((uint8_t)((hi << 4) | lo));
+                                cv.aobMask.push_back(1);
+                                at += 2;
+                            }
+                        }
+                    }
+                    if (!parse_hex_bytes(parts[6], cv.bytesAtMatch, 64)) return fail("invalid version bytes");
+                    cv.present = true;
+                    pendingVersions.push_back({(size_t)idx, std::move(cv)});
                 } else if (key == "LAYOUT") {
                     // version|cols|bw|bh|spacing|accenthex|cheat:order:hidden,...
                     std::string s(value);
@@ -644,6 +770,10 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
             parsed.cheats.push_back(std::move(c));
         }
         if (!sawHeader && parsed.cheats.empty()) return fail("no trainer header or entries");
+        for (auto& pv : pendingVersions) {
+            if (pv.index >= parsed.cheats.size()) return fail("version record references a missing cheat");
+            parsed.cheats[pv.index].version = std::move(pv.version);
+        }
         out = std::move(parsed);
         return true;
     } catch (const std::bad_alloc&) {

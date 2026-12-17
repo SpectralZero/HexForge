@@ -15,6 +15,7 @@
 #include "ct_tree.hpp"
 #include "theme.hpp"
 #include "snapshot.hpp"
+#include "cheat_health.hpp"
 
 #include <windows.h>
 
@@ -340,6 +341,15 @@ struct App {
     bool hotkeysDirty = false;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
+
+    // ── Cheat health + versioning (ADR-032) ────────────────────────────────
+    std::vector<hx::CheatHealthReport> healthReports;
+    bool healthValidated = false;
+    bool healthBuildChanged = false;
+    uint32_t healthRecordedStamp = 0;
+    uint32_t healthLiveStamp = 0;
+    std::unordered_set<size_t> healthDismissed;
+    std::unordered_set<size_t> healthDisabled;
 
     // ── Snapshots + semantic diff (ADR-031) ────────────────────────────────
     // Read-only capture is done on a worker; snapshots persist as binary files

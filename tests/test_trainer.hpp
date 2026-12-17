@@ -45,3 +45,6 @@ void test_timer_scale(const std::function<void(bool, const std::string&)>& check
 
 // v2.0.0: snapshot capture, semantic diff and persistence (tests/test_snapshot.cpp).
 void test_snapshot(const std::wstring& directory, const std::function<void(bool, const std::string&)>& check);
+
+// v2.0.0: cheat health + versioning (tests/test_cheat_health.cpp).
+void test_cheat_health(const std::function<void(bool, const std::string&)>& check);

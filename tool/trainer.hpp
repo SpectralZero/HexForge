@@ -45,6 +45,17 @@ bool save_file(const std::wstring& path, std::string_view bytes, std::string* er
 // A single cheat entry.
 //   mode 0 = Toggle   : the hotkey flips Freeze on/off (god mode, infinite ammo).
 //   mode 1 = Set once : the hotkey writes `value` a single time (give 999 ammo).
+struct CheatVersion {
+    std::string tag;
+    uint32_t moduleTimeDateStamp = 0;
+    uint32_t moduleSizeOfImage = 0;
+    uint32_t exeHash32 = 0;
+    std::vector<uint8_t> aob;           // recorded pattern bytes (masked bytes are 0)
+    std::vector<uint8_t> aobMask;       // 1 = fixed byte, 0 = wildcard (?)
+    std::vector<uint8_t> bytesAtMatch;  // bytes observed at the match
+    bool present = false;
+};
+
 struct Cheat {
     uintptr_t addr = 0;
     int type = 2;            // ScanType index (int32)
@@ -63,6 +74,7 @@ struct Cheat {
     std::string scriptOff;   // kind 5: the DISABLE Lua chunk (run when the cheat is switched off)
     bool advanced = false;   // kind 4: the author explicitly accepted unproven injection
     PtrChain pointer;        // kind 3: module-relative root and signed dereference offsets
+    CheatVersion version;    // optional #VERSION block record (ADR-032); absent in old docs
 
     // transient runtime state for code patches (never serialized)
     uintptr_t rtAddr = 0;

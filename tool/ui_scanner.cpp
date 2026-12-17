@@ -85,6 +85,7 @@ void draw_targets(App& app) {
             app.patches.clear();
             cancel_scalar_edit(app);
             cancel_struct_edit(app);
+            health_validate_on_attach(app);
         } else {
             app.addlog("attach failed: " + err);
         }

@@ -783,3 +783,39 @@ valid unwind, mapping identity, exact byte state, and session identity.
   deltas and noisy adjacent blocks); in-process diff cache (rejected: stale
   after target exit); guessing field types from bytes (rejected: violates the
   no-guess rule for labels).
+
+---
+
+<a id="adr-032"></a>
+## ADR-032 — Cheats carry optional version records; health is read-only validation
+
+- **Date:** 2026-12-17
+- **Status:** Accepted
+- **Context:** A saved trainer silently breaks when the game is patched. The
+  user needs to see which cheats broke, why, and what the new bytes look like,
+  without the tool editing signatures on its own or refusing to open an old
+  document.
+- **Decision:** `hx::Cheat` gains an optional `CheatVersion` record (tag,
+  module TimeDateStamp, SizeOfImage, FNV-1a exe hash, recorded AOB bytes with
+  a wildcard mask, and bytes at match). `#VERSION=<index>|<tag>|<stamp>|
+  <image>|<hash>|<aob>|<bytes>` blocks serialize after `#LAYOUT` and before
+  rows; documents without a version record load unchanged and validate as
+  health `unknown`. Validation (`tool/cheat_health.cpp`) is strictly read-only:
+  it prefetches each module's PE build once, matches AOBs through the existing
+  executable-only pattern finder, compares live bytes with the record, and
+  reports healthy/changed/broken/paused/unknown with first diff offset, new
+  bytes and (when near-match bytes are found in a bounded window around the
+  live site, or otherwise the live bytes) a suggested AOB. A differing module
+  TimeDateStamp raises a "game version changed" banner and lists affected
+  cheats. The Trainer tab gets a Health column with a per-row detail popup
+  whose Update AOB / Disable cheat / Dismiss actions run only on an explicit
+  click. The exported runner validates on attach and shows the same Health
+  column.
+- **Consequences:** Old `.hexforge` files stay readable and are never refused
+  for lacking metadata. A suggestion is never applied automatically, and a
+  broken document still loads and is reported rather than blocked. The pure
+  logic is shared by Studio, runner and `tests/test_cheat_health.cpp`.
+- **Alternatives:** Auto-rewriting AOBs on attach (rejected: silent signature
+  changes could target the wrong code); refusing documents with stale builds
+  (rejected: loses the user's work); embedding a full disassembler diff
+  (rejected: the byte diff + near-match suggestion is enough and stays bounded).

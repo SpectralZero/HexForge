@@ -11,6 +11,7 @@
 
 #include "backend.hpp"
 #include "trainer.hpp"
+#include "cheat_health.hpp"
 #include "theme.hpp"
 #include "brand.hpp"
 #include "fonts.hpp"
@@ -201,7 +202,33 @@ struct Runner {
     std::string status = "looking for game...";
     bool attached = false;
     double nextProbe = 0.0;   // seconds; throttle attach / liveness probing
+    std::vector<hx::CheatHealthReport> health;
+    bool healthValidated = false;
+    bool healthBuildChanged = false;
+    uint32_t healthRecordedStamp = 0;
+    uint32_t healthLiveStamp = 0;
 };
+
+static const char* runner_health_glyph(hx::CheatHealth h) {
+    switch (h) {
+        case hx::CheatHealth::Healthy: return "OK";
+        case hx::CheatHealth::Changed: return "!";
+        case hx::CheatHealth::Broken: return "X";
+        case hx::CheatHealth::Paused: return "||";
+        case hx::CheatHealth::Unknown: return "?";
+    }
+    return "?";
+}
+
+static void runner_validate_health(Runner& r) {
+    if (!r.target.attached()) return;
+    auto summary = hx::validate_trainer_health(r.target, r.doc);
+    r.health = std::move(summary.reports);
+    r.healthBuildChanged = summary.moduleBuildChanged;
+    r.healthRecordedStamp = summary.recordedTimeDateStamp;
+    r.healthLiveStamp = summary.liveTimeDateStamp;
+    r.healthValidated = true;
+}
 
 static Runner* g_run = nullptr;
 static HWND    g_hwnd = nullptr;
@@ -358,6 +385,7 @@ static void maintain_attach(Runner& r, double now) {
     }
     if (r.target.attach(pid, err)) {
         r.attached = true;
+        runner_validate_health(r);
         hx::reset_code_cheat_state(r.doc.cheats);   // fresh process, fresh patches
         r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) + ")";
     } else {
@@ -567,6 +595,15 @@ static void draw(Runner& r) {
             r.status = r.target.retry_debugger_cleanup(&error) ? "debugger ownership recovered" : "debugger retry pending: " + error;
         }
     }
+    if (r.healthBuildChanged) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.35f, 0.25f, 0.05f, 0.85f));
+        ImGui::BeginChild("##versionbanner", ImVec2(0, 46), true);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                           "Game version changed: recorded build %u, live build %u - validate the cheats below.",
+                           r.healthRecordedStamp, r.healthLiveStamp);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
     ImGui::Separator();
 
     // ── Main content: left panel (game image + links) | right panel (cheats) ─
@@ -651,9 +688,10 @@ static void draw(Runner& r) {
         if (r.doc.cheats.empty()) {
             ImGui::TextWrapped("This trainer has no cheats embedded.");
         } else {
-            if (ImGui::BeginTable("cheats", 5,
+            if (ImGui::BeginTable("cheats", 6,
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
                                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Health", ImGuiTableColumnFlags_WidthFixed, 58);
                 ImGui::TableSetupColumn("Feature", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 54);
                 ImGui::TableSetupColumn("Now", ImGuiTableColumnFlags_WidthFixed, 96);
@@ -671,8 +709,19 @@ static void draw(Runner& r) {
                                            (c.freeze && c.mode == 0) ? IM_COL32(24, 54, 36, 120)
                                                                      : IM_COL32(0, 0, 0, 0));
                     ImGui::PushID((int)i);
-
                     ImGui::TableSetColumnIndex(0);
+                    {
+                        hx::CheatHealth h = i < r.health.size() ? r.health[i].health : hx::CheatHealth::Unknown;
+                        ImVec4 col = h == hx::CheatHealth::Healthy ? ImVec4(0.24f, 0.86f, 0.52f, 1)
+                                   : h == hx::CheatHealth::Changed ? ImVec4(1.0f, 0.71f, 0.33f, 1)
+                                   : h == hx::CheatHealth::Broken ? ImVec4(1.0f, 0.4f, 0.4f, 1)
+                                   : ImVec4(0.65f, 0.68f, 0.78f, 1);
+                        ImGui::TextColored(col, "%s", runner_health_glyph(h));
+                        if (ImGui::IsItemHovered() && i < r.health.size())
+                            ImGui::SetTooltip("%s - %s", hx::cheat_health_name(h), r.health[i].detail.c_str());
+                    }
+
+                    ImGui::TableSetColumnIndex(1);
                     if (c.mode == 0 && c.freeze)
                         ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "* %s", c.label);
                     else
@@ -685,10 +734,10 @@ static void draw(Runner& r) {
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.note);
                     }
 
-                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TableSetColumnIndex(2);
                     ImGui::TextUnformatted(c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
 
-                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TableSetColumnIndex(3);
                     hx::push_code_font();
                     if (hx::is_lua_cheat(c))
                         ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "Studio only");
@@ -706,7 +755,7 @@ static void draw(Runner& r) {
                     if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
 
                     // Editable amount: change ammo/money here without recreating anything.
-                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TableSetColumnIndex(4);
                     ImGui::SetNextItemWidth(-1);
                     if (c.kind == 2) ImGui::TextDisabled("script");
                     else if (c.kind == 5) ImGui::TextDisabled("lua");
@@ -714,7 +763,7 @@ static void draw(Runner& r) {
                     else ImGui::InputText("##v", c.value, sizeof(c.value));
                     hx::pop_code_font();
 
-                    ImGui::TableSetColumnIndex(4);
+                    ImGui::TableSetColumnIndex(5);
                     if (!ok || hx::is_lua_cheat(c)) ImGui::BeginDisabled();
                     if (c.mode == 0 || hx::is_code_cheat(c)) {
                         if (c.rtRecoveryPending && hx::is_code_cheat(c)) {

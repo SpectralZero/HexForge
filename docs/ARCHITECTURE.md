@@ -215,6 +215,8 @@ HexForge/
     backend.cpp
     backend.hpp
     brand.hpp
+    cheat_health.cpp
+    cheat_health.hpp
     code_effects.cpp
     code_effects.hpp
     ct_import.cpp
@@ -262,6 +264,7 @@ HexForge/
     trainer_runner.cpp
     ui_autoasm.cpp
     ui_disasm.cpp
+    ui_health.cpp
     ui_help.cpp
     ui_log.cpp
     ui_memorymap.cpp
@@ -300,6 +303,7 @@ HexForge/
     test_asm.c
     test_backend.cpp
     test_backend.hpp
+    test_cheat_health.cpp
     test_completing_debugger.hpp
     test_crash.c
     test_ct.c

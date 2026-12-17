@@ -536,6 +536,12 @@ void draw_trainer_tab(App& app) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Check every AOB and pointer cheat against the attached target.\n"
                           "Shows which ones broke and why. Script cheats need a live apply to check.");
+    ImGui::SameLine();
+    if (!attached) ImGui::BeginDisabled();
+    if (ImGui::Button("Validate All")) health_validate_all(app);
+    if (!attached) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Validate every cheat against the live game build and report broken cheats with a suggested AOB.");
     ImGui::SameLine(); if (ImGui::Button("All OFF")) { for (auto& c : app.cheats) c.freeze = false; }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));
@@ -677,12 +683,14 @@ void draw_trainer_tab(App& app) {
         return;
     }
 
+    health_draw_banner(app);
     const char* types[] = { "int8", "int16", "int32", "int64", "float", "double" };
     const char* hks[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9" };
     const char* modes[] = { "Toggle", "Set once" };
     int removeIdx = -1;
     ImGui::BeginChild("trainerc", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("tr", 9, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
+    if (ImGui::BeginTable("tr", 10, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY)) {
+        ImGui::TableSetupColumn("Health", ImGuiTableColumnFlags_WidthFixed, 118);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 130);
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 110);
         ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 70);
@@ -698,9 +706,11 @@ void draw_trainer_tab(App& app) {
             ImGui::TableNextRow();
             ImGui::PushID((int)i);
             ImGui::TableSetColumnIndex(0);
+            health_row_controls(app, i);
+            ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-1);
             ImGui::InputText("##n", c.label, sizeof(c.label));
-            ImGui::TableSetColumnIndex(1);
+            ImGui::TableSetColumnIndex(2);
             char ab[20];
             uintptr_t valueAddr = c.kind == 3 ? (attached ? c.rtAddr : 0) : c.addr;
             snprintf(ab, sizeof(ab), "%llX", (unsigned long long)(c.kind == 1 ? c.rtAddr : valueAddr));
@@ -728,7 +738,7 @@ void draw_trainer_tab(App& app) {
             }
             if (c.kind == 3 && ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", hx::format_pointer_chain(c.pointer).c_str());
-            ImGui::TableSetColumnIndex(2);
+            ImGui::TableSetColumnIndex(3);
             if (c.kind == 2) {
                 ImGui::TextColored(ImVec4(0.72f, 0.55f, 1.0f, 1), "script");
             } else if (c.kind == 5) {
@@ -739,7 +749,7 @@ void draw_trainer_tab(App& app) {
                 ImGui::SetNextItemWidth(-1);
                 ImGui::Combo("##t", &c.type, types, 6);
             }
-            ImGui::TableSetColumnIndex(3);
+            ImGui::TableSetColumnIndex(4);
             if (hx::is_code_cheat(c))
                 ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
                                    c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
@@ -751,20 +761,20 @@ void draw_trainer_tab(App& app) {
             else
                 ImGui::TextUnformatted(attached && valueAddr ? fmtValueAt(app.target, valueAddr, scanTypeOf(c.type)).c_str() : "??");
             if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
-            ImGui::TableSetColumnIndex(4);
+            ImGui::TableSetColumnIndex(5);
             ImGui::SetNextItemWidth(-1);
             if (c.kind == 2) ImGui::TextDisabled("script");
             else if (c.kind == 5) ImGui::TextDisabled("lua");
             else if (c.kind == 4 && !cheat_declares_dynamic_var(c)) ImGui::TextDisabled("author code");
             else ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
-            ImGui::TableSetColumnIndex(5);
+            ImGui::TableSetColumnIndex(6);
             if (hx::is_code_cheat(c) || c.kind == 5) {
                 ImGui::TextDisabled("toggle");
             } else {
                 ImGui::SetNextItemWidth(-1);
                 ImGui::Combo("##m", &c.mode, modes, 2);
             }
-            ImGui::TableSetColumnIndex(6);
+            ImGui::TableSetColumnIndex(7);
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::BeginDisabled();
             // An unacknowledged raw detour cannot be switched on at all: the
             // checkbox is disabled rather than being allowed ON for a frame and
@@ -788,7 +798,7 @@ void draw_trainer_tab(App& app) {
                     ImGui::SetTooltip("Connect to the injected runtime first; a Lua cheat runs through it.");
             }
             if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::EndDisabled();
-            ImGui::TableSetColumnIndex(7);
+            ImGui::TableSetColumnIndex(8);
             int hi = hk_index(c.hotkey);
             int hmod = hx::hk_mods_index(hx::hk_mods_of(c.hotkey));
             ImGui::SetNextItemWidth(-1);
@@ -806,7 +816,7 @@ void draw_trainer_tab(App& app) {
             }
             if (c.hotkey && ImGui::IsItemHovered())
                 ImGui::SetTooltip("Bound as: %s", hx::hk_name(c.hotkey).c_str());
-            ImGui::TableSetColumnIndex(8);
+            ImGui::TableSetColumnIndex(9);
             if (hx::is_value_cheat(c)) {
                 if (ImGui::SmallButton("Set")) set_cheat_value(app, c);
                 ImGui::SameLine();
@@ -927,6 +937,11 @@ void draw_trainer_tab(App& app) {
                     ImGui::TextDisabled("Code SIGNATURE - hex bytes + ?? wildcards, not an address.");
                     ImGui::SetNextItemWidth(340);
                     ImGui::InputText("##aob", c.aob, sizeof(c.aob));
+                    if (ImGui::Button("Record version (AOB + bytes)")) health_record_version(app, i);
+                    if (c.version.present)
+                        ImGui::TextDisabled("recorded %s, stamp %08X, bytes %s", c.version.tag.c_str(),
+                                            (unsigned)c.version.moduleTimeDateStamp,
+                                            hx::format_aob_bytes(c.version.bytesAtMatch).c_str());
                     ImGui::TextDisabled("NOPs %s byte(s) at the match. Get this from Find Writes -> 'Make AOB'.", c.value);
                     ImGui::TextDisabled("Restart-proof: the pattern is re-found each session, then NOP'd.");
                     ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1),
