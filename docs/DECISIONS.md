@@ -819,3 +819,37 @@ valid unwind, mapping identity, exact byte state, and session identity.
   changes could target the wrong code); refusing documents with stale builds
   (rejected: loses the user's work); embedding a full disassembler diff
   (rejected: the byte diff + near-match suggestion is enough and stays bounded).
+
+---
+
+<a id="adr-033"></a>
+## ADR-033 — Entity clustering from a seed is a read-only weighted field match
+
+- **Date:** 2026-12-17
+- **Status:** Accepted
+- **Context:** After finding one object (for example `[rcx]` from a Find Writes
+  hit), the user wants every other object of the same type in writable memory
+  without hand-writing scans. A naive byte-equal scan misses objects whose
+  per-instance fields differ, and an unbounded scan could produce thousands of
+  candidates or freeze the UI.
+- **Decision:** `tool/cluster.hpp`/`cluster.cpp` sample heuristic fields in
+  8-byte lanes around the seed (linked pointers, plausible floats, int32s,
+  0/1 flags), assign distinguishing weights (pointers 2.0, floats 1.5,
+  non-trivial ints 1.0, zeros/ones/flags 0.25), scan bounded writable memory
+  for a distinctive needle value (pointer/float/int) to form candidate object
+  bases, score each candidate by the weighted matched-field fraction plus a
+  0.15 surrounding-byte similarity bonus, and sort by score. The seed itself is
+  included once at score 1.0. Results are capped at 200 matches; a larger set
+  or a cap above 200 is refused with a clear error. Entry points are the Find
+  Writes register context menu (`Cluster [rcx]` on the offset-0 register) and
+  the Struct tab's "Cluster this object" button. The Cluster tab shows seed
+  fields, match table (address/score/field fraction/bytes/preview) filtered by
+  score >= 0.8, and bulk Set all / Freeze all / Add all to Trainer / Copy all
+  addresses actions that run only on an explicit click. The scan runs on a
+  worker thread with cancel; nothing is written to the seed or candidates.
+- **Consequences:** Clustering is read-only, bounded and cancellable, and
+  works on fake targets in `tests/test_cluster.cpp` (5 identical structs found
+  and scored >= 0.9; >200 refused).
+- **Alternatives:** Exact byte-equal scanning (rejected: misses per-instance
+  data); unbounded scan (rejected: OOM/UI freeze risk); automatic bulk add
+  (rejected: user must opt in per action).

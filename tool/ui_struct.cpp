@@ -592,6 +592,18 @@ void draw_struct_tab(App& app) {
         ImGui::SetTooltip("Layouts are per-class, not per-address: name the fields once,\n"
                           "then load them onto any object of that type next session.");
     ImGui::SameLine();
+    if (!attached || !base) ImGui::BeginDisabled();
+    if (ImGui::Button("Cluster this object")) {
+        if (app.clusterBusy.load()) app.addlog("cluster: a scan is already running");
+        else {
+            cluster_start(app, base);
+            app.pendingTab = "Cluster";
+        }
+    }
+    if (!attached || !base) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Find all same-type objects in writable memory from this object as the seed.");
+    ImGui::SameLine();
     if (ImGui::Button("+ field")) struct_add_field(app);
     ImGui::SameLine();
     if (app.structFields.empty()) ImGui::BeginDisabled();

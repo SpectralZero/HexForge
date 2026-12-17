@@ -18,6 +18,10 @@ void draw_wizard_tab(App& app);
 void draw_struct_tab(App& app);
 void draw_snapshot_tab(App& app);
 
+// Entity clustering from a seed (ADR-033, tool/ui_cluster.cpp).
+void draw_cluster_tab(App& app);
+void cluster_start(App& app, uintptr_t seed);
+
 // Cheat health + versioning (ADR-032, tool/ui_health.cpp).
 void health_validate_all(App& app);
 void health_validate_one(App& app, size_t index);

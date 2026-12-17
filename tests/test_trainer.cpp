@@ -440,6 +440,7 @@ int main() {
             test_timer_scale(check);
             test_snapshot(directory.substr(0, slash + 1), check);
             test_cheat_health(check);
+            test_cluster(check);
             test_overlay_model(check);
             test_backend(check);
             test_debug_controller(check);

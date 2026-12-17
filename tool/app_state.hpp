@@ -16,6 +16,7 @@
 #include "theme.hpp"
 #include "snapshot.hpp"
 #include "cheat_health.hpp"
+#include "cluster.hpp"
 
 #include <windows.h>
 
@@ -341,6 +342,24 @@ struct App {
     bool hotkeysDirty = false;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
+
+    // ── Entity clustering from a seed (ADR-033) ────────────────────────────
+    char clusterSeed[32] = "";
+    char clusterObjectSize[16] = "80";     // hex bytes
+    char clusterSetValue[32] = "";
+    int clusterSetType = 2;                // ScanType index
+    float clusterMinScore = 0.8f;
+    hx::ClusterResult clusterResult;
+    std::string clusterStatus = "enter a seed address or use Find Writes -> Cluster [rcx]";
+    std::thread clusterThread;
+    std::atomic<bool> clusterBusy{false};
+    std::atomic<bool> clusterCancel{false};
+    std::atomic<bool> clusterDone{false};
+    std::mutex clusterMtx;
+    hx::ClusterResult clusterPending;
+    std::string clusterPendingStatus;
+    bool clusterPendingError = false;
+    std::vector<bool> clusterFrozen;
 
     // ── Cheat health + versioning (ADR-032) ────────────────────────────────
     std::vector<hx::CheatHealthReport> healthReports;

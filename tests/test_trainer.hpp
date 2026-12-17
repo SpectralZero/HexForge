@@ -48,3 +48,6 @@ void test_snapshot(const std::wstring& directory, const std::function<void(bool,
 
 // v2.0.0: cheat health + versioning (tests/test_cheat_health.cpp).
 void test_cheat_health(const std::function<void(bool, const std::string&)>& check);
+
+// v2.0.0: entity clustering from a seed (tests/test_cluster.cpp).
+void test_cluster(const std::function<void(bool, const std::string&)>& check);

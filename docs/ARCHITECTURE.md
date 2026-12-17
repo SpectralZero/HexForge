@@ -217,6 +217,8 @@ HexForge/
     brand.hpp
     cheat_health.cpp
     cheat_health.hpp
+    cluster.cpp
+    cluster.hpp
     code_effects.cpp
     code_effects.hpp
     ct_import.cpp
@@ -263,6 +265,7 @@ HexForge/
     trainer_layout.hpp
     trainer_runner.cpp
     ui_autoasm.cpp
+    ui_cluster.cpp
     ui_disasm.cpp
     ui_health.cpp
     ui_help.cpp
@@ -304,6 +307,7 @@ HexForge/
     test_backend.cpp
     test_backend.hpp
     test_cheat_health.cpp
+    test_cluster.cpp
     test_completing_debugger.hpp
     test_crash.c
     test_ct.c

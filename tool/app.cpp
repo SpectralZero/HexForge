@@ -298,6 +298,8 @@ static bool prepare_app_close() noexcept {
     if (app.aaThread.joinable()) app.aaThread.join();
     app.snapshotCancel = true;
     if (app.snapshotThread.joinable()) app.snapshotThread.join();
+    app.clusterCancel = true;
+    if (app.clusterThread.joinable()) app.clusterThread.join();
     std::string error;
     bool stopped = app.watch.stop(&error);
     if (stopped) stopped = app.target.retry_debugger_cleanup(&error);
@@ -1190,6 +1192,16 @@ static void drawFindWrites(App& app) {
                         struct_analyze(app, address);
                         app.pendingTab = "Struct";
                     }
+                    if (offset == 0 && !strcmp(reg.name, "rcx")) {
+                        std::snprintf(label, sizeof(label), "Cluster [rcx]");
+                        if (ImGui::MenuItem(label, nullptr, false, representable && address)) {
+                            if (app.clusterBusy.load()) app.addlog("cluster: a scan is already running");
+                            else {
+                                cluster_start(app, address);
+                                app.pendingTab = "Cluster";
+                            }
+                        }
+                    }
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Disasm writer")) {
@@ -1539,6 +1551,7 @@ static void drawUI(App& app) {
         page("Hex", tabFlags("Hex"), draw_hex_tab);
         page("Struct", tabFlags("Struct"), draw_struct_tab);
         page("Snapshots", tabFlags("Snapshots"), draw_snapshot_tab);
+        page("Cluster", tabFlags("Cluster"), draw_cluster_tab);
         page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, draw_modules_tab);
         page("Runtime", 0, draw_runtime_tab);
