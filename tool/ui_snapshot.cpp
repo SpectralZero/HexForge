@@ -91,9 +91,18 @@ void start_capture(App& app, const hx::SnapshotCaptureOptions& options) {
             isError = true;
         } else {
             char msg[256];
-            snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s)",
-                     result.snapshot.name.c_str(), result.snapshot.scopeLabel.c_str(),
-                     result.snapshot.regions.size(), hx::format_snapshot_size(result.snapshot.totalBytes).c_str());
+            if (result.snapshot.partial) {
+                snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s; partial: %s unreadable)",
+                         result.snapshot.name.c_str(), result.snapshot.scopeLabel.c_str(),
+                         result.snapshot.regions.size(),
+                         hx::format_snapshot_size(result.snapshot.totalBytes).c_str(),
+                         hx::format_snapshot_size(result.snapshot.unreadableBytes).c_str());
+            } else {
+                snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s)",
+                         result.snapshot.name.c_str(), result.snapshot.scopeLabel.c_str(),
+                         result.snapshot.regions.size(),
+                         hx::format_snapshot_size(result.snapshot.totalBytes).c_str());
+            }
             status = msg;
         }
         {
@@ -490,6 +499,28 @@ void draw_snapshot_tab(App& app) {
     }
     ImGui::TextDisabled("%zu changed block%s%s", rows.size(), rows.size() == 1 ? "" : "s",
                         app.snapshotDiffReady ? "" : " (capture two snapshots and diff)");
+    if (!rows.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Copy all diff blocks")) {
+            std::string clip;
+            const size_t limit = (std::min)(rows.size(), (size_t)5000);
+            clip.reserve(limit * 64);
+            for (size_t ri = 0; ri < limit; ++ri) {
+                const SnapshotChange& c = *rows[ri];
+                char line[160];
+                snprintf(line, sizeof(line), "%016llX\t%uB\t%s\t%s\t%s\t%s -> %s\n",
+                         (unsigned long long)c.addr, c.length,
+                         hx::snapshot_group_name(c.group),
+                         hx::snapshot_value_kind_name(c.kind),
+                         c.fieldName.empty() ? "-" : c.fieldName.c_str(),
+                         bytes_to_hex(c.oldBytes, 8).c_str(),
+                         bytes_to_hex(c.newBytes, 8).c_str());
+                clip += line;
+            }
+            ImGui::SetClipboardText(clip.c_str());
+            app.toast("copied " + std::to_string(limit) + " diff block(s)");
+        }
+    }
 
     ImGui::BeginChild("snapdiff", ImVec2(0, 0), true);
     if (ImGui::BeginTable("sdifftbl", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |

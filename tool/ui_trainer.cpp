@@ -542,6 +542,11 @@ void draw_trainer_tab(App& app) {
     if (!attached) ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Validate every cheat against the live game build and report broken cheats with a suggested AOB.");
+    static int healthFilter = 0; // 0 = All, 1 = Healthy only, 2 = Issues only
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(115);
+    const char* healthFilterNames[] = { "Health: All", "Healthy only", "Issues only" };
+    ImGui::Combo("##health-filter", &healthFilter, healthFilterNames, 3);
     ImGui::SameLine(); if (ImGui::Button("All OFF")) { for (auto& c : app.cheats) c.freeze = false; }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));
@@ -702,6 +707,11 @@ void draw_trainer_tab(App& app) {
         ImGui::TableSetupColumn("");
         ImGui::TableHeadersRow();
         for (size_t i = 0; i < app.cheats.size(); ++i) {
+            if (healthFilter != 0 && i < app.healthReports.size()) {
+                const hx::CheatHealth h = app.healthReports[i].health;
+                if (healthFilter == 1 && h != hx::CheatHealth::Healthy) continue;
+                if (healthFilter == 2 && h != hx::CheatHealth::Changed && h != hx::CheatHealth::Broken) continue;
+            }
             Cheat& c = app.cheats[i];
             ImGui::TableNextRow();
             ImGui::PushID((int)i);
