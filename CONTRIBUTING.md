@@ -18,7 +18,7 @@ games or to harass anyone.
 
 ## Development setup
 
-See the **Build** section of the [README](README.md). Short version:
+See the **Build** section of the [README](README.md) for prerequisites and build details. You need CMake 3.25 or newer, Visual Studio 2022 with the Desktop development with C++ workload, and vcpkg.
 
 ```powershell
 $env:VCPKG_ROOT = "C:\path\to\vcpkg"
@@ -26,7 +26,12 @@ cmake --preset x64-debug
 cmake --build build --config Debug
 ```
 
-Use the `x64-release` preset for performance-sensitive testing.
+### Release build with debug information
+
+```powershell
+cmake --preset x64-release
+cmake --build build --config RelWithDebInfo
+```
 
 ## Project layout
 
@@ -40,7 +45,7 @@ Use the `x64-release` preset for performance-sensitive testing.
 
 ## Coding guidelines
 
-- Match the surrounding style. The runtime is C11; the tool is C++17. Avoid new dependencies
+- Match the surrounding style. The project uses the C17 standard for C code and C++20 for C++ code. Avoid new dependencies
   unless they are added to `vcpkg.json` and justified in the issue.
 - **If you add, move or rename a file, run `.\tools\update_map.ps1` and commit the regenerated
   `docs/SYMBOLS.md` and `docs/ARCHITECTURE.md`.** CI runs the same check with `-Check`; a stale
@@ -53,7 +58,7 @@ Use the `x64-release` preset for performance-sensitive testing.
 
 ## Tests
 
-Run the full suite before opening a pull request; all of it must pass:
+Run the default local test suites before opening a pull request. These include the core runtime suite and the native debugger suite:
 
 ```powershell
 .\build\Debug\hexforge_data_test.exe           # data/backend/model suite
@@ -73,6 +78,27 @@ Guidelines:
 - Prefer targeted, deterministic tests over timing-dependent ones. If a test needs a live target,
   use the provided fixtures rather than a real game.
 - If a check is environment-dependent (e.g. spawning a 32-bit process), document it in the test.
+
+### CI checks
+
+The CI workflow runs on Windows x64 using the `RelWithDebInfo` configuration.
+
+**Required CI checks:**
+- Build
+- Data / backend suite (core)
+- Patch admission suite
+- Controller suite
+- UI stack suite
+- Injection ownership suite
+- Code-write probe
+- 32-bit detection probe
+- Scan benchmark / equivalence
+
+**Advisory CI checks:**
+- Native debugger suite
+- Runtime suite
+
+Advisory checks use `continue-on-error`, so failures are reported but do not fail the overall CI workflow. Required checks must pass for the workflow to succeed.
 
 ## Pull request checklist
 

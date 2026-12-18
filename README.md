@@ -128,7 +128,7 @@ To add a tab: put the renderer in a new `tool/ui_<name>.cpp`, declare it in `too
 
 - Windows 10/11 x64
 - Visual Studio 2022 (Build Tools or full IDE) with the **Desktop development with C++** workload
-- [CMake](https://cmake.org/) ≥ 3.21
+- [CMake](https://cmake.org/) ≥ 3.25
 - [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set
 
 Dependencies (Zydis, Lua 5.4, Dear ImGui with DX11/Win32 backends) are pinned in
@@ -154,6 +154,11 @@ Primary artifacts land in `build\Debug\` (or `build\RelWithDebInfo\`):
 - `hexforge_tool.exe` — the Studio
 - `umf_runtime.dll` — the injectable runtime
 - `hexforge_trainer.exe` — trainer template used by **Export Trainer**
+
+### Language standards
+
+- C source files use the **C17** standard.
+- C++ source files use the **C++20** standard.
 
 > Tip: build the Studio and the trainer template before exporting, so the exporter can embed
 > your document into a current `hexforge_trainer.exe`.
