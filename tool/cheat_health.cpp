@@ -43,6 +43,11 @@ std::string utf8_from_wide(const std::wstring& w) {
 // A cheat's AOB is the recorded `aob` field for kind 1/4; for kind 2 scripts
 // there is no direct pattern, so it stays Paused. Value/pointer cheats carry
 // only build metadata (health by build match, otherwise Unknown).
+bool aob_has_fixed_byte(const std::vector<bool>& mask) {
+    for (bool m : mask) if (m) return true;
+    return false;
+}
+
 const char* cheat_module_name(const Cheat& c) {
     return c.kind == 4 && c.module[0] ? c.module : "";
 }
@@ -164,7 +169,7 @@ bool capture_cheat_version(const Target& target, const Cheat& cheat, CheatVersio
     if (cheat.aob[0]) {
         std::vector<uint8_t> pattern;
         std::vector<bool> mask;
-        if (parse_aob(cheat.aob, pattern, mask)) {
+        if (parse_aob(cheat.aob, pattern, mask) && aob_has_fixed_byte(mask)) {
             v.aob = pattern;
             v.aobMask.reserve(mask.size());
             for (bool m : mask) v.aobMask.push_back(m ? 1 : 0);
@@ -251,6 +256,11 @@ CheatHealthReport validate_cheat_health(const Target& target, const Cheat& cheat
                 r.detail = "AOB pattern is not valid hex with ?? wildcards";
                 return r;
             }
+            if (!aob_has_fixed_byte(mask)) {
+                r.health = CheatHealth::Broken;
+                r.detail = "AOB pattern must contain at least one fixed byte";
+                return r;
+            }
             size_t count = 0;
             uintptr_t site = target.pattern_find(pattern, mask, 0, 0, 2, true, &count);
             if (!site || count == 0) {
@@ -285,6 +295,7 @@ CheatHealthReport validate_cheat_health(const Target& target, const Cheat& cheat
         }
         r.health = CheatHealth::Unknown;
         r.detail = cheat.kind == 2 ? "no recorded version; script cheats need a live apply to check"
+                 : cheat.kind == 5 ? "no recorded version; Lua cheats run in the runtime sandbox"
                                    : "no recorded version in this document";
         return r;
     }
@@ -314,6 +325,11 @@ CheatHealthReport validate_cheat_health(const Target& target, const Cheat& cheat
         if (!parse_aob(cheat.aob, pattern, mask)) {
             r.health = CheatHealth::Broken;
             r.detail = "AOB pattern is not valid hex with ?? wildcards";
+            return r;
+        }
+        if (!aob_has_fixed_byte(mask)) {
+            r.health = CheatHealth::Broken;
+            r.detail = "AOB pattern must contain at least one fixed byte";
             return r;
         }
         r.oldAob = pattern;
@@ -366,9 +382,12 @@ CheatHealthReport validate_cheat_health(const Target& target, const Cheat& cheat
         return r;
     }
 
-    if (cheat.kind == 2) {
+    if (cheat.kind == 2 || cheat.kind == 5) {
         r.health = r.buildChanged ? CheatHealth::Changed : CheatHealth::Paused;
-        if (r.detail.empty()) r.detail = "script cheat: build matches; live apply not run";
+        if (r.detail.empty()) {
+            r.detail = cheat.kind == 5 ? "Lua cheat: build matches; live script not executed"
+                                       : "script cheat: build matches; live apply not run";
+        }
         return r;
     }
     // Value/pointer cheats: health is the build match.

@@ -289,6 +289,36 @@ void test_cheat_health(const std::function<void(bool, const std::string&)>& chec
         value.version = v;
         auto r2 = hx::validate_cheat_health(target, value, 0);
         check(r2.health == hx::CheatHealth::Healthy, "health: value cheat metadata matches -> healthy");
+
+        // Kind 5 Lua cheat: unknown without version, paused (never falsely healthy) with matching build.
+        hx::Cheat lua;
+        lua.kind = 5;
+        snprintf(lua.label, sizeof(lua.label), "lua cheat");
+        lua.script = "umf.log('hi')";
+        auto rl0 = hx::validate_cheat_health(target, lua, 0);
+        check(rl0.health == hx::CheatHealth::Unknown, "health: Lua cheat without version is unknown");
+        hx::capture_cheat_version(target, lua, v, &error);
+        lua.version = v;
+        auto rl1 = hx::validate_cheat_health(target, lua, 0);
+        check(rl1.health == hx::CheatHealth::Paused, "health: Lua cheat with matching build is paused");
+
+        // All-wildcard AOB must be refused explicitly both at validation and in #VERSION parsing.
+        hx::Cheat wild;
+        wild.kind = 1;
+        snprintf(wild.label, sizeof(wild.label), "wild");
+        snprintf(wild.aob, sizeof(wild.aob), "?? ?? ?? ??");
+        auto rw = hx::validate_cheat_health(target, wild, 0);
+        check(rw.health == hx::CheatHealth::Broken && rw.detail.find("fixed byte") != std::string::npos,
+              "health: all-wildcard AOB is refused with an explicit fixed-byte error");
+        hx::TrainerDoc badVerDoc;
+        std::string parseErr;
+        check(!hx::parse_trainer("HEXFORGE1\n#VERSION=0|tag|1|2|3|?? ?? ?? ??|90 90 90 90\n"
+                                 "wild|0|2|3|0|0|0||0|1|?? ?? ?? ??|\n", badVerDoc, &parseErr) &&
+              parseErr.find("fixed byte") != std::string::npos,
+              "health: #VERSION with an all-wildcard AOB is refused by parse_trainer");
+        check(!hx::parse_trainer("HEXFORGE1\n#LAYOUT=1|1|160|30|6|FF7D5CFF|-1:0:0\n"
+                                 "plain|1000|2|7|0|0|0||0|0|\n", badVerDoc, &parseErr),
+              "trainer: negative cheat index in #LAYOUT is refused instead of wrapping to SIZE_MAX");
     }
 
     target.detach();

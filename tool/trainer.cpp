@@ -634,6 +634,7 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                         while (at < parts[5].size()) {
                             while (at < parts[5].size() && parts[5][at] == ' ') ++at;
                             if (at >= parts[5].size()) break;
+                            if (cv.aob.size() >= 64) return fail("version aob exceeds 64 bytes");
                             if (at + 1 < parts[5].size() && parts[5][at] == '?' && parts[5][at + 1] == '?') {
                                 cv.aob.push_back(0);
                                 cv.aobMask.push_back(0);
@@ -653,6 +654,9 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                                 at += 2;
                             }
                         }
+                        bool anyFixed = false;
+                        for (uint8_t m : cv.aobMask) if (m) { anyFixed = true; break; }
+                        if (!cv.aob.empty() && !anyFixed) return fail("version aob must contain at least one fixed byte");
                     }
                     if (!parse_hex_bytes(parts[6], cv.bytesAtMatch, 64)) return fail("invalid version bytes");
                     cv.present = true;
@@ -692,7 +696,9 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                             long long ci = 0, oi = 0;
                             if (!to_int(one.substr(0, c1), ci) || !to_int(one.substr(c1 + 1, c2 - c1 - 1), oi))
                                 return fail("malformed layout item numbers");
-                            lay.items.push_back({(size_t)ci >= 0 ? (size_t)ci : 0, (int)oi, one.substr(c2 + 1) == "1"});
+                            if (ci < 0 || ci >= (long long)kMaxTrainerEntries)
+                                return fail("malformed layout item index");
+                            lay.items.push_back({(size_t)ci, (int)oi, one.substr(c2 + 1) == "1"});
                             if (comma == std::string::npos) break;
                             at = comma + 1;
                         }
