@@ -454,8 +454,12 @@ SnapshotCaptureResult capture_snapshot(const Target& target,
                 const size_t pageSize = 4096;
                 while (page < chunk) {
                     const size_t step = (std::min)(pageSize, chunk - page);
-                    if (session.read(r.base + copied + page, buffer.data(), step))
+                    if (session.read(r.base + copied + page, buffer.data(), step)) {
                         memcpy(snap.bytes.data() + offset + copied + page, buffer.data(), step);
+                    } else {
+                        snap.partial = true;
+                        snap.unreadableBytes += step;
+                    }
                     page += step;
                 }
             }
@@ -752,7 +756,7 @@ bool parse_snapshot(const std::string& bytes, Snapshot& out, std::string* error)
     s.scope = (SnapshotScope)scope;
     if (!read_u32(bytes, at, pid)) return fail("invalid pid");
     s.pid = pid;
-    if (!read_i64(bytes, at, s.timestamp)) return fail("invalid timestamp");
+    if (!read_i64(bytes, at, s.timestamp) || s.timestamp < 0) return fail("invalid timestamp");
     uint64_t total = 0;
     if (!read_u64(bytes, at, total)) return fail("invalid size");
     uint32_t moduleCount = 0;
@@ -783,6 +787,7 @@ bool parse_snapshot(const std::string& bytes, Snapshot& out, std::string* error)
     if (!read_u32(bytes, at, regionCount) || regionCount > kSnapshotMaxRegions)
         return fail("invalid region count");
     s.regions.reserve(regionCount);
+    uintptr_t prevEnd = 0;
     for (uint32_t i = 0; i < regionCount; ++i) {
         uint64_t base = 0, offset = 0;
         uint32_t size = 0, type = 0, protect = 0;
@@ -790,6 +795,9 @@ bool parse_snapshot(const std::string& bytes, Snapshot& out, std::string* error)
             !read_u32(bytes, at, protect) || !read_u64(bytes, at, offset))
             return fail("truncated region table");
         if (offset > total || (uint64_t)size > total - offset) return fail("region outside snapshot bytes");
+        if ((uintptr_t)base > UINTPTR_MAX - (uintptr_t)size) return fail("region address range overflows");
+        if (i > 0 && (uintptr_t)base < prevEnd) return fail("regions must be address-sorted and non-overlapping");
+        prevEnd = (uintptr_t)base + (uintptr_t)size;
         SnapshotRegion r;
         r.base = (uintptr_t)base;
         r.size = size;
@@ -800,8 +808,8 @@ bool parse_snapshot(const std::string& bytes, Snapshot& out, std::string* error)
     }
     uint64_t byteCount = 0;
     if (!read_u64(bytes, at, byteCount) || byteCount > kSnapshotMaxFileBytes ||
-        byteCount != total || byteCount > bytes.size() - at)
-        return fail("snapshot bytes are truncated or exceed the budget");
+        byteCount != total || byteCount != bytes.size() - at)
+        return fail("snapshot bytes are truncated, oversized, or have trailing garbage");
     s.bytes.assign(bytes.begin() + at, bytes.begin() + at + (size_t)byteCount);
     s.totalBytes = s.bytes.size();
     out = std::move(s);
@@ -878,8 +886,9 @@ static bool read_snapshot_raw(const std::wstring& path, size_t limit, std::strin
         if (error) *error = "snapshot file exceeds its budget";
         return false;
     }
-    std::string data((size_t)size.QuadPart, '\0');
-    size_t want = headerOnly ? (std::min)(data.size(), (size_t)65536) : data.size();
+    const size_t fileBytes = (size_t)size.QuadPart;
+    const size_t want = headerOnly ? (std::min)(fileBytes, (size_t)65536) : fileBytes;
+    std::string data(want, '\0');
     size_t done = 0;
     while (done < want) {
         DWORD chunk = (DWORD)(std::min)((size_t)(1u << 20), want - done), got = 0;
@@ -891,7 +900,6 @@ static bool read_snapshot_raw(const std::wstring& path, size_t limit, std::strin
         done += got;
     }
     CloseHandle(h);
-    if (headerOnly) data.resize(want);
     out = std::move(data);
     return true;
 }
@@ -971,11 +979,12 @@ bool rename_snapshot_file(const std::wstring& oldPath, const std::wstring& newPa
 }
 
 std::string format_snapshot_time(int64_t timestamp) {
+    if (timestamp < 0) return "invalid";
     time_t t = (time_t)timestamp;
     struct tm tm{};
-    localtime_s(&tm, &t);
-    char b[32];
-    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &tm);
+    if (localtime_s(&tm, &t) != 0) return "invalid";
+    char b[32] = {};
+    if (strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &tm) == 0) return "invalid";
     return b;
 }
 

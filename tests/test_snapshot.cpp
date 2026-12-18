@@ -260,6 +260,29 @@ void test_snapshot(const std::wstring& directory,
             check(!hx::parse_snapshot(raw.substr(0, raw.size() - 8), unchanged) &&
                   unchanged.bytes == loaded.bytes,
                   "snapshot: failed parse leaves the previous snapshot untouched");
+            std::string err;
+            check(!hx::parse_snapshot(raw + std::string(4, 'Z'), rejected, &err) && !err.empty(),
+                  "snapshot: trailing garbage bytes are refused");
+            // Crafted address-wrapping region and unsorted regions must be refused.
+            {
+                hx::Snapshot bad = after.snapshot;
+                bad.regions[0].base = UINTPTR_MAX - 8;
+                bad.regions[0].size = 16;
+                err.clear();
+                check(!hx::parse_snapshot(hx::serialize_snapshot(bad), rejected, &err) && !err.empty(),
+                      "snapshot: address-wrapping region is refused");
+            }
+            {
+                hx::Snapshot bad = after.snapshot;
+                std::swap(bad.regions[0], bad.regions[1]);
+                err.clear();
+                check(!hx::parse_snapshot(hx::serialize_snapshot(bad), rejected, &err) && !err.empty(),
+                      "snapshot: unsorted regions are refused");
+            }
+            // Invalid timestamps must never crash strftime/localtime_s (0xC0000409 regression).
+            check(hx::format_snapshot_time(-1) == "invalid" &&
+                  hx::format_snapshot_time(INT64_MAX) == "invalid",
+                  "snapshot: out-of-range timestamps format safely without crashing");
         }
         DeleteFileW(path.c_str());
         auto listed = hx::list_snapshot_files(directory);

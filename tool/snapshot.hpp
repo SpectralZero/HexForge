@@ -53,6 +53,8 @@ struct Snapshot {
     std::string targetName;
     int64_t timestamp = 0;    // unix seconds (UTC)
     size_t totalBytes = 0;    // sum of captured region bytes
+    bool partial = false;     // true when one or more pages were unreadable mid-capture
+    size_t unreadableBytes = 0;
     std::vector<SnapshotRegion> regions;
     std::vector<uint8_t> bytes;   // concatenated region bytes, in region order
     std::vector<ModuleEntry> modules;
