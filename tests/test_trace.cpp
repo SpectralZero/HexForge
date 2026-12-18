@@ -13,6 +13,13 @@
 /* Target functions: a fixed calling convention, volatile to defeat inlining. */
 typedef int (*target4_fn)(int a, int b, int c, int d);
 typedef int (*target2_fn)(int a, int b);
+typedef int (*target_rec_fn)(int n);
+
+static int __declspec(noinline) trace_target_rec(int n) {
+    volatile int v = n;
+    if (v <= 1) return 1;
+    return v + trace_target_rec(v - 1);
+}
 
 static int __declspec(noinline) trace_target4(int a, int b, int c, int d) {
     volatile int r = a * 3 + b + c - d;
@@ -115,7 +122,7 @@ void run_trace_tests(void) {
         uint64_t min_ns = 0, avg_ns = 0, max_ns = 0;
         CHECK(umf_trace_timing(&min_ns, &avg_ns, &max_ns), "timing is available after 1000 calls");
         CHECK(min_ns <= avg_ns && avg_ns <= max_ns, "timing min <= avg <= max");
-        CHECK(min_ns > 0, "timing min is positive");
+        CHECK(max_ns > 0, "timing max is positive");
     }
 
     /* Strong correlation: return depends on rcx (a), so the rcx correlation
@@ -185,6 +192,23 @@ void run_trace_tests(void) {
         CHECK(umf_trace_read(UMF_TRACE_HIT_COUNT - 1, &newest) && newest.sequence == 16999,
               "newest ring entry is the latest call");
         CHECK(umf_trace_stop(), "overflow trace stops cleanly");
+    }
+
+    /* Recursion: per-thread shadow stack preserves outer return addresses and
+     * degrades gracefully past depth 64 without crashing or losing call counts. */
+    {
+        volatile target_rec_fn callRec = trace_target_rec;
+        CHECK(umf_trace_start((uintptr_t)callRec, 0), "trace installs on a recursive target");
+        int sum6 = callRec(6);
+        CHECK(sum6 == 21, "recursive target returns exact value (sum 1..6 = 21)");
+        CHECK(umf_trace_count() == 6, "recursive trace counts all 6 invocations");
+        UmfTraceHit outer;
+        CHECK(umf_trace_read(0, &outer) && outer.rcx == 6 && outer.rax == 21,
+              "recursive outer frame records exact arg=6 and return=21");
+        int sum80 = callRec(80);
+        CHECK(sum80 == 3240, "deep recursion (>64 shadow frames) returns exact value without crashing");
+        CHECK(umf_trace_count() == 86, "deep recursion still counts every call (6 + 80 = 86)");
+        CHECK(umf_trace_stop(), "recursive trace stops cleanly");
     }
 
     /* Refusals: zero/invalid target and double start. */

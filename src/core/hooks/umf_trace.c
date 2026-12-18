@@ -46,7 +46,7 @@
 #define ST_RBX    0x70
 #define ST_ARGS   0x80   /* 8 qwords: rcx,rdx,r8,r9,xmm0..3 low 64 */
 
-#define TRACE_SLOTS 2048
+#define UMF_TRACE_MAX_DEPTH 64
 
 typedef struct {
     volatile LONG64 seq;      /* published sequence; -1 while being written */
@@ -59,14 +59,12 @@ typedef struct {
 } TraceRingHit;
 
 typedef struct {
-    volatile LONG64 tid;      /* 0 = free, else owning thread id */
-    volatile LONG64 token;    /* seq + 1 while in flight, 0 when free */
-    volatile LONG64 retAddr;  /* caller return address */
-    volatile LONG64 generation;
-} TraceSlot;
+    uint64_t retAddr;     /* caller return address */
+    LONG64   seq;         /* ring sequence number */
+    LONG     generation;  /* trace generation when pushed */
+} TraceFrame;
 
 static TraceRingHit g_ring[UMF_TRACE_RING];
-static TraceSlot    g_slots[TRACE_SLOTS];
 static volatile LONG64 g_trace_seq = 0;       /* calls recorded (monotonic) */
 static volatile LONG   g_trace_active = 0;
 static volatile LONG64 g_trace_max = 0;       /* 0 = unlimited */
@@ -90,39 +88,23 @@ static void trace_ensure_freq(void) {
     }
 }
 
-/* ── lock-free helpers called from the generated stubs ── */
-
-/* Returns an opaque token (seq + 1) on success, 0 when the trace is off, the
- * call cap is reached, or the in-flight slot table is full. */
-static __declspec(thread) int t_trace_slot = -1;
-
-static int trace_claim_slot(void) {
-    const LONG64 tid = (LONG64)GetCurrentThreadId();
-    if (t_trace_slot >= 0 && InterlockedCompareExchange64(&g_slots[t_trace_slot].tid, tid, tid) == tid)
-        return t_trace_slot;
-    for (int i = 0; i < TRACE_SLOTS; ++i) {
-        if (InterlockedCompareExchange64(&g_slots[i].tid, tid, 0) == 0) {
-            t_trace_slot = i;
-            return i;
-        }
-    }
-    return -1;
-}
+/* ── lock-free per-thread shadow stack for post-return capture ──
+ * Each thread owns a bounded return-address stack so recursive calls push and
+ * pop cleanly without clobbering outer return addresses or contending on a
+ * shared table. Calls deeper than UMF_TRACE_MAX_DEPTH still record entry
+ * arguments in the ring and leave the caller return address untouched. */
+static __declspec(thread) TraceFrame t_trace_stack[UMF_TRACE_MAX_DEPTH];
+static __declspec(thread) int        t_trace_depth = 0;
 
 static uint64_t trace_enter(uint64_t* args, uint64_t retAddr, uint64_t postStub) {
     if (!InterlockedCompareExchange(&g_trace_active, 1, 1)) return 0;
     const uint64_t tick = trace_qpc();
-    const int slotIdx = trace_claim_slot();
-    if (slotIdx < 0) return 0;
 
     const LONG64 max = g_trace_max;
     /* reserve a sequence only if under the cap (atomic compare-exchange). */
     LONG64 seq = InterlockedCompareExchange64(&g_trace_seq, 0, 0);
     for (;;) {
-        if (max > 0 && seq >= max) {
-            InterlockedExchange64(&g_slots[slotIdx].tid, 0);
-            return 0;
-        }
+        if (max > 0 && seq >= max) return 0;
         const LONG64 prev = InterlockedCompareExchange64(&g_trace_seq, seq + 1, seq);
         if (prev == seq) break;
         seq = prev;
@@ -144,48 +126,31 @@ static uint64_t trace_enter(uint64_t* args, uint64_t retAddr, uint64_t postStub)
     h->endTick = 0;
     InterlockedExchange64(&h->seq, seq);
 
-    TraceSlot* s = &g_slots[slotIdx];
-    s->retAddr = (LONG64)retAddr;
-    s->generation = (LONG64)InterlockedCompareExchange(&g_trace_generation, 0, 0);
-    InterlockedExchange64(&s->token, seq + 1);
+    if (t_trace_depth < 0 || t_trace_depth >= UMF_TRACE_MAX_DEPTH) {
+        return 0;
+    }
+    TraceFrame* f = &t_trace_stack[t_trace_depth++];
+    f->retAddr = retAddr;
+    f->seq = seq;
+    f->generation = InterlockedCompareExchange(&g_trace_generation, 0, 0);
     return postStub;   /* nonzero: the stub writes this over the caller return address */
 }
 
-/* Called by the post-return stub with the result registers. Returns the
- * caller's original return address so the stub can jump back. */
+/* Called by the post-return stub with the result registers. Pops the matching
+ * per-thread shadow frame and returns the caller's original return address. */
 static uint64_t trace_on_return(uint64_t resultRax, uint64_t xmm0low) {
-    const LONG64 tid = (LONG64)GetCurrentThreadId();
-    int chosen = -1;
-    LONG64 bestToken = 0;
-    if (t_trace_slot >= 0 && InterlockedCompareExchange64(&g_slots[t_trace_slot].tid, tid, tid) == tid) {
-        bestToken = InterlockedCompareExchange64(&g_slots[t_trace_slot].token, 0, 0);
-        chosen = t_trace_slot;
-    }
-    if (chosen < 0) {
-        for (int i = 0; i < TRACE_SLOTS; ++i) {
-            if (InterlockedCompareExchange64(&g_slots[i].tid, tid, tid) != tid) continue;
-            const LONG64 tok = InterlockedCompareExchange64(&g_slots[i].token, 0, 0);
-            if (tok > bestToken) { bestToken = tok; chosen = i; }
-        }
-    }
-    if (chosen < 0) return 0;
-    TraceSlot* s = &g_slots[chosen];
-    const uint64_t retAddr = (uint64_t)InterlockedCompareExchange64(&s->retAddr, 0, 0);
-    const LONG64 gen = InterlockedCompareExchange64(&s->generation, 0, 0);
-    InterlockedExchange64(&s->token, 0);
-    InterlockedExchange64(&s->tid, 0);
-
-    const LONG64 seq = bestToken - 1;
-    if (gen == (LONG64)InterlockedCompareExchange(&g_trace_generation, 0, 0)) {
-        const uint32_t ringSlot = (uint32_t)(seq % UMF_TRACE_RING);
+    if (t_trace_depth <= 0) return 0;
+    const TraceFrame f = t_trace_stack[--t_trace_depth];
+    if (f.generation == InterlockedCompareExchange(&g_trace_generation, 0, 0)) {
+        const uint32_t ringSlot = (uint32_t)(f.seq % UMF_TRACE_RING);
         TraceRingHit* h = &g_ring[ringSlot];
-        if (InterlockedCompareExchange64(&h->seq, seq, seq) == seq) {
+        if (InterlockedCompareExchange64(&h->seq, f.seq, f.seq) == f.seq) {
             h->rax = resultRax;
             h->xmm0_ret = xmm0low;
             h->endTick = trace_qpc();
         }
     }
-    return retAddr;
+    return f.retAddr;
 }
 
 /* ── stub emitter ── */
@@ -324,7 +289,6 @@ static size_t emit_post_stub(uint8_t* p, void* onReturn) {
 void umf_trace_reset(void) {
     if (InterlockedCompareExchange(&g_trace_active, 1, 1)) return;
     memset(g_ring, 0, sizeof(g_ring));
-    memset(g_slots, 0, sizeof(g_slots));
     InterlockedExchange64(&g_trace_seq, 0);
     InterlockedExchange64(&g_trace_max, 0);
     InterlockedExchange(&g_trace_generation, InterlockedCompareExchange(&g_trace_generation, 0, 0) + 1);
