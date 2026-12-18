@@ -31,7 +31,8 @@ cave lifetime.
 | `tool/` | Studio: `app*.cpp/hpp`, `ui_*.cpp`, `backend`, `autoasm`, `debug_controller`. |
 | `tool/theme.*`, `tool/fonts.*`, `assets/fonts/` | One shared palette and font loader compiled into both the Studio and the exported trainer; `#THEME` in the trainer document. |
 | `tool/patch_admission.*`, `tool/leaf_cave.*` | Certified patch admission and leaf-cave proofs. |
-| `tool/trainer*`, `tool/trainer_runner.cpp` | Trainer model, export and standalone runner. |
+| `tool/trainer*`, `tool/trainer_runner.cpp`, `tool/embedded_runtime.*` | Trainer model, `#VERSION` health, export, standalone runner, and embedded runtime extraction/injection. |
+| `tool/snapshot.*`, `tool/cheat_health.*`, `tool/cluster.*` | v2.0.0 Analysis Suite pure logic: read-only snapshots/diffs, cheat health validation, entity clustering. |
 | `tests/` | Headless suites and fixtures; `tests/run_heavy.ps1` is the release gate. |
 | `docs/` | Living map: decisions, architecture, playbook, symbols, test map. |
 | `arch/` | Author-only engineering archive; excluded from the published tree. |
@@ -51,7 +52,11 @@ cave lifetime.
 | Lua sandbox | `src/sandbox/umf_lua_*` | `umf.*` Lua API, `umf.hook` (observational default, opt-in `{mutate=true}` ctx), `umf.unhook`, `umf.call_original` | `tests/test_lua_hook.c`, `tests/test_lua_reload.c` |
 | IPC | `src/ipc/umf_ipc.c`, `tool/app_ipc.cpp`, `tool/ipc.cpp` | JSON-RPC methods | `tests/test_ipc.c` |
 | Overlay | `src/overlay/*`, `src/core/hooks/umf_vtable.c` | Present hook, input | `tests/test_overlay_dx11.cpp`, `tests/test_gdi_overlay.c` |
-| Trainer | `tool/trainer.*`, `tool/trainer_runner.cpp`, `tool/ui_trainer.cpp` | `.hexforge` document, export, runner | `tests/test_trainer.cpp`, `tests/test_trainer_layout.cpp` |
+| Trainer | `tool/trainer.*`, `tool/trainer_runner.cpp`, `tool/embedded_runtime.*`, `tool/ui_trainer.cpp` | `.hexforge` document, export, one-file runner with embedded runtime/Lua | `tests/test_trainer.cpp`, `tests/test_trainer_layout.cpp`, `tests/test_embedded_runtime.cpp` |
+| Snapshots / diff | `tool/snapshot.*`, `tool/ui_snapshot.cpp` | read-only capture, semantic diff, `HXSNAP01` persistence | `tests/test_snapshot.cpp` |
+| Cheat health | `tool/cheat_health.*`, `tool/ui_health.cpp` | `#VERSION` metadata, Healthy/Changed/Broken validation | `tests/test_cheat_health.cpp` |
+| Entity clustering | `tool/cluster.*`, `tool/ui_cluster.cpp` | read-only weighted field match from a seed (cap 200) | `tests/test_cluster.cpp` |
+| Call tracer | `src/core/hooks/umf_trace.c`, `tool/ui_trace.cpp` | observation-only detour, 16K lock-free ring, histograms/timing/JSON | `tests/test_trace.cpp` |
 | Codegen / xref | `tool/struct_codegen.*`, `tool/xref_index.*` | header emit, annotation persistence | `tests/test_struct_codegen.cpp`, `tests/test_xref_index.cpp` |
 | Packager / CT tree | `tool/mod_packager.*`, `tool/ct_*` | `.umf` package, table import/tree | `tests/test_mod_packager.cpp`, `tests/test_ct*.cpp` |
 
@@ -164,6 +169,11 @@ Trainer tab.
 | Why did a scan return nothing? | `src/mem/umf_scan.c`, `tool/backend.cpp`, playbook |
 | Why is a trampoline allocation failing? | `src/core/hooks/umf_trampoline_pool.c`, ADR-014 |
 | Why does an exported trainer use a different theme? | `tool/theme.cpp`, `tool/trainer.cpp` (`#THEME`), ADR-030 |
+| Why did a snapshot capture or diff refuse? | `tool/snapshot.cpp`, `tool/ui_snapshot.cpp`, ADR-031 |
+| Why is a cheat marked Changed or Broken? | `tool/cheat_health.cpp`, `tool/ui_health.cpp`, ADR-032 |
+| Why did entity clustering cap or return no matches? | `tool/cluster.cpp`, `tool/ui_cluster.cpp`, ADR-033 |
+| Why did the call tracer refuse or miss hits? | `src/core/hooks/umf_trace.c`, `tool/ui_trace.cpp`, ADR-034 |
+| Why did a standalone trainer fail to extract/inject its runtime? | `tool/embedded_runtime.cpp`, `tool/trainer_runner.cpp`, `tool/backend.cpp`, ADR-035, `docs/DEBUG_PLAYBOOK.md` |
 | Where is a symbol defined? | `docs/SYMBOLS.md` |
 | Which test covers this feature? | `docs/TEST_MAP.md` |
 | How is the whole thing wired? | `docs/ARCHITECTURE.md` |

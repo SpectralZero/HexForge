@@ -6,8 +6,11 @@ HexForge is one core split across two programs plus a build-time template:
   patch authoring, Find Writes, struct work and trainer export.
 - `umf_runtime.dll` — injected into the target. Owns the Lua sandbox, hook and
   trampoline engine, overlay and JSON-RPC server.
-- `hexforge_trainer.exe` — the standalone runner template. It embeds a trainer
-  document and acts on its own process; it never hosts Lua.
+- `hexforge_trainer.exe` — the standalone one-file runner template (ADR-035).
+  Statically linked against the MSVC CRT, Zydis, Zycore, and Dear ImGui, and
+  embeds `umf_runtime.dll`, bundled fonts, and OFL licence texts as RCDATA
+  resources. Runs value, AOB, pointer, raw-detour, and Kind 5 Lua cheats with no
+  Studio or sibling DLLs installed.
 
 The Studio and the runtime share no address space. They exchange newline-
 delimited JSON-RPC over a named pipe. Pure logic (encoder, admission, trainer
@@ -30,7 +33,11 @@ tests.
 | Lua sandbox | Restricted VM, allocator, hook bridge, reload | `src/sandbox/umf_lua_sandbox.c`, `umf_lua_hook.c`, `umf_lua_reload.c` | `umf_lua_*`, `umf.hook` | Lua 5.4, hooks, IPC |
 | IPC | JSON-RPC transport and method dispatch | `src/ipc/umf_ipc.c`, `tool/app_ipc.cpp`, `tool/ipc.cpp` | pipe server/client | memory, sandbox, hooks |
 | Overlay | In-game DX11/GDI presentation and input | `src/overlay/*` | present hook, overlay model | DXGI, ImGui |
-| Trainer model | Cheat document, validation, export, runner | `tool/trainer.cpp`, `tool/trainer_runner.cpp`, `tool/trainer_layout.cpp` | `.hexforge` format, `apply_patch_cheat` | admission, target |
+| Trainer model | Cheat document, `#VERSION` health, export, standalone runner | `tool/trainer.cpp`, `tool/trainer_runner.cpp`, `tool/trainer_layout.cpp`, `tool/cheat_health.cpp`, `tool/ui_health.cpp` | `.hexforge` format, `apply_patch_cheat`, `validate_cheat_health` | admission, target |
+| Embedded runtime | Static runtime/font/OFL RCDATA extraction, hash verify, injection, cleanup | `tool/embedded_runtime.cpp`, `tool/fonts.cpp`, `CMakeLists.txt` (generated `.rc`) | `extract_runtime`, `inject_runtime`, `cleanup_runtime` | backend `inject_dll`, IPC |
+| Snapshots / diff | Read-only memory capture, chunked semantic diff, `HXSNAP01` persistence | `tool/snapshot.cpp`, `tool/ui_snapshot.cpp` | `capture_snapshot`, `diff_snapshots`, `save_snapshot`/`load_snapshot` | Target read path |
+| Entity clustering | Read-only weighted field match from a seed object (cap 200) | `tool/cluster.cpp`, `tool/ui_cluster.cpp` | `sample_seed_fields`, `cluster_from_seed` | Target read path |
+| Call tracer | Observation-only detour hook, lock-free 16K ring, histograms/timing/JSON | `src/core/hooks/umf_trace.c`, `tool/ui_trace.cpp` | `umf_trace_*`, IPC `trace*` methods | hook engine, IPC |
 | Struct / codegen | Offset layout, RTTI naming, header emit | `tool/struct_codegen.cpp`, `tool/ui_struct.cpp` | `emit_header`, layout checks | Zydis |
 | XREF notes | Persistent module+RVA labels and comments | `tool/xref_index.cpp` | `XrefStore` | build stamp |
 | Packaging | `.umf` package and table import/tree | `tool/mod_packager.cpp`, `tool/ct_import.cpp`, `tool/ct_tree.cpp` | package read/write, CT tree | manifest, backend |
@@ -385,6 +392,7 @@ HexForge/
       v1.1.0.md
       v1.2.0.md
       v1.2.1.md
+      v2.0.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md

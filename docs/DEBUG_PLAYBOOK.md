@@ -46,6 +46,8 @@ cmake --build build --config Debug --parallel
 | CI red on a clean runner | Configure, applocal race, or missing staged DLL | The failing step names the missing file | `cmake --preset x64-release -DVCPKG_APPLOCAL_DEPS=OFF; cmake --build build --config RelWithDebInfo --parallel` |
 | Native suite flaky | Thread/debug scheduling on the host | Repeat and record load | `$env:HX_DATA_TEST_ONLY="native"; .\build\Debug\hexforge_data_test.exe` |
 | Debug suite passes, release fails | Different configuration, not a different code path | Never mix configurations in one claim | `.\tests\run_heavy.ps1 -Config RelWithDebInfo -Build -Iterations 1` |
+| `LNK2038` runtime mismatch building `umf_runtime` or `hexforge_trainer` | A static vcpkg library in `build/vcpkg_static_installed/x64-windows-static` was built `/MD` instead of `/MT`/`/MTd` (ADR-035; verified static tree has zero `/MD` libs) | Inspect `dumpbin /directives` on the offending `.lib` and confirm `HF_STATIC_VCPKG_DIR` points at `x64-windows-static` | `dumpbin /directives build\vcpkg_static_installed\x64-windows-static\lib\Zydis.lib` |
+| Exported trainer fails to extract or inject embedded runtime | `%TEMP%` permission/lock error, target blocks injection/RWX, or `\\.\pipe\umf-studio-<pid>` did not open within the bounded 8 s wait (ADR-035) | Check runner status bar and `rtError` tooltip, verify `%TEMP%\hexforge-runtime-<hash>.dll` hash/permissions and target architecture (x64) | `$env:HX_DATA_TEST_ONLY="core"; .\build\Debug\hexforge_data_test.exe`; `.\build\Debug\hexforge_injection_test.exe` |
 
 ## Environment switches
 
@@ -61,6 +63,10 @@ cmake --build build --config Debug --parallel
 | `HX_ASM_DIAG` | Extra Auto Asm diagnostics on failure. |
 | `HX_CAVE_DIAG` | Print each decoded cave-body instruction and its effect flags. |
 | `HX_WRITE_GOLDEN` | Regenerate the golden struct header; review the diff before committing. |
+
+## Known build warnings
+
+- `LNK4098` `MSVCRTD` conflict on `hexforge_tool.vcxproj` in `RelWithDebInfo` — benign; `dumpbin /dependents` confirms Release CRT DLLs only.
 
 ## Reproduce before fixing
 

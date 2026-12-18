@@ -34,7 +34,11 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 | **Auto Asm** | Auto-assembler scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. An explicit Expert path admits decoded multi-instruction bodies. |
 | **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites. |
 | **Lua engine** | Injected async sandbox: `read/write`, `aob`, `nop`/`restore`, pointer chains, typed cancellable `scan`, `hook`, per-frame `on_frame`, and an experimental monotonic speedhack. |
-| **Trainer** | Value, AOB-NOP, pointer-chain and Lua cheats with in-game overlay toggles; exports a standalone `.exe` that re-resolves its targets each session. |
+| **Trainer** | Value, AOB-NOP, pointer-chain, raw-detour, and Kind 5 Lua cheats with optional `#VERSION` health validation and in-game overlay toggles; exports a standalone one-file `.exe` with static dependencies and an embedded runtime. |
+| **Snapshots** | Read-only full-process or scoped memory snapshots with chunked semantic diff, struct-layout labelling, and bounded `HXSNAP01` persistence. |
+| **Cheat Health** | Optional `#VERSION` metadata (module build stamp, image hash, masked AOB, live bytes) with read-only Healthy/Changed/Broken validation and near-match AOB suggestions in both Studio and exported trainers. |
+| **Clustering** | Read-only weighted field matching from a seed object (`Cluster [rcx]` in Find Writes or Struct tab), capped at 200 matches, with explicit bulk actions. |
+| **Call Tracer** | Observation-only detour hook tracer with a lock-free 16,384-hit ring, per-register/return histograms, bucketed correlation (`r^2`), timing stats, and JSON export. |
 | **Structs** | Struct-dissector view with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
 | **Overlay** | DirectX 11 in-game overlay that mirrors the trainer list and hotkeys. |
 | **Appearance** | Five curated dark themes (Dracula default) with a fixed brand violet, switchable live and persisted to `hexforge.ini`; Inter for UI and JetBrains Mono for code, hex and script surfaces. Exported trainers embed the selected theme. |
@@ -49,9 +53,12 @@ as a `#THEME=<slug>` block, so the standalone `.exe` opens with the same palette
 An older trainer with no `#THEME` block falls back to Dracula.
 
 The shared `tool/theme.cpp` and `tool/fonts.cpp` are compiled into both
-`hexforge_tool.exe` and `hexforge_trainer.exe`; fonts resolve from
-`assets/fonts/` next to the running executable and fall back to the built-in
-ImGui font when absent. See `assets/fonts/README.md` for the OFL licences.
+`hexforge_tool.exe` and `hexforge_trainer.exe`. Exported trainers embed Inter,
+JetBrains Mono, both SIL OFL licence texts, and a static `umf_runtime.dll` as
+RCDATA resources so they run as one standalone `.exe` with only Windows system
+DLL imports; Studio resolves `assets/fonts/` next to the executable and falls
+back to the built-in ImGui font when absent. Both the Studio's Settings tab and
+the runner's About section include expandable OFL licence text.
 
 ## Screenshots
 
@@ -97,9 +104,9 @@ flowchart LR
   DBG -->|hardware breakpoints| Target
 ```
 
-- **`hexforge_tool.exe`** — the Studio: scanning, disassembly, patching, trainer authoring, export.
-- **`umf_runtime.dll`** — injected runtime: Lua sandbox, hook/trampoline engine, overlay, IPC server.
-- **`hexforge_trainer.exe`** — the template an exported trainer is built from (embeds the document).
+- **`hexforge_tool.exe`** — the Studio (multi-file, dynamically linked): scanning, snapshots, clustering, disassembly, patching, call tracing, trainer authoring, export.
+- **`umf_runtime.dll`** — injected runtime (statically linked CRT/Zydis/Lua/ImGui): Lua sandbox, hook/trampoline engine, function call tracer, overlay, IPC server.
+- **`hexforge_trainer.exe`** — standalone one-file trainer template (statically linked, embeds `umf_runtime.dll`, fonts, OFL texts, `#THEME`, `#VERSION`, layout, and cheats).
 
 ### Project Structure
 
@@ -113,7 +120,7 @@ The Studio is split by responsibility so a new feature lands in one place:
 | `tool/app_worker.cpp` | Background scan, pointer-scan, and Auto Asm workers: launch, cancellation, and completion. |
 | `tool/app_patch.cpp` | Patch engine: verified apply/revert, detour installation, address resolution, and instruction-block relocation. |
 | `tool/app_utils.cpp` | Shared text/formatting, file dialogs, typed memory access, and scan-type helpers. |
-| `tool/ui_*.cpp` | One file per ImGui surface: scanner/hex/targets, disasm, Auto Asm, runtime, trainer, struct, settings, watch, log, modules, memory map, help, and wizard. |
+| `tool/ui_*.cpp` | One file per ImGui surface: scanner/hex/targets, snapshots, cheat health, cluster, trace, disasm, Auto Asm, runtime, trainer, struct, settings, watch, log, modules, memory map, help, and wizard. |
 | `tool/backend.cpp` | Target sessions: process/module snapshots, memory access, debugger reservation, and write journaling. |
 | `tool/autoasm.cpp` | Auto-assembler parser/encoder and verified-publisher admission glue. |
 | `tool/debug_controller.cpp` | Debug event loop, thread stop/resume, and hardware breakpoints. |
@@ -173,7 +180,7 @@ Primary artifacts land in `build\Debug\` (or `build\RelWithDebInfo\`):
    (or **Toggle** + assign a hotkey) for infinite ammo/health.
 5. For code-level cheats: **Find Writes** on the address → **Disasm** the writer →
    right-click → **NOP** or **Create code cave here** → **Auto Asm** → **Enable**.
-6. **Export Trainer (.exe)** to share a standalone trainer that re-resolves its targets.
+6. **Export Trainer (.exe)** to share a single standalone `.exe` carrying every cheat kind (value, AOB-NOP, pointer, raw detour, and Kind 5 Lua), an embedded static `umf_runtime.dll`, bundled fonts and OFL licences, `#THEME`, `#VERSION`, and layout — no Studio, no side files, and no VC++ runtime redistributable needed on the host.
 
 To use Lua hooks, the overlay and the async engine, click **Inject runtime** first; the
 **Runtime** tab then exposes the sandbox, a REPL, and a live log.
