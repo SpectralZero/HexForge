@@ -25,11 +25,27 @@ namespace {
 std::string trace_directory_utf8() {
     wchar_t local[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    std::wstring base = (n && n < MAX_PATH) ? std::wstring(local, n) : L".";
-    base += L"\\HexForge\\traces";
-    CreateDirectoryW((base + L"\\HexForge").c_str(), nullptr);
-    CreateDirectoryW(base.c_str(), nullptr);
-    return w2u(base) + "\\";
+    std::wstring root = (n && n < MAX_PATH) ? std::wstring(local, n) : L".";
+    std::wstring hfDir = root + L"\\HexForge";
+    std::wstring traceDir = hfDir + L"\\traces";
+    CreateDirectoryW(hfDir.c_str(), nullptr);
+    CreateDirectoryW(traceDir.c_str(), nullptr);
+    return w2u(traceDir) + "\\";
+}
+
+// Unwrap {"jsonrpc":"2.0","id":N,"result":{...}} to the inner {...} object.
+std::string unwrap_rpc_result(const std::string& raw) {
+    std::string body = raw;
+    size_t rp = body.find("\"result\":");
+    if (rp != std::string::npos) {
+        body = body.substr(rp + 9);
+        while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
+            body.pop_back();
+        if (!body.empty() && body.back() == '}') body.pop_back();
+    }
+    while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
+        body.pop_back();
+    return body;
 }
 
 bool json_find_string_after(const std::string& s, const std::string& key, std::string& out) {
@@ -68,10 +84,7 @@ std::string trace_function_slug(const std::string& input) {
 }
 
 void save_trace_json(App& app, const std::string& fnLabel) {
-    std::string body = app.traceJson;
-    size_t rp = body.find("\"result\":");
-    if (rp != std::string::npos) body = body.substr(rp + 9);
-    while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' ')) body.pop_back();
+    std::string body = unwrap_rpc_result(app.traceJson);
     if (body.empty()) {
         app.traceStatus = "could not fetch trace JSON";
         return;
@@ -176,8 +189,7 @@ void draw_trace_tab(App& app) {
                 std::string err2;
                 std::string json = app.rt.call("traceJson", "null", err2);
                 if (!json.empty()) {
-                    size_t rp = json.find("\"result\":");
-                    app.traceJson = rp != std::string::npos ? json.substr(rp + 9) : json;
+                    app.traceJson = unwrap_rpc_result(json);
                 }
                 save_trace_json(app, app.traceLabel.empty() ? app.traceAddr : app.traceLabel);
                 if (!app.traceJsonPath.empty()) app.traceStatus = "stopped; saved " + app.traceJsonPath;
@@ -199,6 +211,16 @@ void draw_trace_tab(App& app) {
         app.traceJsonPath.clear();
         app.traceRecorded = 0;
         app.traceStatus = "cleared";
+    }
+    if (!app.traceJson.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Save trace JSON")) {
+            save_trace_json(app, app.traceLabel.empty() ? app.traceAddr : app.traceLabel);
+            if (!app.traceJsonPath.empty()) {
+                app.traceStatus = "saved " + app.traceJsonPath;
+                app.toast("trace JSON saved");
+            }
+        }
     }
     ImGui::TextDisabled("%s", app.traceStatus.c_str());
     if (app.traceRunning) {
