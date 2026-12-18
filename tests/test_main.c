@@ -6,11 +6,16 @@
 
 int g_checks_run = 0;
 int g_checks_failed = 0;
+static int g_suite_matched = 0;
 
 /* Suite selection: set UMF_TEST_ONLY=<name> to run one suite (debugging). */
 static int want(const char* name) {
     const char* only = getenv("UMF_TEST_ONLY");
-    return !only || _stricmp(only, name) == 0;
+    if (!only || _stricmp(only, name) == 0) {
+        g_suite_matched = 1;
+        return 1;
+    }
+    return 0;
 }
 
 int main(void) {
@@ -53,10 +58,14 @@ int main(void) {
     if (want("arch"))            { printf("\n[arch]\n");           run_arch_tests(); }
     if (want("asm"))             { printf("\n[asm]\n");            run_asm_tests(); }
 
-    printf("\n------------------------------------\n");
-    printf(" %d checks, %d failed\n", g_checks_run, g_checks_failed);
-    printf("------------------------------------\n");
+    if (!g_suite_matched) {
+        fprintf(stderr, "Error: Unknown test suite '%s' specified in UMF_TEST_ONLY.\n", getenv("UMF_TEST_ONLY"));
+    } else {
+        printf("\n------------------------------------\n");
+        printf(" %d checks, %d failed\n", g_checks_run, g_checks_failed);
+        printf("------------------------------------\n");
+    }
 
     umf_log_shutdown();
-    return g_checks_failed ? 1 : 0;
+    return (g_checks_failed || !g_suite_matched) ? 1 : 0;
 }
