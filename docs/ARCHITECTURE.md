@@ -343,6 +343,7 @@ HexForge/
     test_signature.cpp
     test_struct_codegen.cpp
     test_struct_codegen.hpp
+    test_suite_selection.ps1
     test_timer_scale.cpp
     test_trainer.cpp
     test_trainer.hpp
