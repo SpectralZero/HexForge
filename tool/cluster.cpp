@@ -161,7 +161,7 @@ std::vector<ClusterField> sample_cluster_fields(const Target& target, uintptr_t 
 }
 
 std::string cluster_field_text(const ClusterField& f) {
-    char b[128];
+    char b[128] = "";
     switch (f.kind) {
         case ClusterFieldKind::Pointer:
             snprintf(b, sizeof(b), "+0x%X pointer %llX", f.offset, (unsigned long long)f.raw);
@@ -174,6 +174,9 @@ std::string cluster_field_text(const ClusterField& f) {
             break;
         case ClusterFieldKind::Int32:
             snprintf(b, sizeof(b), "+0x%X int32 %lld", f.offset, (long long)f.ival);
+            break;
+        default:
+            snprintf(b, sizeof(b), "+0x%X ?", f.offset);
             break;
     }
     return b;

@@ -159,7 +159,7 @@ inline std::string fmt_value_at(const Target& t, uintptr_t addr, ScanType ty) {
     if (ty < ScanType::I8 || ty > ScanType::F64) return "??";
     uint8_t b[8] = {};
     if (!t.read(addr, b, type_size(ty))) return "??";
-    char out[64];
+    char out[64] = "";
     switch (ty) {
         case ScanType::I8: { int8_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%d", v); break; }
         case ScanType::I16: { int16_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%d", v); break; }
@@ -167,6 +167,7 @@ inline std::string fmt_value_at(const Target& t, uintptr_t addr, ScanType ty) {
         case ScanType::I64: { int64_t v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%lld", (long long)v); break; }
         case ScanType::F32: { float v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%.9g", (double)v); break; }
         case ScanType::F64: { double v; memcpy(&v, b, sizeof(v)); snprintf(out, 64, "%.17g", v); break; }
+        default: return "??";
     }
     return out;
 }

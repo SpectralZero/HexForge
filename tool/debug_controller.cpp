@@ -1723,8 +1723,8 @@ struct DebugController::Impl {
                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return;
         char line[1024]{};
-        int written = std::snprintf(line, sizeof(line), "== %s childPid=%lu armedTids=%zu dispute=%d ==\n",
-                                    where, binding.pid, armedTids.size(), failureCode);
+        int written = std::snprintf(line, sizeof(line), "== %s childPid=%lu armedTids=%zu dispute=%lu ==\n",
+                                    where, binding.pid, armedTids.size(), (unsigned long)failureCode);
         DWORD wrote = 0;
         if (written > 0) WriteFile(file, line, static_cast<DWORD>(written), &wrote, nullptr);
         for (const auto& item : armedTids) {

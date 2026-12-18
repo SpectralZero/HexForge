@@ -470,7 +470,8 @@ typedef struct { uint64_t value; uint64_t count; } HistPair;
 int umf_trace_histogram(int reg, uint64_t* values, uint64_t* counts, int max) {
     if (!values || !counts || max <= 0 || reg < 0 || reg > 8) return 0;
     enum { CAP = 1024 };
-    HistPair pairs[CAP];
+    HistPair* pairs = (HistPair*)calloc(CAP, sizeof(*pairs));
+    if (!pairs) return 0;
     int pairCount = 0;
     const uint32_t n = umf_trace_valid_count();
     for (uint32_t i = 0; i < n; ++i) {
@@ -499,6 +500,7 @@ int umf_trace_histogram(int reg, uint64_t* values, uint64_t* counts, int max) {
         counts[written] = pairs[k].count;
         written++;
     }
+    free(pairs);
     return written;
 }
 

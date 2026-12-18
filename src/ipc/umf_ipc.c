@@ -16,11 +16,13 @@
 
 #include "umf/umf.h"
 #include "../overlay/umf_overlay_model.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 #define UMF_IPC_BUF      8192
 #define UMF_IPC_LINE_MAX (1024u * 1024u)   /* full request line, including Lua code */
 #define UMF_IPC_MAX_RESP 65536
+#define UMF_IPC_MAX_WIRE (256u * 1024u)    /* full framed response ceiling (covers 128 KiB traceJson) */
 #define UMF_IPC_PIPE_PREFIX L"\\\\.\\pipe\\umf-studio-"
 
 static HANDLE    g_pipe      = INVALID_HANDLE_VALUE;
@@ -127,11 +129,26 @@ static bool pipe_write(const char* s) {
 }
 
 /* ── method dispatch ── */
+static void send_error(const char* id, int code, const char* msg);
+
 static void send_result(const char* id, const char* result_json) {
-    char buf[UMF_IPC_MAX_RESP];
-    snprintf(buf, sizeof(buf),
-             "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\n", id, result_json);
-    pipe_write(buf);
+    const size_t idLen = id ? strlen(id) : 4;
+    const size_t resLen = result_json ? strlen(result_json) : 4;
+    const size_t need = idLen + resLen + 48;
+    if (need > UMF_IPC_MAX_WIRE) {
+        send_error(id ? id : "null", -32603, "response exceeds IPC wire limit");
+        return;
+    }
+    char* buf = (char*)malloc(need);
+    if (!buf) {
+        send_error(id ? id : "null", -32603, "oom");
+        return;
+    }
+    int n = snprintf(buf, need,
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\n",
+                     id ? id : "null", result_json ? result_json : "null");
+    if (n > 0 && (size_t)n < need) pipe_write(buf);
+    free(buf);
 }
 
 static void send_error(const char* id, int code, const char* msg) {

@@ -14,6 +14,7 @@
  */
 
 #include "umf/umf.h"
+#include <stdio.h>
 
 struct UmfLuaReloader {
     char              path[MAX_PATH];

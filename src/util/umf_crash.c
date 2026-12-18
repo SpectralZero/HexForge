@@ -13,6 +13,7 @@
  */
 
 #include "umf/umf.h"
+#include <stdio.h>
 #include <dbghelp.h>
 
 static char g_crash_dir[MAX_PATH] = ".";
@@ -92,9 +93,9 @@ bool umf_write_minidump(void* exception_pointers, const char* path) {
 
 static LONG WINAPI umf_unhandled_filter(EXCEPTION_POINTERS* ep) {
     char path[MAX_PATH];
-    snprintf(path, sizeof(path), "%s\\umf-crash-%lu-%lu.dmp",
+    snprintf(path, sizeof(path), "%s\\umf-crash-%lu-%llu.dmp",
              g_crash_dir, (unsigned long)GetCurrentProcessId(),
-             (unsigned long)GetTickCount());
+             (unsigned long long)GetTickCount64());
 
     umf_write_minidump(ep, path);
     umf_safe_mode_arm();

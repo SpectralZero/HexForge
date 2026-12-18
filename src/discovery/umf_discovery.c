@@ -19,6 +19,7 @@
  */
 
 #include "umf/umf.h"
+#include <stdio.h>
 #include <dbghelp.h>
 
 /* ────────────────────────────────────────────────────────────────

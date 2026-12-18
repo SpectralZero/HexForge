@@ -15,6 +15,7 @@
  */
 
 #include "umf/umf.h"
+#include <stdio.h>
 
 #define UMF_GDI_MAX_COMMANDS 2048
 #define UMF_GDI_TEXT_SENTINEL 0x00FE02FDu   /* improbable "untouched" colour */

@@ -130,7 +130,7 @@ std::string RuntimeClient::call(const std::string& method, const std::string& pa
     uint64_t id = next_id_++;
     if (!send_request(id, method, paramsJson, err)) return "";
 
-    DWORD start = GetTickCount();
+    const ULONGLONG start = GetTickCount64();
     for (;;) {
         pump();
         auto it = inbox_.find(id);
@@ -143,7 +143,7 @@ std::string RuntimeClient::call(const std::string& method, const std::string& pa
             err = "runtime pipe disconnected";
             return "";
         }
-        if (GetTickCount() - start > 5000) {
+        if (GetTickCount64() - start > 5000) {
             err = "rpc timeout";
             return "";
         }

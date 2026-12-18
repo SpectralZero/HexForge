@@ -58,8 +58,13 @@ static ID3D11ShaderResourceView* LoadIconTexture(ID3D11Device* dev, HINSTANCE hI
 
     ICONINFO ii = {};
     if (!GetIconInfo(hIcon, &ii)) { DestroyIcon(hIcon); return nullptr; }
+    HBITMAP bmp = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    if (!bmp) {
+        DestroyIcon(hIcon);
+        return nullptr;
+    }
     BITMAP bm = {};
-    GetObject(ii.hbmColor ? ii.hbmColor : ii.hbmMask, sizeof(bm), &bm);
+    GetObject(bmp, sizeof(bm), &bm);
     int w = bm.bmWidth, h = bm.bmHeight;
     if (w <= 0 || h <= 0) {
         if (ii.hbmColor) DeleteObject(ii.hbmColor);
@@ -68,6 +73,11 @@ static ID3D11ShaderResourceView* LoadIconTexture(ID3D11Device* dev, HINSTANCE hI
     }
 
     HDC hdc = GetDC(nullptr);
+    if (!hdc) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        DestroyIcon(hIcon); return nullptr;
+    }
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w;
@@ -75,9 +85,14 @@ static ID3D11ShaderResourceView* LoadIconTexture(ID3D11Device* dev, HINSTANCE hI
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    std::vector<uint8_t> px(w * h * 4);
-    GetDIBits(hdc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS);
+    std::vector<uint8_t> px((size_t)w * (size_t)h * 4);
+    int dibLines = GetDIBits(hdc, bmp, 0, h, px.data(), &bi, DIB_RGB_COLORS);
     ReleaseDC(nullptr, hdc);
+    if (dibLines == 0) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        DestroyIcon(hIcon); return nullptr;
+    }
 
     for (int i = 0; i < w * h; ++i) {
         std::swap(px[i * 4 + 0], px[i * 4 + 2]);
