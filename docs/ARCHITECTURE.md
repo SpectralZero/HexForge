@@ -385,6 +385,8 @@ HexForge/
     gen_index.py
     update_map.ps1
   docs/
+    audits/
+      v2.1.0-audit.md
     demo/
       re3_20_option_plan.md
     images/
@@ -393,9 +395,11 @@ HexForge/
       v1.2.0.md
       v1.2.1.md
       v2.0.0.md
+      v2.1.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md
+    ROADMAP.md
     SYMBOLS.md
     TEST_MAP.md
 ```
