@@ -203,6 +203,18 @@ ClusterResult cluster_from_seed(const Target& target, uintptr_t seed,
         result.error = "seed object is unreadable";
         return result;
     }
+    auto regions = target.regions();
+    bool seedWritable = false;
+    for (const auto& r : regions) {
+        if (seed >= r.base && seed < r.base + r.size) {
+            seedWritable = is_writable(r.protect);
+            break;
+        }
+    }
+    if (!seedWritable) {
+        result.error = "seed object is in non-writable memory; choose a writable entity instance";
+        return result;
+    }
     auto fields = sample_cluster_fields(target, seed, options.objectSize);
     if (fields.empty()) { result.error = "no fields could be sampled from the seed"; return result; }
     // If the object is too small to produce a distinctive field, still cluster
@@ -264,7 +276,6 @@ ClusterResult cluster_from_seed(const Target& target, uintptr_t seed,
     size_t scanned = 0;
     std::vector<uint8_t> buffer(64 * 1024);
     const size_t needleLen = needleBytes.size();
-    auto regions = target.regions();
     for (const auto& r : regions) {
         if (cancel && cancel->load()) { result.error = "cancelled"; result.matches.clear(); return result; }
         if (!is_writable(r.protect)) continue;
@@ -321,7 +332,7 @@ ClusterResult cluster_from_seed(const Target& target, uintptr_t seed,
         if (a.score != b.score) return a.score > b.score;
         return a.addr < b.addr;
     });
-    if (matches.size() > kClusterMaxMatches) {
+    if (matches.size() > options.matchCap || matches.size() > kClusterMaxMatches) {
         result.error = "cluster result exceeds the 200-match cap; narrow the seed or lower the object size";
         result.matches.clear();
         return result;

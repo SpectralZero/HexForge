@@ -238,6 +238,15 @@ void test_cluster(const std::function<void(bool, const std::string&)>& check) {
         // Either refused with the cap message, or capped and refused per the contract.
         check(!result.ok && result.error.find("200-match cap") != std::string::npos && result.matches.empty(),
               "cluster: more than 200 matches is refused (cap refusal)");
+
+        // Custom smaller matchCap is enforced strictly (no +1 overflow after seed insertion).
+        hx::ClusterOptions smallCap;
+        smallCap.objectSize = sizeof(Entity);
+        smallCap.matchCap = 3;
+        smallCap.minScore = 0.8;
+        auto smallRes = hx::cluster_from_seed(target, kClusterBase + slots[0], smallCap);
+        check(!smallRes.ok && smallRes.matches.empty(),
+              "cluster: custom matchCap=3 refuses when more than 3 matches exist");
     }
 
     target.detach();

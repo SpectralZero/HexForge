@@ -95,6 +95,39 @@ void test_embedded_runtime(const std::function<void(bool, const std::string&)>& 
     check(!hx::bundled_text_resource(hx::kResInterOfl, L"assets\\fonts\\does-not-exist-ofl.txt", s) && s.empty(),
           "embedded: absent bundled text resource and missing disk fallback return false");
 
+    // Concurrent reader holding FILE_SHARE_READ: reuse succeeds without rewriting,
+    // and delete_runtime_blob fails cleanly with GetLastError preserved while locked.
+    {
+        bool w2 = false;
+        err.clear();
+        check(hx::ensure_runtime_blob(path, hash, blob, sizeof(blob), w2, &err) && w2,
+              "embedded: recreate verified blob for lock/share edge checks");
+        HANDLE reader = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(reader != INVALID_HANDLE_VALUE, "embedded: opened concurrent shared reader handle");
+        if (reader != INVALID_HANDLE_VALUE) {
+            bool w3 = true;
+            err.clear();
+            check(hx::ensure_runtime_blob(path, hash, blob, sizeof(blob), w3, &err) && !w3 && err.empty(),
+                  "embedded: matching blob is reused cleanly while another handle reads it");
+            err.clear();
+            check(!hx::delete_runtime_blob(path, &err) && !err.empty() && GetLastError() != ERROR_SUCCESS,
+                  "embedded: delete_runtime_blob refuses while file is locked and preserves last error");
+            CloseHandle(reader);
+        }
+        check(hx::delete_runtime_blob(path, &err), "embedded: delete succeeds once lock handle closes");
+    }
+
+    // Non-writable / non-existent directory path fails closed without creating partial files.
+    {
+        bool wBad = true;
+        err.clear();
+        const std::wstring badPath = L"Z:\\nonexistent-hexforge-dir-99999\\hexforge-runtime-" +
+                                     std::wstring(hash.begin(), hash.end()) + L".dll";
+        check(!hx::ensure_runtime_blob(badPath, hash, blob, sizeof(blob), wBad, &err) && !wBad && !err.empty(),
+              "embedded: non-writable destination path refuses cleanly with a reason");
+    }
+
     // runtime_temp_present is false when the embedded hash is absent.
     check(!hx::runtime_temp_present(), "embedded: no temp runtime is reported when nothing is embedded");
 }
