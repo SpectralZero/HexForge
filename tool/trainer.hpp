@@ -102,8 +102,8 @@ struct Cheat {
 inline bool is_code_cheat(const Cheat& c) { return c.kind == 1 || c.kind == 2 || c.kind == 4; }
 inline bool is_value_cheat(const Cheat& c) { return c.kind == 0 || c.kind == 3; }
 // A Lua cheat runs its enable/disable chunks through the injected runtime's
-// sandbox (Studio only). It owns no executable bytes, so it interacts with the
-// code-patch ownership rules only by what the script itself does.
+// sandbox (in Studio or an exported standalone trainer via the embedded
+// runtime, ADR-035). It owns no external code-patch bytes directly.
 inline bool is_lua_cheat(const Cheat& c) { return c.kind == 5; }
 // A raw detour (kind 4) cannot be enabled until its author has ticked the
 // acknowledgement. Both the Studio UI and the exported runner consult this so the

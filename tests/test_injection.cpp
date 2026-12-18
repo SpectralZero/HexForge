@@ -140,6 +140,7 @@ struct Model : std::enable_shared_from_this<Model> {
     bool unknownBootstrapOwner = false;
     WORD architecture = PROCESSOR_ARCHITECTURE_AMD64;
     Change change = Change::None;
+    std::wstring runtimePath = kRuntimePath;
     size_t opens = 0, reads = 0, queries = 0, writes = 0, allocations = 0, frees = 0;
     size_t processWaits = 0, threadWaits = 0, moduleSnapshots = 0, closes = 0;
     std::array<size_t, 2> processCloses{}, threadCloses{}, processFrees{};
@@ -178,7 +179,7 @@ struct Model : std::enable_shared_from_this<Model> {
         if (h.signaled) return;
         auto& p = processes[h.process];
         if (h.stage < 2) {
-            const auto& expected = h.stage == 0 ? directory : kRuntimePath;
+            const auto& expected = h.stage == 0 ? directory : runtimePath;
             if (!p.allocated || h.argument != reinterpret_cast<LPVOID>(kArgument + h.process * 0x10000) ||
                 p.argumentSize != (expected.size() + 1) * sizeof(wchar_t) ||
                 memcmp(p.argument.data(), expected.c_str(), p.argumentSize) != 0) badProtocol = true;
@@ -482,6 +483,35 @@ void test_binding(const Check& check) {
         Fixture f; f.model->processes[0].wow64 = TRUE;
         check(!f.inject() && f.model->moduleSnapshots == 0 && f.model->open_handles() == 0,
               "injection: exact held architecture rejects WOW64 before loader preparation");
+    }
+    // ADR-035: the embedded trainer extracts the runtime as
+    // %TEMP%\hexforge-runtime-<hash>.dll. The injection contract accepts that
+    // bounded hex-suffixed basename while still rejecting arbitrary DLL names.
+    {
+        const std::wstring extracted = L"C:\\tools\\hexforge-runtime-3f2a9c1b0d4e5f68.dll";
+        Fixture f;
+        auto& p = f.model->processes[0];
+        p.images[2].module.name = L"hexforge-runtime-3f2a9c1b0d4e5f68.dll";
+        p.images[2].module.path = extracted;
+        p.images[3].module.name = p.images[2].module.name;
+        p.images[3].module.path = L"C:\\old\\hexforge-runtime-3f2a9c1b0d4e5f68.dll";
+        f.model->runtimePath = extracted;
+        std::string error;
+        check(hx::inject_dll(f.model->pid, extracted, error, f.model->operations()) &&
+              f.model->processes[0].images[2].loaded && !f.model->badProtocol && f.model->created[2] == 1,
+              "injection: extracted hexforge-runtime-<hash>.dll basename is accepted for the embedded trainer runtime");
+    }
+    {
+        Fixture f;
+        check(!hx::inject_dll(f.model->pid, L"C:\\tools\\not_the_runtime.dll", f.error, f.model->operations()) &&
+              f.model->opens == 0,
+              "injection: an arbitrary DLL basename is still refused for the embedded runtime path");
+        check(!hx::inject_dll(f.model->pid, L"C:\\tools\\hexforge-runtime-xyz.dll", f.error, f.model->operations()) &&
+              f.model->opens == 0,
+              "injection: a non-hex hexforge-runtime- suffix is refused for the embedded runtime path");
+        check(!hx::inject_dll(f.model->pid, L"C:\\tools\\hexforge-runtime-.dll", f.error, f.model->operations()) &&
+              f.model->opens == 0,
+              "injection: an empty hexforge-runtime- hash is refused for the embedded runtime path");
     }
 }
 

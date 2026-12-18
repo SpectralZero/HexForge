@@ -42,12 +42,18 @@ bool RuntimeClient::read_available() {
     if (pipe_ == INVALID_HANDLE_VALUE) return false;
     for (;;) {
         DWORD avail = 0;
-        if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) return false;
+        if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) {
+            disconnect();
+            return false;
+        }
         if (avail == 0) return true;
         char chunk[4096];
         DWORD toread = avail < sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
         DWORD got = 0;
-        if (!ReadFile(pipe_, chunk, toread, &got, nullptr) || got == 0) return false;
+        if (!ReadFile(pipe_, chunk, toread, &got, nullptr) || got == 0) {
+            disconnect();
+            return false;
+        }
         rbuf_.append(chunk, got);
     }
 }
@@ -112,6 +118,7 @@ bool RuntimeClient::send_request(uint64_t id, const std::string& method,
     DWORD written = 0;
     const DWORD toWrite = static_cast<DWORD>(req.size());
     if (!WriteFile(pipe_, req.data(), toWrite, &written, nullptr) || written != toWrite) {
+        disconnect();
         err = "pipe write failed";
         return false;
     }
@@ -131,6 +138,10 @@ std::string RuntimeClient::call(const std::string& method, const std::string& pa
             std::string line = it->second;
             inbox_.erase(it);
             return line;
+        }
+        if (!connected()) {
+            err = "runtime pipe disconnected";
+            return "";
         }
         if (GetTickCount() - start > 5000) {
             err = "rpc timeout";

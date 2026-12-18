@@ -1,8 +1,11 @@
-// fonts.cpp — load Inter and JetBrains Mono from assets/fonts next to the exe.
+// fonts.cpp — load Inter and JetBrains Mono. Resource-first (embedded RCDATA
+// for exported trainers, ADR-035), disk fallback for the Studio.
 #include "fonts.hpp"
+#include "embedded_runtime.hpp"
 
 #include <windows.h>
 
+#include <cstring>
 #include <string>
 
 namespace hx {
@@ -29,19 +32,42 @@ std::string utf8(const std::wstring& text) {
     return out;
 }
 
+ImFont* add_from_memory(int resourceId, float size) {
+    EmbeddedBytes bytes;
+    if (!embedded_resource(resourceId, bytes) || !bytes.size) return nullptr;
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = false;   // RCDATA lives in the module image
+    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<uint8_t*>(bytes.data),
+                                                     (int)bytes.size, size, &cfg);
+}
+
 } // namespace
 
 void load_ui_fonts() {
     if (g_fonts.ui || g_fonts.code) return;   // once per process
     ImGuiIO& io = ImGui::GetIO();
-    const std::wstring dir = exe_directory();
-    if (dir.empty()) return;
-    const std::string uiPath = utf8(dir + L"assets\\fonts\\Inter-Regular.ttf");
-    const std::string codePath = utf8(dir + L"assets\\fonts\\JetBrainsMono-Regular.ttf");
 
-    g_fonts.ui = io.Fonts->AddFontFromFileTTF(uiPath.c_str(), 14.0f);
+    // Resource-first: an exported trainer (and any build with the RCDATA font
+    // resources) never depends on an assets folder. Disk next to the exe is the
+    // Studio fallback, then ImGui's built-in font.
+    g_fonts.ui = add_from_memory(kResInterFont, 14.0f);
     if (g_fonts.ui) io.FontDefault = g_fonts.ui;
-    g_fonts.code = io.Fonts->AddFontFromFileTTF(codePath.c_str(), 13.0f);
+    g_fonts.code = add_from_memory(kResMonoFont, 13.0f);
+
+    if (!g_fonts.ui || !g_fonts.code) {
+        const std::wstring dir = exe_directory();
+        if (!dir.empty()) {
+            if (!g_fonts.ui) {
+                const std::string uiPath = utf8(dir + L"assets\\fonts\\Inter-Regular.ttf");
+                g_fonts.ui = io.Fonts->AddFontFromFileTTF(uiPath.c_str(), 14.0f);
+                if (g_fonts.ui) io.FontDefault = g_fonts.ui;
+            }
+            if (!g_fonts.code) {
+                const std::string codePath = utf8(dir + L"assets\\fonts\\JetBrainsMono-Regular.ttf");
+                g_fonts.code = io.Fonts->AddFontFromFileTTF(codePath.c_str(), 13.0f);
+            }
+        }
+    }
     if (!g_fonts.code) g_fonts.code = g_fonts.ui;
 }
 

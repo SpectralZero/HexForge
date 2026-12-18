@@ -19,10 +19,15 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-035](#adr-035) | Standalone full-parity trainer with static deps and embedded runtime | Accepted |
+| [ADR-034](#adr-034) | Function call tracer: observation-only detour, lock-free ring, bounded analysis | Accepted |
+| [ADR-033](#adr-033) | Entity clustering from a seed is a read-only weighted field match | Accepted |
+| [ADR-032](#adr-032) | Cheats carry optional version records; health is read-only validation | Accepted |
+| [ADR-031](#adr-031) | Snapshots are read-only captures with chunked semantic diffs | Accepted |
 | [ADR-030](#adr-030) | One shared theme/font module serves the Studio and exported trainers | Accepted |
 | [ADR-029](#adr-029) | Expert cave admission tolerates a vendor-shaped PE section table | Accepted |
 | [ADR-028](#adr-028) | Entity offsets come from hit context and snapshot diff, not a stepper | Accepted (deferred) |
-| [ADR-027](#adr-027) | Exported trainers defer Lua; automated logic uses admitted code caves | Accepted |
+| [ADR-027](#adr-027) | Exported trainers defer Lua; automated logic uses admitted code caves | Superseded by ADR-035 |
 | [ADR-026](#adr-026) | Find Writes captures full hit context and a bounded stack window | Accepted |
 | [ADR-025](#adr-025) | Expert cave admission uses a decoded stack/flag effect model | Accepted |
 | [ADR-024](#adr-024) | Mutable Lua hooks are opt-in and separate from observation | Accepted |
@@ -30,7 +35,7 @@ rediscovering the constraints.
 | [ADR-022](#adr-022) | Widen the certified cave publisher with an effect model | Superseded by ADR-025 |
 | [ADR-021](#adr-021) | No third-party product names in user-facing content | Accepted |
 | [ADR-020](#adr-020) | Keep the project map live, not hand-maintained | Accepted |
-| [ADR-019](#adr-019) | Lua trainer cheats stay Studio-only | Accepted |
+| [ADR-019](#adr-019) | Lua trainer cheats stay Studio-only | Superseded by ADR-035 |
 | [ADR-018](#adr-018) | XREF notes are module+RVA annotations, not a discovery engine | Accepted |
 | [ADR-017](#adr-017) | Raw detour is the exported "trust-the-author" path | Accepted |
 | [ADR-016](#adr-016) | Widen the encoder, keep cave publication narrow | Accepted |
@@ -156,7 +161,7 @@ rediscovering the constraints.
 ## ADR-019 — Lua trainer cheats stay Studio-only
 
 - **Date:** 2026-12-05
-- **Status:** Accepted
+- **Status:** Superseded by ADR-035
 - **Context:** Trainer cheat kind 5 runs an arbitrary Lua chunk. The standalone
   runner has no injected runtime, no sandbox, and no IPC server.
 - **Decision:** Kind 5 is executed only by the Studio. The runner skips it and
@@ -610,7 +615,7 @@ rediscovering the constraints.
 ## ADR-027 — Exported trainers defer Lua; automated logic uses admitted code caves
 
 - **Date:** 2026-12-15
-- **Status:** Accepted
+- **Status:** Superseded by ADR-035
 - **Context:** The standalone runner has no injected runtime, sandbox or IPC
   server, so ADR-019 keeps Lua cheat kind 5 Studio-only. The goal is a
   20-option trainer that runs without the Studio, and B1 now admits complex
@@ -897,3 +902,52 @@ valid unwind, mapping identity, exact byte state, and session identity.
   argument distribution and pays Lua cost per call); allocating per call
   (rejected: hot-path lock/alloc); mutating/skip mode (rejected: a tracer must
   be invisible).
+
+---
+
+<a id="adr-035"></a>
+## ADR-035 — Standalone full-parity trainer with static deps and embedded runtime
+
+- **Date:** 2026-12-18
+- **Status:** Accepted (supersedes ADR-019 and ADR-027)
+- **Context:** Exported trainers previously depended on sibling DLLs (`Zydis.dll`,
+  MSVC/UCRT runtime DLLs) and an `assets/fonts/` folder, and could not run
+  Kind 5 Lua cheats or the in-game overlay without the Studio installed.
+  Sharing one standalone `.exe` requires zero non-system DLL dependencies and an
+  embedded copy of the runtime, fonts, and OFL licence texts, while keeping the
+  Studio itself multi-file and dynamically linked.
+- **Decision:** Link `umf_runtime.dll` and `hexforge_trainer.exe` against the
+  static MSVC CRT (`/MT` / `/MTd`) and static `x64-windows-static` vcpkg builds
+  of Zydis, Zycore, Lua, and Dear ImGui, leaving `hexforge_tool.exe` and the
+  test binaries on the dynamic `x64-windows` tree. Generate a trainer-only
+  resource script (`hexforge_trainer_resources_$<CONFIG>.rc`) that embeds
+  RCDATA `201` (`umf_runtime.dll`), `202` (`Inter-Regular.ttf`), `203`
+  (`JetBrainsMono-Regular.ttf`), `204` (`Inter-OFL.txt`), and `205`
+  (`JetBrainsMono-OFL.txt`) with build/rebuild dependencies on `umf_runtime`.
+  `tool/fonts.cpp` loads fonts resource-first (`FontDataOwnedByAtlas = false`)
+  with disk fallback next to the executable. Both the runner's About section and
+  the Studio's Settings About section show expandable OFL licence text
+  (resource-first with disk fallback). `tool/embedded_runtime.hpp`/`.cpp` hash
+  the embedded runtime (FNV-1a 64), atomically extract it to
+  `%TEMP%\hexforge-runtime-<hash>.dll` (reusing an existing matching copy),
+  inject it via the existing verified `inject_dll` path (which accepts
+  `umf_runtime.dll` or `hexforge-runtime-<1..64 hex>.dll` without loosening
+  arbitrary-DLL refusal), wait boundedly for `\\.\pipe\umf-studio-<pid>`, and
+  clean up on target exit / trainer exit (falling back to
+  `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` if a still-running target
+  maps the DLL, because HexForge refuses to unload live hooks from under a
+  running process). In `tool/trainer_runner.cpp`, a trainer containing Kind 5
+  Lua cheats automatically extracts and injects the embedded runtime on attach,
+  connects `RuntimeClient`, dispatches ENABLE/DISABLE chunks via `evalLua`,
+  syncs the in-game overlay, runs `scriptOff` on close, and surfaces errors.
+- **Consequences:** An exported `.hexforge` trainer is a single self-contained
+  `.exe` whose PE import table references only Windows system DLLs; Kind 5 Lua
+  cheats, `#THEME`, saved layout, health validation, and the in-game overlay
+  work with no Studio or sibling files present. `tests/test_embedded_runtime.cpp`
+  and `tests/test_injection.cpp` verify hashing, atomic extraction/reuse/repair,
+  basename admission/refusal, and resource-absent fail-closed behaviour.
+- **Alternatives:** Manual PE mapping of `umf_runtime.dll` from memory
+  (rejected: breaks standard loader/unwind invariants and triggers false-positive
+  heuristics); embedding a second Lua VM directly in the runner (rejected:
+  cannot execute in-target hooks/overlay/speedhack); converting the Studio itself
+  into a one-file binary (rejected: unnecessary and slows iteration).

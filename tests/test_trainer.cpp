@@ -4,6 +4,8 @@
 #include "test_debugger_native.hpp"
 #include "../tool/trainer.hpp"
 
+void test_embedded_runtime(const std::function<void(bool, const std::string&)>& check);
+
 #include <array>
 #include <cstring>
 #include <limits>
@@ -441,6 +443,7 @@ int main() {
             test_snapshot(directory.substr(0, slash + 1), check);
             test_cheat_health(check);
             test_cluster(check);
+            test_embedded_runtime(check);
             test_overlay_model(check);
             test_backend(check);
             test_debug_controller(check);

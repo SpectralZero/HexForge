@@ -626,6 +626,27 @@ InjectionOps InjectionOps::win32() {
     return ops;
 }
 
+namespace {
+bool is_runtime_dll_basename(const std::wstring& basename) {
+    if (_wcsicmp(basename.c_str(), L"umf_runtime.dll") == 0) return true;
+    constexpr const wchar_t* prefix = L"hexforge-runtime-";
+    constexpr size_t prefixLen = 17;
+    constexpr size_t suffixLen = 4;   // ".dll"
+    if (basename.size() <= prefixLen + suffixLen ||
+        _wcsnicmp(basename.c_str(), prefix, prefixLen) != 0 ||
+        _wcsicmp(basename.c_str() + basename.size() - suffixLen, L".dll") != 0)
+        return false;
+    const size_t hashLen = basename.size() - prefixLen - suffixLen;
+    if (hashLen == 0 || hashLen > 64) return false;
+    for (size_t i = 0; i < hashLen; ++i) {
+        const wchar_t c = basename[prefixLen + i];
+        const bool hex = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+        if (!hex) return false;
+    }
+    return true;
+}
+}
+
 bool inject_dll(uint32_t pid, const std::wstring& dll, std::string& err) {
     return inject_dll(pid, dll, err, InjectionOps::win32());
 }
@@ -641,7 +662,7 @@ bool inject_dll(uint32_t pid, const std::wstring& requested, std::string& err, I
     }
     std::wstring dll;
     if (!pid || !injection_path(ops, requested, dll) ||
-        _wcsicmp(dll.substr(dll.find_last_of(L'\\') + 1).c_str(), L"umf_runtime.dll") != 0) {
+        !is_runtime_dll_basename(dll.substr(dll.find_last_of(L'\\') + 1))) {
         err = "injection requires a nonzero PID and complete bounded DLL path";
         return false;
     }
@@ -703,7 +724,8 @@ bool inject_dll(uint32_t pid, const std::wstring& requested, std::string& err, I
             InjectionEntry bootstrap;
             // The DWORD loader exit value is not an x64 HMODULE. Only a checked
             // exact-path remote image/export binding authorizes the next call.
-            if (!resolve_injection_entry(*owner, pid, L"umf_runtime.dll", dll, "umf_runtime_start", systemDirectory, false, bootstrap)) return false;
+            if (!resolve_injection_entry(*owner, pid, dll.substr(dll.find_last_of(L'\\') + 1), dll,
+                                         "umf_runtime_start", systemDirectory, false, bootstrap)) return false;
             return remote_call(*owner, pid, bootstrap, nullptr, 0, 8000);
         }();
         if (!injected) operationError = admissionError.empty() ? owner->error() : admissionError;

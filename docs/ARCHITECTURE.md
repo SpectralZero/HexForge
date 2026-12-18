@@ -228,6 +228,8 @@ HexForge/
     ct_tree.hpp
     debug_controller.cpp
     debug_controller.hpp
+    embedded_runtime.cpp
+    embedded_runtime.hpp
     fonts.cpp
     fonts.hpp
     hexforge.rc
@@ -322,6 +324,7 @@ HexForge/
     test_discovery.cpp
     test_dll_watchdog.c
     test_eat.c
+    test_embedded_runtime.cpp
     test_framework.h
     test_gdi_overlay.c
     test_hook_expr.cpp

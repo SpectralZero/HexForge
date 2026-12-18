@@ -18,8 +18,86 @@ find_package(Zydis CONFIG REQUIRED)
 find_package(Lua REQUIRED)
 find_package(imgui CONFIG REQUIRED)
 
+# ── Static dependency set for the injected runtime and the exported trainer
+#    (ADR-035). The Studio and the test binaries stay on the dynamic vcpkg tree
+#    so their existing deployment and test contracts are unchanged.
+set(HF_STATIC_VCPKG_DIR "${CMAKE_BINARY_DIR}/vcpkg_static_installed/x64-windows-static"
+    CACHE PATH "Static vcpkg tree (x64-windows-static) used by umf_runtime and hexforge_trainer")
+if(NOT EXISTS "${HF_STATIC_VCPKG_DIR}/include/lua.h" AND
+   EXISTS "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-windows-static/include/lua.h")
+    set(HF_STATIC_VCPKG_DIR "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-windows-static")
+endif()
 
-# ── UMF Runtime (DLL injected into target) ──
+set(HF_STATIC_DEPS_AVAILABLE FALSE)
+if(EXISTS "${HF_STATIC_VCPKG_DIR}/include/lua.h" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/include/imgui.h" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/include/Zydis/Zydis.h" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/lib/Zydis.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/debug/lib/Zydis.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/lib/lua.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/debug/lib/lua.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/lib/imgui.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/debug/lib/imguid.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/lib/Zycore.lib" AND
+   EXISTS "${HF_STATIC_VCPKG_DIR}/debug/lib/Zycore.lib")
+    set(HF_STATIC_DEPS_AVAILABLE TRUE)
+endif()
+
+if(HF_STATIC_DEPS_AVAILABLE)
+    add_library(hf_static_zycore STATIC IMPORTED GLOBAL)
+    set_target_properties(hf_static_zycore PROPERTIES
+        IMPORTED_CONFIGURATIONS "Debug;Release"
+        IMPORTED_LOCATION_DEBUG "${HF_STATIC_VCPKG_DIR}/debug/lib/Zycore.lib"
+        IMPORTED_LOCATION_RELEASE "${HF_STATIC_VCPKG_DIR}/lib/Zycore.lib"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+        MAP_IMPORTED_CONFIG_MINSIZEREL Release
+        INTERFACE_COMPILE_DEFINITIONS "ZYCORE_STATIC_BUILD"
+        INTERFACE_INCLUDE_DIRECTORIES "${HF_STATIC_VCPKG_DIR}/include")
+
+    add_library(hf_static_zydis STATIC IMPORTED GLOBAL)
+    set_target_properties(hf_static_zydis PROPERTIES
+        IMPORTED_CONFIGURATIONS "Debug;Release"
+        IMPORTED_LOCATION_DEBUG "${HF_STATIC_VCPKG_DIR}/debug/lib/Zydis.lib"
+        IMPORTED_LOCATION_RELEASE "${HF_STATIC_VCPKG_DIR}/lib/Zydis.lib"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+        MAP_IMPORTED_CONFIG_MINSIZEREL Release
+        INTERFACE_COMPILE_DEFINITIONS "ZYDIS_STATIC_BUILD"
+        INTERFACE_INCLUDE_DIRECTORIES "${HF_STATIC_VCPKG_DIR}/include"
+        INTERFACE_LINK_LIBRARIES "hf_static_zycore")
+
+    add_library(hf_static_lua STATIC IMPORTED GLOBAL)
+    set_target_properties(hf_static_lua PROPERTIES
+        IMPORTED_CONFIGURATIONS "Debug;Release"
+        IMPORTED_LOCATION_DEBUG "${HF_STATIC_VCPKG_DIR}/debug/lib/lua.lib"
+        IMPORTED_LOCATION_RELEASE "${HF_STATIC_VCPKG_DIR}/lib/lua.lib"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+        MAP_IMPORTED_CONFIG_MINSIZEREL Release
+        INTERFACE_INCLUDE_DIRECTORIES "${HF_STATIC_VCPKG_DIR}/include")
+
+    add_library(hf_static_imgui STATIC IMPORTED GLOBAL)
+    set_target_properties(hf_static_imgui PROPERTIES
+        IMPORTED_CONFIGURATIONS "Debug;Release"
+        IMPORTED_LOCATION_DEBUG "${HF_STATIC_VCPKG_DIR}/debug/lib/imguid.lib"
+        IMPORTED_LOCATION_RELEASE "${HF_STATIC_VCPKG_DIR}/lib/imgui.lib"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+        MAP_IMPORTED_CONFIG_MINSIZEREL Release
+        INTERFACE_COMPILE_FEATURES "cxx_std_11"
+        INTERFACE_INCLUDE_DIRECTORIES "${HF_STATIC_VCPKG_DIR}/include")
+
+    set(HF_RUNTIME_ZYDIS hf_static_zydis)
+    set(HF_RUNTIME_LUA hf_static_lua)
+    set(HF_RUNTIME_IMGUI hf_static_imgui)
+    set(HF_RUNTIME_INCLUDE_DIRS "${HF_STATIC_VCPKG_DIR}/include")
+else()
+    message(WARNING "static vcpkg tree not found at ${HF_STATIC_VCPKG_DIR}; "
+                    "umf_runtime and hexforge_trainer fall back to the dynamic dependencies")
+    set(HF_RUNTIME_ZYDIS Zydis::Zydis)
+    set(HF_RUNTIME_LUA ${LUA_LIBRARIES})
+    set(HF_RUNTIME_IMGUI imgui::imgui)
+    set(HF_RUNTIME_INCLUDE_DIRS ${LUA_INCLUDE_DIR})
+endif()
+
+
 add_library(umf_runtime SHARED
     # Util
     src/util/umf_log.c
@@ -89,13 +167,13 @@ add_library(umf_runtime SHARED
 
 target_include_directories(umf_runtime PRIVATE
     ${CMAKE_SOURCE_DIR}/include
-    ${LUA_INCLUDE_DIR}
+    ${HF_RUNTIME_INCLUDE_DIRS}
 )
 
 target_link_libraries(umf_runtime PRIVATE
-    Zydis::Zydis
-    ${LUA_LIBRARIES}
-    imgui::imgui
+    ${HF_RUNTIME_ZYDIS}
+    ${HF_RUNTIME_LUA}
+    ${HF_RUNTIME_IMGUI}
     d3d11 dxgi
     ntdll          # NtQuerySystemInformation
     dbghelp        # Symbol resolution (future)
@@ -105,6 +183,11 @@ target_link_libraries(umf_runtime PRIVATE
 target_link_libraries(umf_runtime PRIVATE
     kernel32 user32 advapi32 psapi gdi32
 )
+
+if(MSVC AND HF_STATIC_DEPS_AVAILABLE)
+    set_property(TARGET umf_runtime PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_link_options(umf_runtime PRIVATE /NODEFAULTLIB:MSVCRT /NODEFAULTLIB:MSVCRTD)
+endif()
 
 # Export the UMF API
 target_compile_definitions(umf_runtime PRIVATE UMF_EXPORTS)
@@ -246,6 +329,7 @@ add_executable(hexforge_tool WIN32
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
+    tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tests/test_backend.cpp
@@ -287,6 +371,22 @@ add_custom_command(TARGET hexforge_tool POST_BUILD
 # ── Hexforge standalone trainer runner: becomes the exported trainer .exe ──
 # The main tool copies this exe and appends a cheat table as an overlay, so one
 # prebuilt runner can serve as any game's shareable single-file trainer.
+# RCDATA resources are generated for the trainer only (ADR-035): the runtime DLL
+# and the bundled fonts/OFL texts are embedded so an exported trainer needs no
+# sibling files. The Studio stays on tool/hexforge.rc (icon only).
+set(HF_TRAINER_RES_RC "${CMAKE_CURRENT_BINARY_DIR}/hexforge_trainer_resources_$<CONFIG>.rc")
+file(GENERATE OUTPUT "${HF_TRAINER_RES_RC}" CONTENT
+"101 ICON \"${CMAKE_SOURCE_DIR}/tool/hexforge.ico\"
+201 RCDATA \"$<TARGET_FILE:umf_runtime>\"
+202 RCDATA \"${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf\"
+203 RCDATA \"${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf\"
+204 RCDATA \"${CMAKE_SOURCE_DIR}/assets/fonts/Inter-OFL.txt\"
+205 RCDATA \"${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-OFL.txt\"
+")
+set_source_files_properties("${HF_TRAINER_RES_RC}" PROPERTIES
+    OBJECT_DEPENDS "$<TARGET_FILE:umf_runtime>"
+    GENERATED TRUE)
+
 add_executable(hexforge_trainer WIN32
     tool/trainer_runner.cpp
     tool/backend.cpp
@@ -306,17 +406,27 @@ add_executable(hexforge_trainer WIN32
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
+    tool/embedded_runtime.cpp
+    tool/ipc.cpp
     src/mem/umf_asm.c
-    tool/hexforge.rc
 )
-target_include_directories(hexforge_trainer PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_sources(hexforge_trainer PRIVATE "${HF_TRAINER_RES_RC}")
+add_dependencies(hexforge_trainer umf_runtime)
+target_include_directories(hexforge_trainer PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${HF_RUNTIME_INCLUDE_DIRS}
+)
 target_link_libraries(hexforge_trainer PRIVATE
-    imgui::imgui
+    ${HF_RUNTIME_IMGUI}
     d3d11 dxgi d3dcompiler
     user32 gdi32 advapi32
     windowscodecs ole32 shell32
-    Zydis::Zydis
+    ${HF_RUNTIME_ZYDIS}
 )
+if(MSVC AND HF_STATIC_DEPS_AVAILABLE)
+    set_property(TARGET hexforge_trainer PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_link_options(hexforge_trainer PRIVATE /NODEFAULTLIB:MSVCRT /NODEFAULTLIB:MSVCRTD)
+endif()
 if(MSVC)
     target_link_options(hexforge_trainer PRIVATE
         "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
@@ -348,6 +458,7 @@ add_executable(hexforge_data_test
     tests/test_snapshot.cpp
     tests/test_cheat_health.cpp
     tests/test_cluster.cpp
+    tests/test_embedded_runtime.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
     tool/xref_index.cpp
@@ -364,6 +475,7 @@ add_executable(hexforge_data_test
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
+    tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp
     tool/debug_controller.cpp

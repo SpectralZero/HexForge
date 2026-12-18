@@ -6,8 +6,12 @@
 // and presents a compact hotkey window: a feature list with hotkeys where
 // Toggle cheats lock a value on/off and Set-once cheats write a value when fired.
 //
-// No scanner, no injection — just the cheats the author already found. Shareable
-// as one file.
+// The runner is self-contained (ADR-035): the runtime DLL, fonts and OFL texts
+// are embedded as RCDATA. A Kind 5 Lua cheat extracts the runtime to
+// %TEMP%\hexforge-runtime-<hash>.dll, injects it over the verified LoadLibrary
+// path, connects to \\.\pipe\umf-studio-<pid> with a bounded wait, sends evalLua
+// and cleans up the temp DLL on exit. The overlay and speedhack also come from
+// the injected runtime.
 
 #include "backend.hpp"
 #include "trainer.hpp"
@@ -15,6 +19,8 @@
 #include "theme.hpp"
 #include "brand.hpp"
 #include "fonts.hpp"
+#include "embedded_runtime.hpp"
+#include "ipc.hpp"
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -29,6 +35,7 @@
 #include <algorithm>
 #include <ctime>
 #include <cmath>
+#include <cstring>
 
 // ── D3D11 plumbing ───────────────────────────────────────────────────────────
 static ID3D11Device*           g_device = nullptr;
@@ -207,6 +214,22 @@ struct Runner {
     bool healthBuildChanged = false;
     uint32_t healthRecordedStamp = 0;
     uint32_t healthLiveStamp = 0;
+
+    // Embedded runtime + IPC state (ADR-035). The runtime is injected only
+    // when a Lua cheat exists (or the overlay/speedhack needs it), and is
+    // re-injected for a new target pid.
+    hx::RuntimeClient rt;
+    uint32_t runtimePid = 0;
+    bool runtimeAttempted = false;
+    bool runtimeInjected = false;
+    double nextRuntimeRetry = 0.0;
+    uint64_t luaPending = 0;
+    int luaPendingCheat = -1;
+    bool luaPendingEnable = false;
+    double luaPendingStart = 0.0;
+    bool overlayArmed = false;
+    double overlayNextSync = 0.0;
+    bool showAbout = false;
 };
 
 static const char* runner_health_glyph(hx::CheatHealth h) {
@@ -234,12 +257,273 @@ static Runner* g_run = nullptr;
 static HWND    g_hwnd = nullptr;
 static const int HK_BASE = 0xC000;
 
+static std::string runner_json_escape(const std::string& in) {
+    std::string o;
+    o.reserve(in.size() + 8);
+    for (char c : in) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, 8, "\\u%04x", c); o += b; }
+                else o += c;
+        }
+    }
+    return o;
+}
+
+static std::string runner_json_string(const std::string& json, const char* key) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return {};
+    p += pat.size();
+    std::string out;
+    for (; p < json.size(); ++p) {
+        char c = json[p];
+        if (c == '"') break;
+        if (c == '\\' && p + 1 < json.size()) {
+            char e = json[++p];
+            switch (e) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                default:  out += e;    break;
+            }
+        } else out += c;
+    }
+    return out;
+}
+
+static bool runner_lua_ok(const std::string& res) {
+    return res.find("\"ok\":true") != std::string::npos;
+}
+
+static std::string runner_lua_text(const std::string& res) {
+    if (runner_lua_ok(res)) return "ok";
+    std::string err = runner_json_string(res, "error");
+    return err.empty() ? res : ("error: " + err);
+}
+
+static bool runner_has_lua(const hx::TrainerDoc& doc) {
+    for (const auto& c : doc.cheats) if (hx::is_lua_cheat(c)) return true;
+    return false;
+}
+
+// Tear the runtime session state down: the pipe closes and transient Lua
+// enable/disable state is forgotten. The extracted temp DLL is removed when it
+// is no longer mapped by a live target.
+static void runner_runtime_disconnect(Runner& r, bool cleanupFile) {
+    if (r.rt.connected()) r.rt.disconnect();
+    r.runtimeInjected = false;
+    r.runtimePid = 0;
+    r.luaPending = 0;
+    r.luaPendingCheat = -1;
+    r.overlayArmed = false;
+    for (auto& c : r.doc.cheats) {
+        if (!hx::is_lua_cheat(c)) continue;
+        c.rtLuaOn = false;
+        c.rtLuaPending = false;
+    }
+    if (cleanupFile) hx::cleanup_runtime(nullptr);
+}
+
+// Extract + inject the embedded runtime into the attached target and connect
+// its IPC pipe. Bounded wait is inside inject_runtime; connection retries
+// briefly for the pipe server thread to reach ConnectNamedPipe.
+static bool runner_ensure_runtime(Runner& r, double now, std::string* why = nullptr) {
+    if (!r.attached || !r.target.pid()) return false;
+    const uint32_t pid = r.target.pid();
+    if (r.runtimeInjected && r.runtimePid == pid && r.rt.connected()) return true;
+    if (r.runtimePid != pid) {
+        if (r.rt.connected()) r.rt.disconnect();
+        r.runtimeInjected = false;
+        r.runtimePid = 0;
+        r.runtimeAttempted = false;
+        r.luaPending = 0;
+        r.luaPendingCheat = -1;
+        r.overlayArmed = false;
+    }
+    if (now < r.nextRuntimeRetry) return false;
+    r.nextRuntimeRetry = now + 3.0;
+    r.runtimeAttempted = true;
+    std::string error;
+    if (!hx::inject_runtime(pid, &error)) {
+        if (why) *why = error;
+        r.status = "runtime injection failed: " + error;
+        return false;
+    }
+    r.runtimeInjected = true;
+    r.runtimePid = pid;
+    bool connected = false;
+    for (int i = 0; i < 40; ++i) {
+        if (r.rt.connect(pid, error)) { connected = true; break; }
+        Sleep(50);
+    }
+    if (!connected) {
+        if (why) *why = error.empty() ? "runtime pipe did not accept a connection" : error;
+        r.status = "runtime injected but IPC connect failed: " + (why ? *why : error);
+        return false;
+    }
+    r.overlayNextSync = 0.0;
+    r.overlayArmed = true;
+    return true;
+}
+
+static void runner_overlay_push(Runner& r) {
+    if (!r.rt.connected()) return;
+    std::string err;
+    r.rt.call("overlayBegin", "null", err);
+    for (const auto& c : r.doc.cheats) {
+        std::string params = "{\"label\":\"" + runner_json_escape(c.label) + "\",\"hotkey\":\"" +
+                             std::to_string(c.hotkey) + "\",\"on\":\"" +
+                             ((c.freeze || c.rtApplied || c.rtLuaOn) ? "1" : "0") + "\"}";
+        r.rt.call("overlayRow", params, err);
+    }
+    r.rt.call("overlayEnd", "null", err);
+}
+
+static void runner_overlay_poll(Runner& r) {
+    if (!r.rt.connected()) return;
+    for (int guard = 0; guard < 64; ++guard) {
+        std::string err;
+        std::string res = r.rt.call("overlayPoll", "null", err);
+        if (res.empty()) {
+            if (!r.rt.connected()) runner_runtime_disconnect(r, false);
+            return;
+        }
+        int index = -1, on = 0;
+        size_t ip = res.find("\"index\":");
+        size_t op = res.find("\"on\":");
+        if (ip != std::string::npos) index = atoi(res.c_str() + ip + 8);
+        if (op != std::string::npos) on = atoi(res.c_str() + op + 5);
+        if (index < 0) return;
+        if ((size_t)index < r.doc.cheats.size()) {
+            hx::Cheat& c = r.doc.cheats[(size_t)index];
+            c.freeze = on != 0;
+        }
+    }
+}
+
+// Submit a Lua chunk over the runtime pipe. Non-blocking: the reply is
+// collected by runner_poll_lua on a later frame. cheatIndex >= 0 marks a
+// Kind 5 toggle (enable/disable).
+static void runner_lua_submit(Runner& r, const std::string& code, int cheatIndex, bool enable,
+                              double now) {
+    if (!r.rt.connected()) {
+        if (cheatIndex >= 0 && (size_t)cheatIndex < r.doc.cheats.size())
+            r.doc.cheats[(size_t)cheatIndex].rtError = "runtime is not connected";
+        return;
+    }
+    if (r.luaPending) return;
+    std::string err;
+    uint64_t id = r.rt.request("evalLua", "{\"code\":\"" + runner_json_escape(code) + "\"}", err);
+    if (!id) {
+        if (cheatIndex >= 0 && (size_t)cheatIndex < r.doc.cheats.size())
+            r.doc.cheats[(size_t)cheatIndex].rtError = "evalLua failed: " + err;
+        r.status = "Lua request failed: " + err;
+        return;
+    }
+    r.luaPending = id;
+    r.luaPendingStart = now;
+    r.luaPendingCheat = cheatIndex;
+    r.luaPendingEnable = enable;
+    if (cheatIndex >= 0 && (size_t)cheatIndex < r.doc.cheats.size()) {
+        hx::Cheat& c = r.doc.cheats[(size_t)cheatIndex];
+        c.rtLuaPending = true;
+        c.rtError.clear();
+    }
+}
+
+static void runner_poll_lua(Runner& r) {
+    if (!r.luaPending) return;
+    std::string res;
+    if (!r.rt.take_result(r.luaPending, res)) {
+        if (!r.rt.connected()) {
+            r.luaPending = 0;
+            if (r.luaPendingCheat >= 0 && (size_t)r.luaPendingCheat < r.doc.cheats.size()) {
+                hx::Cheat& c = r.doc.cheats[(size_t)r.luaPendingCheat];
+                c.rtLuaPending = false;
+                c.rtError = "runtime disconnected while Lua was running";
+            }
+            r.luaPendingCheat = -1;
+        }
+        return;
+    }
+    const bool ok = runner_lua_ok(res);
+    const std::string text = runner_lua_text(res);
+    if (r.luaPendingCheat >= 0 && (size_t)r.luaPendingCheat < r.doc.cheats.size()) {
+        hx::Cheat& c = r.doc.cheats[(size_t)r.luaPendingCheat];
+        c.rtLuaPending = false;
+        if (ok) {
+            c.rtLuaOn = r.luaPendingEnable;
+            c.rtError.clear();
+        } else {
+            if (r.luaPendingEnable) c.freeze = false;
+            c.rtError = text;
+            r.status = std::string("Lua cheat '") + c.label + "' failed: " + text;
+        }
+    }
+    r.luaPending = 0;
+    r.luaPendingCheat = -1;
+}
+
+static void runner_tick_lua(Runner& r, double now) {
+    if (!r.attached || !r.rt.connected()) return;
+    runner_poll_lua(r);
+    if (r.rt.connected()) {
+        runner_overlay_poll(r);
+        if (now >= r.overlayNextSync) {
+            runner_overlay_push(r);
+            r.overlayNextSync = now + 1.0;
+        }
+    }
+    for (size_t ci = 0; ci < r.doc.cheats.size(); ++ci) {
+        hx::Cheat& cheat = r.doc.cheats[ci];
+        if (!hx::is_lua_cheat(cheat)) continue;
+        if (r.luaPending) break;
+        if (cheat.rtLuaPending) continue;
+        if (cheat.freeze && !cheat.rtLuaOn) {
+            if (cheat.script.empty()) { cheat.freeze = false; cheat.rtError = "no enable script"; continue; }
+            runner_lua_submit(r, cheat.script, (int)ci, /*enable=*/true, now);
+        } else if (!cheat.freeze && cheat.rtLuaOn) {
+            if (!cheat.scriptOff.empty()) runner_lua_submit(r, cheat.scriptOff, (int)ci, false, now);
+            else { cheat.rtLuaOn = false; cheat.rtError.clear(); }
+        }
+    }
+}
+
 static bool prepare_runner_close() noexcept {
     if (!g_run) return true;
     try {
         std::string error;
         bool stopped = g_run->target.retry_debugger_cleanup(&error);
         std::string debuggerError = stopped ? std::string() : error;
+        // Lua cheats live in the injected runtime's sandbox: run each stored
+        // DISABLE chunk synchronously while the pipe is still connected.
+        if (g_run->rt.connected()) {
+            for (auto& c : g_run->doc.cheats) {
+                if (!hx::is_lua_cheat(c)) continue;
+                if (c.rtLuaOn && !c.scriptOff.empty()) {
+                    std::string rpcErr;
+                    std::string res = g_run->rt.call(
+                        "evalLua", "{\"code\":\"" + runner_json_escape(c.scriptOff) + "\"}", rpcErr);
+                    c.rtLuaPending = false;
+                    c.rtLuaOn = false;
+                    c.freeze = false;
+                    if (res.empty() || !runner_lua_ok(res)) {
+                        c.rtError = res.empty() ? rpcErr : runner_lua_text(res);
+                    }
+                } else {
+                    c.rtLuaOn = false;
+                    c.rtLuaPending = false;
+                    c.freeze = false;
+                }
+            }
+            g_run->rt.disconnect();
+        }
         bool undone = hx::disable_code_cheats(g_run->target, g_run->doc.cheats, &error);
         std::string undoError = undone ? std::string() : error;
         bool recoveriesClean = true;
@@ -278,13 +562,21 @@ static bool prepare_runner_close() noexcept {
                 });
             if (onlyRetired) {
                 g_run->status = "closing with retained executable cave(s); their memory stays in the target until it exits";
+                g_run->runtimeInjected = false;
+                g_run->runtimePid = 0;
+                g_run->overlayArmed = false;
                 g_run->attached = false;
+                hx::cleanup_runtime(nullptr);
                 return true;
             }
             g_run->status = "close delayed; target cleanup or executable lifetime remains owned: " + error;
             return false;
         }
+        g_run->runtimeInjected = false;
+        g_run->runtimePid = 0;
+        g_run->overlayArmed = false;
         g_run->attached = false;
+        hx::cleanup_runtime(nullptr);
         return true;
     } catch (...) {
         // A failed message-boundary cleanup must keep the owner/window alive.
@@ -367,7 +659,18 @@ static void maintain_attach(Runner& r, double now) {
             r.status = "memory cleanup pending; attachment retained: " + err;
             return;
         }
-        r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) + ")";
+        if (runner_has_lua(r.doc) && !(r.runtimeInjected && r.runtimePid == r.target.pid() && r.rt.connected())) {
+            std::string why;
+            if (runner_ensure_runtime(r, now, &why)) {
+                r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) +
+                           ", runtime connected)";
+            } else if (!why.empty()) {
+                r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) +
+                           ") - runtime: " + why;
+            }
+        } else {
+            r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) + ")";
+        }
         return;
     }
     if (life == hx::TargetLife::Exited) {
@@ -377,6 +680,7 @@ static void maintain_attach(Runner& r, double now) {
         }
         r.attached = false;
         hx::reset_code_cheat_state(r.doc.cheats);
+        runner_runtime_disconnect(r, true);
     }
     uint32_t pid = find_pid_by_name(r.doc.target);
     if (!pid) {
@@ -387,7 +691,18 @@ static void maintain_attach(Runner& r, double now) {
         r.attached = true;
         runner_validate_health(r);
         hx::reset_code_cheat_state(r.doc.cheats);   // fresh process, fresh patches
+        runner_runtime_disconnect(r, false);
         r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) + ")";
+        if (runner_has_lua(r.doc)) {
+            std::string why;
+            if (runner_ensure_runtime(r, now, &why)) {
+                r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) +
+                           ", runtime connected)";
+            } else if (!why.empty()) {
+                r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) +
+                           ") - runtime: " + why;
+            }
+        }
     } else {
         r.attached = r.target.attached();
         r.status = "found " + r.doc.target + " but attach failed (run as admin): " + err;
@@ -473,9 +788,8 @@ static void draw(Runner& r) {
     // Keep every frozen Toggle cheat locked; arm/revert AOB patches on change.
     if (r.attached && !debugger.pending() && !activityPending) {
         for (auto& c : r.doc.cheats) {
-            // A Lua cheat needs the injected runtime's sandbox, which the standalone
-            // runner does not embed. Skip it rather than pretending it can run; the
-            // toggle is disabled and labelled in the UI.
+            // Lua cheats run through the injected runtime's sandbox in
+            // runner_tick_lua; they own no external patch bytes.
             if (hx::is_lua_cheat(c)) continue;
             if (hx::is_code_cheat(c)) {
                 if (c.rtRecoveryPending) { c.freeze = false; continue; }
@@ -705,9 +1019,10 @@ static void draw(Runner& r) {
                     const size_t i = display[di];
                     hx::Cheat& c = r.doc.cheats[i];
                     ImGui::TableNextRow();
+                    const bool rowActive = hx::is_lua_cheat(c) ? c.rtLuaOn : (c.freeze && c.mode == 0);
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1,
-                                           (c.freeze && c.mode == 0) ? IM_COL32(24, 54, 36, 120)
-                                                                     : IM_COL32(0, 0, 0, 0));
+                                           rowActive ? IM_COL32(24, 54, 36, 120)
+                                                     : IM_COL32(0, 0, 0, 0));
                     ImGui::PushID((int)i);
                     ImGui::TableSetColumnIndex(0);
                     {
@@ -722,7 +1037,7 @@ static void draw(Runner& r) {
                     }
 
                     ImGui::TableSetColumnIndex(1);
-                    if (c.mode == 0 && c.freeze)
+                    if (rowActive)
                         ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "* %s", c.label);
                     else
                         ImGui::TextUnformatted(c.label);
@@ -740,7 +1055,9 @@ static void draw(Runner& r) {
                     ImGui::TableSetColumnIndex(3);
                     hx::push_code_font();
                     if (hx::is_lua_cheat(c))
-                        ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "Studio only");
+                        ImGui::TextColored(c.rtLuaPending ? ImVec4(1, 0.71f, 0.33f, 1) :
+                                           c.rtLuaOn ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
+                                           c.rtLuaPending ? "running" : c.rtLuaOn ? "ON" : "off");
                     else if (hx::is_code_cheat(c))
                         ImGui::TextColored(c.rtRecoveryPending ? ImVec4(1, 0.71f, 0.33f, 1) :
                                            c.rtApplied ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.6f, 0.6f, 0.65f, 1),
@@ -752,7 +1069,11 @@ static void draw(Runner& r) {
                         ImGui::SameLine();
                         ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "paused");
                     }
-                    if (!c.rtError.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
+                    if (!c.rtError.empty()) {
+                        ImGui::SameLine(0, 4);
+                        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "(!)");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.rtError.c_str());
+                    }
 
                     // Editable amount: change ammo/money here without recreating anything.
                     ImGui::TableSetColumnIndex(4);
@@ -764,8 +1085,9 @@ static void draw(Runner& r) {
                     hx::pop_code_font();
 
                     ImGui::TableSetColumnIndex(5);
-                    if (!ok || hx::is_lua_cheat(c)) ImGui::BeginDisabled();
-                    if (c.mode == 0 || hx::is_code_cheat(c)) {
+                    const bool luaReady = hx::is_lua_cheat(c) && r.rt.connected();
+                    if (!ok || (hx::is_lua_cheat(c) && !luaReady)) ImGui::BeginDisabled();
+                    if (c.mode == 0 || hx::is_code_cheat(c) || hx::is_lua_cheat(c)) {
                         if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                             if (ImGui::SmallButton("Retry Undo")) hx::apply_patch_cheat(r.target, c, false, &c.rtError);
                         } else {
@@ -781,7 +1103,13 @@ static void draw(Runner& r) {
                     } else {
                         if (ImGui::SmallButton("Activate")) fire_set_once(r, (int)i);
                     }
-                    if (!ok || hx::is_lua_cheat(c)) ImGui::EndDisabled();
+                    if (!ok || (hx::is_lua_cheat(c) && !luaReady)) ImGui::EndDisabled();
+                    if (hx::is_lua_cheat(c) && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        if (!r.rt.connected())
+                            ImGui::SetTooltip("Injecting the embedded runtime...");
+                        else if (!c.rtError.empty())
+                            ImGui::SetTooltip("%s", c.rtError.c_str());
+                    }
                     ImGui::PopID();
                 }
                 ImGui::EndTable();
@@ -793,6 +1121,43 @@ static void draw(Runner& r) {
         ImGui::TextDisabled("Edit the Value box to change the amount live (e.g. type a new ammo count) - no need to remake a cheat.");
         ImGui::TextDisabled("Toggle: freeze locks the value every frame (infinite). Set once: writes the value now. Hotkeys work in-game.");
         ImGui::TextDisabled("Published code caves stay retained until game exit; closing may wait for that exact target to exit.");
+        if (r.rt.connected()) {
+            ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "Embedded runtime connected (pid %u, Lua/overlay ready)", r.runtimePid);
+        } else if (r.runtimeAttempted && runner_has_lua(r.doc)) {
+            ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Embedded runtime not connected - Lua cheats wait for the target.");
+        }
+        if (ImGui::Button("About / licences")) r.showAbout = !r.showAbout;
+        if (r.showAbout) {
+            ImGui::TextDisabled("%s v%s - standalone trainer with embedded runtime.", hx::kBrandName, hx::kVersion);
+            ImGui::TextDisabled("Runtime, fonts and OFL texts are embedded in this executable.");
+            ImGui::TextDisabled("Bundled fonts: Inter and JetBrains Mono, SIL Open Font License 1.1.");
+            if (ImGui::CollapsingHeader("Expandable OFL licence texts##runner-ofl")) {
+                static bool oflLoaded = false;
+                static std::string interOfl;
+                static std::string monoOfl;
+                if (!oflLoaded) {
+                    hx::bundled_text_resource(hx::kResInterOfl, L"assets\\fonts\\Inter-OFL.txt", interOfl);
+                    hx::bundled_text_resource(hx::kResMonoOfl, L"assets\\fonts\\JetBrainsMono-OFL.txt", monoOfl);
+                    oflLoaded = true;
+                }
+                if (!interOfl.empty()) {
+                    ImGui::TextUnformatted("Inter (Inter-OFL.txt)");
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.12f, 0.7f));
+                    ImGui::BeginChild("##inter-ofl", ImVec2(0, 120), ImGuiChildFlags_Borders);
+                    ImGui::TextWrapped("%s", interOfl.c_str());
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor();
+                }
+                if (!monoOfl.empty()) {
+                    ImGui::TextUnformatted("JetBrains Mono (JetBrainsMono-OFL.txt)");
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.12f, 0.7f));
+                    ImGui::BeginChild("##mono-ofl", ImVec2(0, 120), ImGuiChildFlags_Borders);
+                    ImGui::TextWrapped("%s", monoOfl.c_str());
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor();
+                }
+            }
+        }
         {
             std::string credit = std::string("Made with ") + hx::kBrandName;
             credit += "  -  by " + (r.doc.author.empty() ? std::string(hx::kAuthor) : r.doc.author);
@@ -882,6 +1247,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         double now = (double)GetTickCount64() / 1000.0;
         maintain_attach(run, now);
+        runner_tick_lua(run, now);
 
         if (g_resizeW && g_resizeH) {
             CleanupRTV();
@@ -913,5 +1279,6 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, hInst);
+    hx::cleanup_runtime(nullptr);
     return 0;
 }

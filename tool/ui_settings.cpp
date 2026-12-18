@@ -3,6 +3,7 @@
 #include "app_utils.hpp"
 #include "app_runtime.hpp"
 #include "brand.hpp"
+#include "embedded_runtime.hpp"
 #include "ui_tabs.hpp"
 #include "imgui.h"
 
@@ -137,9 +138,37 @@ void draw_settings_tab(App& app) {
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s v%s", hx::kBrandName, hx::kVersion);
     ImGui::TextDisabled("Native memory scanner, Zydis auto-assembler + trampoline hooks, hardware");
     ImGui::TextDisabled("Find Writes, struct dissector, DX11 in-game overlay, and an async Lua engine.");
-    ImGui::TextDisabled("By %s - actively developed; issues and pull requests welcome.", hx::kAuthor);
+    ImGui::TextDisabled("By %s - actively developed; issues and pull requests welcome.",
+                        hx::kAuthor);
+    if (ImGui::CollapsingHeader("Bundled fonts and OFL licences")) {
+        ImGui::TextWrapped("Inter and JetBrains Mono are bundled under the SIL Open Font License 1.1 "
+                           "and embedded into exported trainers.");
+        static bool oflLoaded = false;
+        static std::string interOfl;
+        static std::string monoOfl;
+        if (!oflLoaded) {
+            hx::bundled_text_resource(hx::kResInterOfl, L"assets\\fonts\\Inter-OFL.txt", interOfl);
+            hx::bundled_text_resource(hx::kResMonoOfl, L"assets\\fonts\\JetBrainsMono-OFL.txt", monoOfl);
+            oflLoaded = true;
+        }
+        if (!interOfl.empty()) {
+            ImGui::TextDisabled("Inter-OFL.txt");
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.12f, 0.7f));
+            ImGui::BeginChild("##inter-ofl-studio", ImVec2(0, 120), ImGuiChildFlags_Borders);
+            ImGui::TextWrapped("%s", interOfl.c_str());
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+        if (!monoOfl.empty()) {
+            ImGui::TextDisabled("JetBrainsMono-OFL.txt");
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.12f, 0.7f));
+            ImGui::BeginChild("##mono-ofl-studio", ImVec2(0, 120), ImGuiChildFlags_Borders);
+            ImGui::TextWrapped("%s", monoOfl.c_str());
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+    }
     ImGui::Separator();
-
     // Community / support: real, clickable links so the repo is discoverable from
     // inside the tool. ShellExecute avoids any dependency on the host framework.
     auto open_url = [](const char* url) {
