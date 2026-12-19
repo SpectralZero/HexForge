@@ -249,6 +249,7 @@ struct Runner {
     bool overlayArmed = false;
     double overlayNextSync = 0.0;
     bool showAbout = false;
+    double startTime = (double)GetTickCount64() / 1000.0;
 };
 
 static const char* runner_health_glyph(hx::CheatHealth h) {
@@ -915,8 +916,16 @@ static void draw(Runner& r) {
         ImGui::SetWindowFontScale(1.0f);
     }
     bool ok = r.attached && !debugger.pending() && !activityPending;
-    ImGui::TextColored(ok ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1.0f, 0.71f, 0.33f, 1),
-                       "%s%s", ok ? "> " : "... ", r.status.c_str());
+    const double bootElapsed = (double)GetTickCount64() / 1000.0 - r.startTime;
+    if (bootElapsed < 0.55) {
+        const char* stage = bootElapsed < 0.18 ? "loading fonts..."
+                          : bootElapsed < 0.36 ? "loading theme..."
+                                               : "validating health...";
+        ImGui::TextColored(ImVec4(0.65f, 0.56f, 1.0f, 1.0f), "... %s", stage);
+    } else {
+        ImGui::TextColored(ok ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1.0f, 0.71f, 0.33f, 1),
+                           "%s%s", ok ? "> " : "... ", r.status.c_str());
+    }
     ImGui::EndGroup();
     ImGui::SameLine(ImGui::GetWindowWidth() - 210);
     ImGui::SetNextItemWidth(170);
