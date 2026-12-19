@@ -847,6 +847,15 @@ bool script_prerequisites(const TargetSessionPin& session, const std::vector<Src
             for (const auto& name : split_args(inner)) if (!declare(name, "label", line.no)) return false;
     }
     for (const auto& line : lines) {
+        if (line.text.rfind("#error", 0) == 0 &&
+            (line.text.size() == 6 || std::isspace((unsigned char)line.text[6]))) {
+            std::string msg = trim_copy(line.text.substr(6));
+            result.error = msg.empty() ? "script blocked by #error directive" : msg;
+            result.line = line.no;
+            return false;
+        }
+    }
+    for (const auto& line : lines) {
         for (size_t cursor = 0; cursor < line.text.size();) {
             const auto quote = line.text.find('"', cursor);
             if (quote == std::string::npos) break;
@@ -1285,6 +1294,12 @@ bool asm_block(const std::string& src, uintptr_t at, std::vector<uint8_t>& out, 
     for (size_t i = 0; i < raw.size(); ++i) {
         std::string s = trim_copy(strip_comment(raw[i]));
         if (s.empty()) continue;
+        if (s.rfind("#error", 0) == 0 && (s.size() == 6 || std::isspace((unsigned char)s[6]))) {
+            std::string msg = trim_copy(s.substr(6));
+            res.error = msg.empty() ? "script blocked by #error directive" : msg;
+            res.line = (int)i + 1;
+            return false;
+        }
         uint8_t buf[32];
         char err[192];
         size_t n = umf_asm_encode(s.c_str(), rip, buf, sizeof(buf), err, sizeof(err));
