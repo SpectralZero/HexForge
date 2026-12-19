@@ -37,9 +37,19 @@ void draw_settings_tab(App& app) {
                     selected ? 2.0f : 1.0f);
         dl->AddRectFilled(ImVec2(p.x + 10, p.y + cardH - 22), ImVec2(p1.x - 10, p.y + cardH - 10),
                           ImGui::GetColorU32(t.surface), 4.0f);
+        // Mini syntax token preview dots inside the surface bar.
+        const float dotY = p.y + cardH - 16.0f;
+        dl->AddCircleFilled(ImVec2(p.x + 22, dotY), 3.5f, ImGui::GetColorU32(t.synKeyword));
+        dl->AddCircleFilled(ImVec2(p.x + 34, dotY), 3.5f, ImGui::GetColorU32(t.synReg));
+        dl->AddCircleFilled(ImVec2(p.x + 46, dotY), 3.5f, ImGui::GetColorU32(t.synNumber));
+        dl->AddCircleFilled(ImVec2(p.x + 58, dotY), 3.5f, ImGui::GetColorU32(t.synLabel));
         dl->AddCircleFilled(ImVec2(p1.x - 20, p.y + 18), 7.0f, accent);
         dl->AddText(ImVec2(p.x + 10, p.y + 10), ImGui::GetColorU32(t.text), t.name);
-        if (hovered) dl->AddRect(p, p1, accent, 6.0f, 0, 1.0f);
+        if (hovered) {
+            dl->AddRect(p, p1, accent, 6.0f, 0, 1.0f);
+            if (t.description && t.description[0])
+                ImGui::SetTooltip("%s — %s", t.name, t.description);
+        }
         if (ImGui::IsItemClicked()) {
             app.theme = (hx::ThemeId)i;
             hx::apply_theme(app.theme);

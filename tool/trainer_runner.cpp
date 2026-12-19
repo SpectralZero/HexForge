@@ -930,9 +930,10 @@ static void draw(Runner& r) {
     ImGui::SameLine(ImGui::GetWindowWidth() - 210);
     ImGui::SetNextItemWidth(170);
     int themeIndex = (int)r.doc.theme;
-    const char* themeNames[8] = {};
-    for (int i = 0; i < hx::theme_count() && i < 8; ++i) themeNames[i] = hx::theme_at(i).name;
-    if (ImGui::Combo("##runner-theme", &themeIndex, themeNames, hx::theme_count())) {
+    const char* themeNames[16] = {};
+    const int themeN = hx::theme_count() < 16 ? hx::theme_count() : 16;
+    for (int i = 0; i < themeN; ++i) themeNames[i] = hx::theme_at(i).name;
+    if (ImGui::Combo("##runner-theme", &themeIndex, themeNames, themeN)) {
         r.doc.theme = (hx::ThemeId)themeIndex;
         hx::apply_theme(r.doc.theme);
     }

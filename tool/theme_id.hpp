@@ -10,16 +10,24 @@ enum class ThemeId {
     Dracula = 0,
     CatppuccinMocha,
     OneDarkPro,
-    TokyoNight,
-    GruvboxDark,
+    Obsidian,
+    MidnightDisasm,
+    PhosphorDark,
+    CobaltNavy,
+    Nord,
+    MonokaiPro,
 };
 
 inline const char* theme_slug(ThemeId id) {
     switch (id) {
         case ThemeId::CatppuccinMocha: return "catppuccin-mocha";
         case ThemeId::OneDarkPro:      return "one-dark-pro";
-        case ThemeId::TokyoNight:      return "tokyo-night";
-        case ThemeId::GruvboxDark:     return "gruvbox-dark";
+        case ThemeId::Obsidian:        return "obsidian";
+        case ThemeId::MidnightDisasm:  return "midnight-disasm";
+        case ThemeId::PhosphorDark:    return "phosphor-dark";
+        case ThemeId::CobaltNavy:      return "cobalt-navy";
+        case ThemeId::Nord:            return "nord";
+        case ThemeId::MonokaiPro:      return "monokai-pro";
         case ThemeId::Dracula:
         default:                       return "dracula";
     }
@@ -37,10 +45,14 @@ inline ThemeId theme_from_slug(std::string_view slug) {
         return true;
     };
     if (ieq(slug, "catppuccin-mocha")) return ThemeId::CatppuccinMocha;
-    if (ieq(slug, "one-dark-pro")) return ThemeId::OneDarkPro;
-    if (ieq(slug, "tokyo-night")) return ThemeId::TokyoNight;
-    if (ieq(slug, "gruvbox-dark")) return ThemeId::GruvboxDark;
-    if (ieq(slug, "dracula")) return ThemeId::Dracula;
+    if (ieq(slug, "one-dark-pro"))     return ThemeId::OneDarkPro;
+    if (ieq(slug, "obsidian"))         return ThemeId::Obsidian;
+    if (ieq(slug, "midnight-disasm"))  return ThemeId::MidnightDisasm;
+    if (ieq(slug, "phosphor-dark"))    return ThemeId::PhosphorDark;
+    if (ieq(slug, "cobalt-navy"))      return ThemeId::CobaltNavy;
+    if (ieq(slug, "nord"))             return ThemeId::Nord;
+    if (ieq(slug, "monokai-pro"))      return ThemeId::MonokaiPro;
+    if (ieq(slug, "dracula"))          return ThemeId::Dracula;
     return ThemeId::Dracula;
 }
 

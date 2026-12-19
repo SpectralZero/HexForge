@@ -3,6 +3,7 @@
 // hover docs, and optional right-side per-line hint gutter (Areas 2 & 3).
 #include "code_editor.hpp"
 #include "fonts.hpp"
+#include "theme.hpp"
 
 #include "imgui.h"
 
@@ -100,17 +101,18 @@ struct EditorColors {
 };
 
 EditorColors editor_colors() {
+    const Theme& t = active_theme();
     EditorColors c;
-    c.text       = ImGui::GetColorU32(ImGuiCol_Text);
-    c.comment    = IM_COL32(128, 134, 152, 255);
-    c.keyword    = IM_COL32(158, 128, 255, 255); // violet accent (readable on dark themes)
-    c.regOrApi   = IM_COL32(80,  224, 210, 255); // teal
-    c.number     = IM_COL32(255, 186, 92,  255); // amber
-    c.labelOrStr = IM_COL32(110, 226, 142, 255); // green
-    c.directive  = IM_COL32(120, 184, 255, 255); // sky blue
-    c.errBg      = IM_COL32(220, 55,  55,  58);
-    c.gutterText = ImGui::GetColorU32(ImGuiCol_TextDisabled);
-    c.gutterBg   = IM_COL32(0, 0, 0, 32);
+    c.text       = ImGui::GetColorU32(t.text);
+    c.comment    = ImGui::GetColorU32(t.synComment);
+    c.keyword    = ImGui::GetColorU32(t.synKeyword);
+    c.regOrApi   = ImGui::GetColorU32(t.synReg);
+    c.number     = ImGui::GetColorU32(t.synNumber);
+    c.labelOrStr = ImGui::GetColorU32(t.synLabel);
+    c.directive  = ImGui::GetColorU32(t.synDirective);
+    c.errBg      = IM_COL32(220, 55, 55, 58);
+    c.gutterText = ImGui::GetColorU32(t.textMuted);
+    c.gutterBg   = IM_COL32(0, 0, 0, 36);
     return c;
 }
 

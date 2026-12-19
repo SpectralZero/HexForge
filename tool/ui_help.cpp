@@ -87,8 +87,10 @@ void draw_help_tab(App& app) {
         item("Modules",
              "Loaded images with base, size, path, and filterable exported functions (Disasm/Hex buttons per export).");
         item("Settings",
-             "Five themes (Dracula default, brand violet #7D5CFF), hardware-aware limits (snapshot cap, trace ring, "
-             "scan candidate cap), Expert mode acknowledgement, experimental speedhack, elevation status, and OFL licenses.");
+             "Nine curated dark RE-tool themes (Dracula default, Catppuccin Mocha, One Dark Pro, Obsidian, Midnight "
+             "Disasm, Phosphor Dark, Cobalt Navy, Nord, Monokai Pro; fixed brand violet #7D5CFF; per-theme syntax "
+             "tokens), hardware-aware limits (snapshot cap, trace ring, scan candidate cap), Expert mode "
+             "acknowledgement, experimental speedhack, elevation status, and OFL licenses.");
         item("Runtime",
              "In-process Lua IDE (syntax highlighting, autocomplete, umf.* API browser, RE cookbook, snippet library, "
              "persisted REPL history) over \\\\.\\pipe\\umf-studio-<pid>. Supports up to 128 hooks, opt-in {mutate=true} "
