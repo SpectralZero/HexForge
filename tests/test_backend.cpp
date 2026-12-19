@@ -3661,6 +3661,60 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
         check(leafOk, "script isa: the admitted B8/E9 leaf body still assembles and passes: " + leafResult.error);
         check(admitted.allocs.empty() && admitted.restore.empty(),
               "script isa: a dry Check releases its preview cave and leaves no undo");
+
+        // D6 regression: Expert cave where origin+5 != 0xC3 (e.g. a 5-byte
+        // instruction followed by another instruction like add rsp, 0x20 instead
+        // of ret) must both Enable and Disable cleanly without tripping the
+        // strict-leaf 0xC3 continuation check.
+        {
+            const uintptr_t expSite = kBase + kSealedFunction;
+            //   mov rdi, [rsp+0x40]  (5B: 48 8B 7C 24 40)
+            //   add rsp, 0x20        (4B: 48 83 C4 20)  <-- origin+5 is 0x48, NOT 0xC3
+            //   ret                  (1B: C3)
+            const uint8_t origWin[10] = { 0x48, 0x8B, 0x7C, 0x24, 0x40, 0x48, 0x83, 0xC4, 0x20, 0xC3 };
+            check(f.fake->put(expSite, origWin, sizeof(origWin), 0),
+                  "expert disable: plant 5-byte instruction followed by add rsp,0x20 (origin+5 == 0x48 != 0xC3)");
+            uint32_t newEnd = (uint32_t)(kSealedFunction + sizeof(origWin));
+            check(f.fake->put(kBase + kSealedPdata + 4, &newEnd, sizeof(newEnd), 0),
+                  "expert disable: extend RUNTIME_FUNCTION endRva");
+            char expScript[512];
+            snprintf(expScript, sizeof(expScript),
+                     "alloc(newmem, 64, %s)\nlabel(returnhere)\nnewmem:\n"
+                     "  mov eax, 99\n  jmp returnhere\n%s:\n  jmp newmem\nreturnhere:\n",
+                     siteText, siteText);
+            hx::ActiveScript expAct;
+            hx::AsmResult expRes;
+            const bool expOn = hx::asm_enable(f.target, expScript, "expert non-ret disable", expAct, expRes,
+                                              /*dry=*/false, nullptr, nullptr, nullptr, /*expert=*/true);
+            check(expOn, "expert disable: Expert cave enables cleanly: " + expRes.error);
+            std::string disErr;
+            const bool expOff = expOn && hx::asm_disable(f.target, expAct, &disErr);
+            check(expOff && expAct.restore.empty(),
+                  "expert disable: Expert cave disables cleanly when origin+5 != 0xC3: " + disErr);
+            uint8_t restored[10] = {};
+            check(f.target.read(expSite, restored, sizeof(restored)) &&
+                  memcmp(restored, origWin, sizeof(origWin)) == 0,
+                  "expert disable: exact original bytes are restored on Disable");
+        }
+
+        // Wording regressions: assert-only and undefined label messages.
+        {
+            hx::ActiveScript a1;
+            hx::AsmResult r1;
+            char aSrc[128];
+            snprintf(aSrc, sizeof(aSrc), "assert(%s, 48 8B 7C)\n", siteText);
+            check(!hx::asm_enable(f.target, aSrc, "assert only", a1, r1, true) &&
+                  r1.error.find("assertion passed, but script has no instructions") != std::string::npos,
+                  "script wording: assert-only script explains that the assertion passed: " + r1.error);
+
+            hx::ActiveScript a2;
+            hx::AsmResult r2;
+            char uSrc[128];
+            snprintf(uSrc, sizeof(uSrc), "%s:\njmp nowhere\n", siteText);
+            check(!hx::asm_enable(f.target, uSrc, "undef label", a2, r2, true) &&
+                  r2.error.find("undefined label 'nowhere'") != std::string::npos,
+                  "script wording: jmp to undeclared label names the missing label: " + r2.error);
+        }
     }
     // B3: the pinned, cancellable revalidation job. These prove the contract the
     // off-UI worker depends on: one module snapshot, explicit outcomes, no

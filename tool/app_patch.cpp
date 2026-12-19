@@ -194,7 +194,7 @@ std::string relocate_block(uintptr_t addr, const uint8_t* code, int len,
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + off, (size_t)(len - off), &ins, ops))) {
-            out += "  relocation_requires_review // incomplete instruction\n";
+            out += "  // TODO(relocation): incomplete instruction at this site - rewrite manually or pick a different site\n";
             unsafe++;
             break;
         }
@@ -230,7 +230,7 @@ std::string relocate_block(uintptr_t addr, const uint8_t* code, int len,
                          (unsigned long long)tgt);
                 out += line;
                 unsafe++;
-                out += "  relocation_requires_review // branch into overwritten code\n";
+                out += "  // TODO(relocation): branch into overwritten code - rewrite manually or pick a different site\n";
                 off += ins.length;
                 continue;
             }
@@ -257,7 +257,7 @@ std::string relocate_block(uintptr_t addr, const uint8_t* code, int len,
                          "  //   register first, or choose a different patch site.\n", text);
                 out += line;
                 unsafe++;
-                out += "  relocation_requires_review // rewrite this RIP-relative instruction\n";
+                out += "  // TODO(relocation): rewrite this RIP-relative instruction or pick a different site\n";
                 off += ins.length;
                 continue;
             }

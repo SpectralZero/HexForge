@@ -1202,9 +1202,11 @@ bool patch_metadata_unchanged(ScriptPatchState& state, const ScriptPreparedPatch
         !unchanged(evidence.pe.module.base + evidence.functionIdentity.unwindRva, evidence.leafUnwind)) {
         error = "owned patch PE identity or function provenance changed; byte undo refused"; return false;
     }
-    uint8_t continuation = 0;
-    if (!state.session.read(patch.address + 5, &continuation, 1) || continuation != 0xc3) {
-        error = "owned patch continuation changed; byte undo refused"; return false;
+    if (!evidence.vendorTolerant) {
+        uint8_t continuation = 0;
+        if (!state.session.read(patch.address + 5, &continuation, 1) || continuation != 0xc3) {
+            error = "owned patch continuation changed; byte undo refused"; return false;
+        }
     }
     return true;
 }
@@ -1220,7 +1222,7 @@ DebugWorkResult restore_script_state(const std::shared_ptr<ScriptPatchState>& st
         if (!patch.attempted) continue;
         std::string failure;
         if (std::any_of(threads.begin(), threads.end(), [&](const auto& thread) {
-            return thread.context.Rip > patch.address && thread.context.Rip < patch.address + 5;
+            return thread.context.Rip > patch.address && thread.context.Rip < patch.address + patch.original.size();
         })) {
             complete = false; if (error.empty()) error = "stopped RIP is inside an owned patch instruction; byte undo retained"; continue;
         }
@@ -1556,6 +1558,11 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
     }
 
     // ── 2. layout (repeat until the symbol table stabilizes) ──
+    bool hadAssert = false;
+    for (const auto& L : lines) {
+        std::string inner;
+        if (is_call_directive(L.text, "assert", inner)) { hadAssert = true; break; }
+    }
     bool converged = false;
     for (int iter = 0; iter < 8 && !converged; ++iter) {
         auto before = env.sym;
@@ -1644,8 +1651,31 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
             char err[192];
             size_t n = umf_asm_encode(sub.c_str(), cur, buf, sizeof(buf), err, sizeof(err));
             if (!n) {
-                res.error = (err[0] ? std::string(err) : std::string("could not assemble")) +
-                            "  ->  " + L.text;
+                // Give a clear diagnostic when a branch targets an undefined label.
+                std::string missingLabel;
+                {
+                    size_t sp = L.text.find_first_of(" \t");
+                    if (sp != std::string::npos) {
+                        std::string mn = lower_copy(trim_copy(L.text.substr(0, sp)));
+                        std::string op = trim_copy(L.text.substr(sp + 1));
+                        std::string opl = lower_copy(op);
+                        bool isIdent = !opl.empty();
+                        for (char c : opl) if (!ident_char(c)) { isIdent = false; break; }
+                        if (isIdent && !numeric_head(opl) && !env.sym.count(opl)) {
+                            if (labels.count(opl)) {
+                                missingLabel = "label '" + op + "' is declared but never defined (add a '" + op + ":' line)";
+                            } else if (mn == "jmp" || mn == "call" || (!mn.empty() && mn[0] == 'j')) {
+                                missingLabel = "undefined label '" + op + "' (declare/define '" + op + ":')  ->  " + L.text;
+                            }
+                        }
+                    }
+                }
+                if (!missingLabel.empty()) {
+                    res.error = missingLabel;
+                } else {
+                    res.error = (err[0] ? std::string(err) : std::string("could not assemble")) +
+                                "  ->  " + L.text;
+                }
                 res.line = L.no; fail_cleanup(); return false;
             }
             // rel32 reach is checked by the encoder. Check all other address
@@ -1672,7 +1702,9 @@ bool asm_enable(Target& t, const std::string& src, const std::string& name,
         }
     }
     if (items.empty()) {
-        res.error = "no instructions to write";
+        res.error = hadAssert
+            ? "assertion passed, but script has no instructions - add at least one instruction"
+            : "no instructions to write";
         fail_cleanup();
         return false;
     }
