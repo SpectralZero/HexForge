@@ -484,7 +484,22 @@ void draw_trainer_tab(App& app) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Bare names save next to this tool; a full path (C:\\folder\\cheats.hexforge)\nsaves there. The resolved absolute path is logged and shown below.");
     ImGui::SameLine(); if (ImGui::Button("Save")) save_trainer(app);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save to the path in the 'file' box.");
+    ImGui::SameLine();
+    if (ImGui::Button("Save As...")) {
+        const std::string picked = pick_file(true, L"HexForge Trainer (*.hexforge)\0*.hexforge\0All files\0*.*\0",
+                                             L"hexforge", L"cheats.hexforge");
+        if (!picked.empty() && copy_ui_text(app.trainerFile, picked)) save_trainer(app);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose a folder and file name to save this .hexforge trainer.");
     ImGui::SameLine(); if (ImGui::Button("Load")) load_trainer(app);
+    ImGui::SameLine();
+    if (ImGui::Button("Load...")) {
+        const std::string picked = pick_file(false, L"HexForge Trainer (*.hexforge)\0*.hexforge\0All files\0*.*\0",
+                                             L"hexforge");
+        if (!picked.empty() && copy_ui_text(app.trainerFile, picked)) load_trainer(app);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Browse for a .hexforge trainer file to load.");
     ImGui::SameLine();
     if (ImGui::Button("Import .CT")) import_ct_table(app);
     if (ImGui::IsItemHovered())
@@ -725,7 +740,9 @@ void draw_trainer_tab(App& app) {
     const char* modes[] = { "Toggle", "Set once" };
     int removeIdx = -1;
     ImGui::BeginChild("trainerc", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("tr", 10, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY)) {
+    if (ImGui::BeginTable("tr", 10, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                       ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+                                       ImGuiTableFlags_Resizable)) {
         ImGui::TableSetupColumn("Health", ImGuiTableColumnFlags_WidthFixed, 118);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 130);
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 110);

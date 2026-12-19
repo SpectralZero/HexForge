@@ -5,6 +5,7 @@
 #include "ui_tabs.hpp"
 #include "imgui.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -152,6 +153,10 @@ void struct_analyze(App& app, uintptr_t base) {
     if (!base || !app.target.attached()) return;
 
     app.structClass = rtti_class_name(app, base);
+    if (!app.structClass.empty())
+        snprintf(app.structNameBuf, sizeof(app.structNameBuf), "%s", app.structClass.c_str());
+    else if (!app.structNameBuf[0])
+        snprintf(app.structNameBuf, sizeof(app.structNameBuf), "Struct_%llX", (unsigned long long)base);
 
     auto sane_float = [](float v) {
         if (v != v) return false;                      // NaN
@@ -501,12 +506,14 @@ bool load_struct_layout(App& app, const std::string& path) {
 // Refuses (and says why) rather than writing code that could not compile.
 void struct_export_cpp(App& app) {
     hx::StructSpec spec;
-    if (app.structClass.empty()) {
+    if (app.structNameBuf[0]) {
+        spec.name = app.structNameBuf;
+    } else if (!app.structClass.empty()) {
+        spec.name = app.structClass;
+    } else {
         char name[64];
         snprintf(name, sizeof(name), "Struct_%s", app.structAddr[0] ? app.structAddr : "unknown");
         spec.name = name;
-    } else {
-        spec.name = app.structClass;
     }
     // The class name from RTTI can contain characters that are not identifiers
     // (namespaces, templates, '<'); reduce it to a safe identifier.
@@ -533,16 +540,23 @@ void struct_export_cpp(App& app) {
     if (!result.ok) {
         app.addlog("C++ export refused: " + result.error);
         app.structStatus = "export refused: " + result.error;
+        app.toast("C++ export refused - see Log");
         return;
     }
-    const std::string file = "hexforge_struct_" + spec.name + ".h";
+    const std::string defaultFile = "hexforge_struct_" + spec.name + ".h";
+    const std::string chosen = pick_file(true, L"C/C++ Header (*.h)\0*.h\0All files\0*.*\0", L"h",
+                                         widen(defaultFile).c_str());
+    if (chosen.empty()) return;
     std::string error;
-    if (!hx::save_file(exe_dir() + widen(file), result.header, &error)) {
+    if (!hx::save_file(widen(chosen), result.header, &error)) {
         app.addlog("C++ export failed: " + error);
+        app.toast("C++ export failed - see Log");
         return;
     }
-    app.structStatus = "wrote " + file + " (" + std::to_string(result.size) + " bytes)";
-    app.addlog("struct C++ header written: " + file);
+    app.structLastExport = chosen;
+    app.structStatus = "wrote " + chosen + " (" + std::to_string(result.size) + " bytes)";
+    app.addlog("struct C++ header written: " + chosen);
+    app.toast("C++ header exported");
 }
 
 
@@ -550,26 +564,29 @@ void struct_export_cpp(App& app) {
 void draw_struct_tab(App& app) {
     bool attached = app.target.attached();
 
-    ImGui::SetNextItemWidth(200);
-    if (ImGui::InputTextWithHint("##sa", "base address (hex)", app.structAddr, sizeof(app.structAddr))) cancel_struct_edit(app);
+    // Row 1: target address, analyze, rows, back, and editable struct name.
+    ImGui::SetNextItemWidth(185);
+    const bool addrEnter = ImGui::InputTextWithHint("##sa", "base address (hex)", app.structAddr,
+                                                    sizeof(app.structAddr), ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemEdited()) cancel_struct_edit(app);
     ImGui::SameLine();
     uint64_t baseBits = 0;
     uintptr_t base = parse_hex_uint(app.structAddr, baseBits) && baseBits <= UINTPTR_MAX ? (uintptr_t)baseBits : 0;
     if (app.structEdit >= 0 && !struct_edit_context_valid(app, base)) cancel_struct_edit(app);
     if (!attached || !base) ImGui::BeginDisabled();
-    if (ImGui::Button("Analyze")) {
+    if (ImGui::Button("Analyze") || (addrEnter && attached && base)) {
         struct_analyze(app, base);
         app.addlog("struct analyzed at " + std::string(app.structAddr) + ": " + app.structStatus);
     }
     if (!attached || !base) ImGui::EndDisabled();
-    if (ImGui::IsItemHovered())
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Guess a field layout from memory (pointers, floats, ints)\n"
                           "and read the RTTI class name if the object has a vtable.");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(120);
+    ImGui::SetNextItemWidth(100);
     ImGui::SliderInt("rows", &app.structRows, 4, 128);
-    ImGui::SameLine();
     if (!app.structBack.empty()) {
+        ImGui::SameLine();
         if (ImGui::Button("< Back")) {
             uintptr_t prev = app.structBack.back();
             app.structBack.pop_back();
@@ -577,20 +594,95 @@ void draw_struct_tab(App& app) {
             struct_analyze(app, prev);
             base = prev;
         }
-        ImGui::SameLine();
-    }
-    if (ImGui::Button("Save layout")) {
-        std::string p = pick_file(true, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
-        if (!p.empty() && save_struct_layout(app, p)) app.addlog("saved struct layout: " + p);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Load layout")) {
+    ImGui::SetNextItemWidth(180);
+    ImGui::InputTextWithHint("struct name", "e.g. Player", app.structNameBuf, sizeof(app.structNameBuf));
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Editable C++ struct name used by Export C++ (auto-filled from RTTI when available).");
+
+    // Row 2: field, layout, cluster, and export actions (never clips at 1280x720).
+    if (ImGui::Button("+ field...")) {
+        int nextOff = 0;
+        if (!app.structFields.empty()) {
+            const auto& last = app.structFields.back();
+            if (valid_field_type(last.type) && last.offset >= 0 && last.offset <= INT_MAX - kFieldTypes[last.type].size)
+                nextOff = last.offset + kFieldTypes[last.type].size;
+        }
+        snprintf(app.structNewFieldOffBuf, sizeof(app.structNewFieldOffBuf), "%X", nextOff);
+        app.structNewFieldType = 0;
+        app.structNewFieldName[0] = 0;
+        app.structOpenAddPopup = true;
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Add a field with custom hex offset, type, and name.");
+    if (app.structOpenAddPopup) {
+        ImGui::OpenPopup("Add Struct Field");
+        app.structOpenAddPopup = false;
+    }
+    if (ImGui::BeginPopupModal("Add Struct Field", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SetNextItemWidth(140);
+        ImGui::InputText("Offset (hex)", app.structNewFieldOffBuf, sizeof(app.structNewFieldOffBuf),
+                         ImGuiInputTextFlags_CharsHexadecimal);
+        const char* curType = valid_field_type(app.structNewFieldType) ? kFieldTypes[app.structNewFieldType].name : "int32";
+        ImGui::SetNextItemWidth(140);
+        if (ImGui::BeginCombo("Type", curType)) {
+            for (int t = 0; t < kFieldTypeCount; ++t)
+                if (ImGui::Selectable(kFieldTypes[t].name, t == app.structNewFieldType))
+                    app.structNewFieldType = t;
+            ImGui::EndCombo();
+        }
+        ImGui::SetNextItemWidth(220);
+        const bool enterAdd = ImGui::InputTextWithHint("Name", "e.g. ammo", app.structNewFieldName,
+                                                       sizeof(app.structNewFieldName),
+                                                       ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::Button("Add", ImVec2(90, 0)) || enterAdd) {
+            uint64_t offBits = 0;
+            if (parse_hex_uint(app.structNewFieldOffBuf, offBits) && offBits <= (uint64_t)INT_MAX &&
+                app.structFields.size() < kMaxStructFields && valid_field_type(app.structNewFieldType)) {
+                StructField nf;
+                nf.offset = (int)offBits;
+                nf.type = app.structNewFieldType;
+                snprintf(nf.name, sizeof(nf.name), "%s", app.structNewFieldName);
+                app.structFields.push_back(nf);
+                std::stable_sort(app.structFields.begin(), app.structFields.end(),
+                                 [](const StructField& a, const StructField& b) { return a.offset < b.offset; });
+                cancel_struct_edit(app);
+                ImGui::CloseCurrentPopup();
+            } else {
+                app.toast("invalid offset or field budget full");
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save layout...")) {
+        std::string p = pick_file(true, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
+        if (!p.empty() && save_struct_layout(app, p)) {
+            app.addlog("saved struct layout: " + p);
+            app.toast("struct layout saved");
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Load layout...")) {
         std::string p = pick_file(false, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
-        if (!p.empty() && load_struct_layout(app, p)) app.addlog("loaded struct layout: " + p);
+        if (!p.empty() && load_struct_layout(app, p)) {
+            app.addlog("loaded struct layout: " + p);
+            app.toast("struct layout loaded");
+        }
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Layouts are per-class, not per-address: name the fields once,\n"
                           "then load them onto any object of that type next session.");
+    ImGui::SameLine();
+    if (app.structFields.empty()) ImGui::BeginDisabled();
+    if (ImGui::Button("Export C++...")) struct_export_cpp(app);
+    if (app.structFields.empty()) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Choose where to write a compilable C++ header with static_assert(offsetof(...))\n"
+                          "and sizeof(). Refuses overlapping or misaligned layouts.");
     ImGui::SameLine();
     if (!attached || !base) ImGui::BeginDisabled();
     if (ImGui::Button("Cluster this object")) {
@@ -601,43 +693,35 @@ void draw_struct_tab(App& app) {
         }
     }
     if (!attached || !base) ImGui::EndDisabled();
-    if (ImGui::IsItemHovered())
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Find all same-type objects in writable memory from this object as the seed.");
-    ImGui::SameLine();
-    if (ImGui::Button("+ field")) struct_add_field(app);
-    ImGui::SameLine();
-    if (app.structFields.empty()) ImGui::BeginDisabled();
-    if (ImGui::Button("Export C++")) struct_export_cpp(app);
-    if (app.structFields.empty()) ImGui::EndDisabled();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Write a compilable header with static_assert(offsetof(...)) for every\n"
-                          "field and sizeof(), next to the executable. Refuses overlapping or\n"
-                          "misaligned layouts instead of emitting code that cannot compile.");
     ImGui::SameLine();
     if (ImGui::Button("Clear")) clear_struct_layout(app);
 
     if (!app.structClass.empty()) {
-        ImGui::TextColored(accent_color(app.accent), "class %s", app.structClass.c_str());
+        ImGui::TextColored(accent_color(app.accent), "RTTI class %s", app.structClass.c_str());
         ImGui::SameLine();
     }
     ImGui::TextDisabled("%s", app.structStatus.empty()
-                                  ? "Name the fields you identify, then save the layout and reuse it."
+                                  ? "Name the fields you identify, then save the layout or export a C++ header."
                                   : app.structStatus.c_str());
     ImGui::Separator();
     if (!attached) { ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Attach to a target first."); return; }
     if (!base) { ImGui::TextDisabled("Enter a base address (e.g. a Pointer Scan result or a Hex address)."); return; }
     if (app.structFields.empty()) {
-        ImGui::TextDisabled("Click Analyze to lay this object out, or '+ field' to build it by hand.");
+        ImGui::TextDisabled("Click Analyze to lay this object out, or '+ field...' to build it by hand.");
         return;
     }
 
     ImGui::BeginChild("struct", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("st", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 64);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 96);
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 170);
-        ImGui::TableSetupColumn("Value (live)");
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 120);
+    if (ImGui::BeginTable("st", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                      ImGuiTableFlags_Resizable)) {
+        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 84);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 102);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("Value (live)", ImGuiTableColumnFlags_WidthStretch, 260);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 170);
         ImGui::TableHeadersRow();
 
         int removeIdx = -1, followIdx = -1;
@@ -649,9 +733,21 @@ void draw_struct_tab(App& app) {
             ImGui::PushID((int)(9000 + i));
 
             ImGui::TableSetColumnIndex(0);
-            ImGui::Text("+%X", fl.offset);
+            char offBuf[16];
+            snprintf(offBuf, sizeof(offBuf), "%X", fl.offset);
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputText("##off", offBuf, sizeof(offBuf),
+                                 ImGuiInputTextFlags_CharsHexadecimal | ImGuiInputTextFlags_EnterReturnsTrue)) {
+                uint64_t parsedOff = 0;
+                if (parse_hex_uint(offBuf, parsedOff) && parsedOff <= (uint64_t)INT_MAX) {
+                    fl.offset = (int)parsedOff;
+                    cancel_struct_edit(app);
+                }
+            }
+            spanOk = struct_field_span(base, fl.offset, fl.type, addr);
             if (spanOk && ImGui::IsItemHovered())
-                ImGui::SetTooltip("%016llX", (unsigned long long)addr);
+                ImGui::SetTooltip("Hex offset +0x%X (live address %016llX). Press Enter to apply.",
+                                  fl.offset, (unsigned long long)addr);
 
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-1);
@@ -670,8 +766,9 @@ void draw_struct_tab(App& app) {
             ImGui::InputTextWithHint("##nm", "name it", fl.name, sizeof(fl.name));
 
             ImGui::TableSetColumnIndex(3);
+            std::string liveVal = spanOk ? struct_field_text(app, base, fl.offset, fl.type) : "invalid type/offset/span";
             if (!spanOk) {
-                ImGui::TextDisabled("invalid type/offset/span");
+                ImGui::TextDisabled("%s", liveVal.c_str());
             } else if (app.structEdit == (int)i) {
                 ImGui::SetNextItemWidth(-28);
                 if (ImGui::InputText("##ev", app.structEditBuf, sizeof(app.structEditBuf),
@@ -679,13 +776,62 @@ void draw_struct_tab(App& app) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("x")) cancel_struct_edit(app);
             } else {
-                std::string v = struct_field_text(app, base, fl.offset, fl.type);
-                ImGui::TextUnformatted(v.c_str());
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) begin_struct_edit(app, i, base);
+                ImGui::Selectable(liveVal.c_str(), false,
+                                  ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_AllowOverlap);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s\nAddress: %016llX (+0x%X)\nDouble-click to edit, right-click for actions.",
+                                      liveVal.c_str(), (unsigned long long)addr, fl.offset);
+                    if (ImGui::IsMouseDoubleClicked(0)) begin_struct_edit(app, i, base);
+                }
+                if (ImGui::BeginPopupContextItem("fctx")) {
+                    if (ImGui::MenuItem("Copy value", nullptr, false, spanOk)) {
+                        ImGui::SetClipboardText(liveVal.c_str());
+                        app.toast("value copied");
+                    }
+                    if (ImGui::MenuItem("Copy address", nullptr, false, spanOk)) {
+                        char b[32];
+                        snprintf(b, sizeof(b), "%016llX", (unsigned long long)addr);
+                        ImGui::SetClipboardText(b);
+                        app.toast("address copied");
+                    }
+                    if (ImGui::MenuItem("Copy offset")) {
+                        char b[32];
+                        snprintf(b, sizeof(b), "0x%X", fl.offset);
+                        ImGui::SetClipboardText(b);
+                        app.toast("offset copied");
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Edit value", nullptr, false, spanOk)) begin_struct_edit(app, i, base);
+                    if (ImGui::MenuItem("Add to Trainer", nullptr, false, spanOk)) {
+                        int st = -1;
+                        std::string error;
+                        if (!struct_trainer_type(fl.type, st, &error)) {
+                            app.addlog("Struct Trainer conversion failed: " + error);
+                            app.toast("Struct type cannot be exported - see Log");
+                        } else {
+                            size_t previous = app.cheats.size();
+                            add_cheat_from(app, addr, st);
+                            if (app.cheats.size() > previous && !app.cheats.empty() && fl.name[0])
+                                copy_ui_text(app.cheats.back().label, fl.name);
+                        }
+                    }
+                    if (ImGui::MenuItem("Watch who writes this", nullptr, false, spanOk)) {
+                        snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)addr);
+                        app.pendingTab = "Find Writes";
+                    }
+                    ImGui::EndPopup();
+                }
             }
 
             ImGui::TableSetColumnIndex(4);
             ImGui::BeginDisabled(!spanOk);
+            if (ImGui::SmallButton("Copy")) {
+                ImGui::SetClipboardText(liveVal.c_str());
+                app.toast("value copied");
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Copy live value to clipboard.");
+            ImGui::SameLine();
             if (fl.type == field_type_by_name("pointer")) {
                 if (ImGui::SmallButton("Follow")) followIdx = (int)i;
                 ImGui::SameLine();
@@ -697,33 +843,6 @@ void draw_struct_tab(App& app) {
             ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::SmallButton("X")) removeIdx = (int)i;
-
-            if (ImGui::BeginPopupContextItem("fctx")) {
-                if (ImGui::MenuItem("Edit value", nullptr, false, spanOk)) begin_struct_edit(app, i, base);
-                if (ImGui::MenuItem("Add to Trainer", nullptr, false, spanOk)) {
-                    int st = -1;
-                    std::string error;
-                    if (!struct_trainer_type(fl.type, st, &error)) {
-                        app.addlog("Struct Trainer conversion failed: " + error);
-                        app.toast("Struct type cannot be exported - see Log");
-                    } else {
-                        size_t previous = app.cheats.size();
-                        add_cheat_from(app, addr, st);
-                        if (app.cheats.size() > previous && !app.cheats.empty() && fl.name[0])
-                            copy_ui_text(app.cheats.back().label, fl.name);
-                    }
-                }
-                if (ImGui::MenuItem("Watch who writes this", nullptr, false, spanOk)) {
-                    snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)addr);
-                    app.pendingTab = "Find Writes";
-                }
-                if (ImGui::MenuItem("Copy offset")) {
-                    char b[32];
-                    snprintf(b, sizeof(b), "0x%X", fl.offset);
-                    ImGui::SetClipboardText(b);
-                }
-                ImGui::EndPopup();
-            }
             ImGui::PopID();
         }
         ImGui::EndTable();

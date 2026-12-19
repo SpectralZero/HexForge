@@ -33,7 +33,9 @@ void draw_watch_tab(App& app) {
 
     if (app.watches.empty()) { ImGui::TextDisabled("No watches yet."); return; }
     int removeIdx = -1;
-    if (ImGui::BeginTable("watch", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
+    if (ImGui::BeginTable("watch", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                         ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                         ImGuiTableFlags_Resizable)) {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 150);
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
         ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 80);
@@ -49,12 +51,23 @@ void draw_watch_tab(App& app) {
             ImGui::SetNextItemWidth(-1);
             ImGui::InputText("##n", w.label, sizeof(w.label));
             ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%016llX", (unsigned long long)w.addr);
+            char ab[24];
+            snprintf(ab, sizeof(ab), "%016llX", (unsigned long long)w.addr);
+            if (ImGui::Selectable(ab, false, ImGuiSelectableFlags_AllowOverlap)) {
+                ImGui::SetClipboardText(ab);
+                app.toast("address copied");
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to copy address (%s).", ab);
             ImGui::TableSetColumnIndex(2);
             ImGui::SetNextItemWidth(-1);
             ImGui::Combo("##t", &w.type, types, 6);
             ImGui::TableSetColumnIndex(3);
-            ImGui::TextUnformatted(attached ? fmtValueAt(app.target, w.addr, scanTypeOf(w.type)).c_str() : "-");
+            const std::string nowVal = attached ? fmtValueAt(app.target, w.addr, scanTypeOf(w.type)) : "-";
+            if (ImGui::Selectable(nowVal.c_str(), false, ImGuiSelectableFlags_AllowOverlap)) {
+                ImGui::SetClipboardText(nowVal.c_str());
+                app.toast("value copied");
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to copy live value (%s).", nowVal.c_str());
             ImGui::TableSetColumnIndex(4);
             ImGui::Checkbox("##f", &w.freeze);
             ImGui::SameLine();

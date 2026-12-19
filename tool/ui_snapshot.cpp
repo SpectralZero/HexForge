@@ -731,7 +731,38 @@ void draw_snapshot_tab(App& app) {
             ImGui::TableNextRow();
             ImGui::PushID((int)i);
             ImGui::TableSetColumnIndex(0);
-            ImGui::Text("%016llX", (unsigned long long)c.addr);
+            char addrBuf[24];
+            snprintf(addrBuf, sizeof(addrBuf), "%016llX", (unsigned long long)c.addr);
+            ImGui::Selectable(addrBuf, false, ImGuiSelectableFlags_AllowOverlap);
+            const std::string valStr = format_diff_value(c, app.snapshotDiffDisplayMode);
+            if (ImGui::BeginPopupContextItem("diffctx")) {
+                if (ImGui::MenuItem("Copy address")) {
+                    ImGui::SetClipboardText(addrBuf);
+                    app.toast("address copied");
+                }
+                if (!c.module.empty() && ImGui::MenuItem("Copy Module+Offset")) {
+                    char mb[160];
+                    snprintf(mb, sizeof(mb), "%s+%llX", c.module.c_str(), (unsigned long long)c.moduleOffset);
+                    ImGui::SetClipboardText(mb);
+                    app.toast("module+offset copied");
+                }
+                if (ImGui::MenuItem("Copy Old -> New")) {
+                    ImGui::SetClipboardText(valStr.c_str());
+                    app.toast("diff value copied");
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Add to Trainer")) actionAdd = (int)i;
+                if (ImGui::MenuItem("Open in Hex")) {
+                    snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)c.addr);
+                    app.pendingTab = "Hex";
+                }
+                if (ImGui::MenuItem("Open in Struct")) {
+                    snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)c.addr);
+                    struct_analyze(app, c.addr);
+                    app.pendingTab = "Struct";
+                }
+                ImGui::EndPopup();
+            }
             ImGui::TableSetColumnIndex(1);
             if (!c.module.empty()) ImGui::Text("%s+%llX", c.module.c_str(), (unsigned long long)c.moduleOffset);
             else ImGui::TextDisabled("-");
@@ -740,7 +771,6 @@ void draw_snapshot_tab(App& app) {
             ImGui::TableSetColumnIndex(3);
             ImGui::TextUnformatted(hx::snapshot_value_kind_name(c.kind));
             ImGui::TableSetColumnIndex(4);
-            const std::string valStr = format_diff_value(c, app.snapshotDiffDisplayMode);
             if (app.snapshotDiffDisplayMode == 1 || c.kind == hx::SnapshotValueKind::Other)
                 ImGui::TextDisabled("%s", valStr.c_str());
             else

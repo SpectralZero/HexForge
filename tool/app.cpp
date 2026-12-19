@@ -1136,20 +1136,30 @@ static void drawFindWrites(App& app) {
             default: return 0;
         }
     };
-    ImGui::BeginChild("hits", ImVec2(0, 0), true, ImGuiWindowFlags_HorizontalScrollbar);
+    const auto copy_hex64 = [&](const char* label, uint64_t value) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llX", (unsigned long long)value);
+        ImGui::SetClipboardText(buf);
+        app.toast(std::string("copied ") + label + ": " + buf);
+    };
+
+    if (!hits.empty() && (app.watchSelected < 0 || app.watchSelected >= (int)hits.size()))
+        app.watchSelected = 0;
+
+    const float detailsHeight = hits.empty() ? 0.0f : 178.0f;
+    ImGui::BeginChild("hits", ImVec2(0, -detailsHeight), true, ImGuiWindowFlags_HorizontalScrollbar);
     const float moduleOffsetWidth =
-        (std::max)(190.0f, ImGui::CalcTextSize("module.exe+00000000").x + 20.0f);
-    if (ImGui::BeginTable("fw", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+        (std::max)(205.0f, ImGui::CalcTextSize("module.exe+00000000").x + 24.0f);
+    if (ImGui::BeginTable("fw", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
-                                      ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 150);
+                                      ImGuiTableFlags_Resizable)) {
+        ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 152);
         ImGui::TableSetupColumn("Module+Offset", ImGuiTableColumnFlags_WidthFixed, moduleOffsetWidth);
-        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 45);
-        ImGui::TableSetupColumn("RCX / RDX", ImGuiTableColumnFlags_WidthFixed, 180);
-        ImGui::TableSetupColumn("R8 / R9", ImGuiTableColumnFlags_WidthFixed, 180);
-        ImGui::TableSetupColumn("XMM0-3 (low64)", ImGuiTableColumnFlags_WidthFixed, 190);
-        ImGui::TableSetupColumn("Stack (RSP..)", ImGuiTableColumnFlags_WidthFixed, 210);
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 250);
+        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 60);
+        ImGui::TableSetupColumn("RCX", ImGuiTableColumnFlags_WidthFixed, 152);
+        ImGui::TableSetupColumn("RDX", ImGuiTableColumnFlags_WidthFixed, 152);
+        ImGui::TableSetupColumn("RSP", ImGuiTableColumnFlags_WidthFixed, 152);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 325);
         ImGui::TableHeadersRow();
         for (size_t i = 0; i < hits.size(); ++i) {
             ImGui::TableNextRow();
@@ -1158,9 +1168,40 @@ static void drawFindWrites(App& app) {
             char ripText[24];
             std::snprintf(ripText, sizeof(ripText), "%016llX", (unsigned long long)hits[i].rip);
             if (ImGui::Selectable(ripText, app.watchSelected == (int)i,
-                                  ImGuiSelectableFlags_SpanAllColumns))
+                                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap))
                 app.watchSelected = (int)i;
             if (ImGui::BeginPopupContextItem("hitctx")) {
+                app.watchSelected = (int)i;
+                if (ImGui::MenuItem("Copy RIP")) copy_hex64("RIP", hits[i].rip);
+                const std::string modOff = addr_to_module(app, hits[i].rip);
+                if (!modOff.empty() && ImGui::MenuItem("Copy Module+Offset")) {
+                    ImGui::SetClipboardText(modOff.c_str());
+                    app.toast("copied " + modOff);
+                }
+                if (ImGui::MenuItem("Copy RCX")) copy_hex64("RCX", hits[i].context.Rcx);
+                if (ImGui::MenuItem("Copy RDX")) copy_hex64("RDX", hits[i].context.Rdx);
+                if (ImGui::MenuItem("Copy R8"))  copy_hex64("R8",  hits[i].context.R8);
+                if (ImGui::MenuItem("Copy R9"))  copy_hex64("R9",  hits[i].context.R9);
+                if (ImGui::MenuItem("Copy RSP")) copy_hex64("RSP", hits[i].context.Rsp);
+                if (ImGui::MenuItem("Copy all registers")) {
+                    char allBuf[512];
+                    std::snprintf(allBuf, sizeof(allBuf),
+                                  "RIP=%016llX (%s)\nRCX=%016llX RDX=%016llX R8=%016llX R9=%016llX RSP=%016llX\n"
+                                  "XMM0=%016llX XMM1=%016llX XMM2=%016llX XMM3=%016llX",
+                                  (unsigned long long)hits[i].rip, modOff.c_str(),
+                                  (unsigned long long)hits[i].context.Rcx,
+                                  (unsigned long long)hits[i].context.Rdx,
+                                  (unsigned long long)hits[i].context.R8,
+                                  (unsigned long long)hits[i].context.R9,
+                                  (unsigned long long)hits[i].context.Rsp,
+                                  (unsigned long long)xmm_low(hits[i].context, 0),
+                                  (unsigned long long)xmm_low(hits[i].context, 1),
+                                  (unsigned long long)xmm_low(hits[i].context, 2),
+                                  (unsigned long long)xmm_low(hits[i].context, 3));
+                    ImGui::SetClipboardText(allBuf);
+                    app.toast("all registers copied");
+                }
+                ImGui::Separator();
                 ImGui::TextUnformatted("Inspect a register + offset");
                 ImGui::SetNextItemWidth(90);
                 ImGui::InputText("hex offset", app.watchInspectOff, sizeof(app.watchInspectOff));
@@ -1217,39 +1258,29 @@ static void drawFindWrites(App& app) {
                 ImGui::EndPopup();
             }
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextUnformatted(addr_to_module(app, hits[i].rip).c_str());
+            const std::string modStr = addr_to_module(app, hits[i].rip);
+            ImGui::TextUnformatted(modStr.c_str());
+            if (ImGui::IsItemHovered() && !modStr.empty()) ImGui::SetTooltip("%s", modStr.c_str());
             ImGui::TableSetColumnIndex(2);
             ImGui::Text("%llu", (unsigned long long)hits[i].count);
+            auto reg_cell = [&](const char* regName, const char* id, uint64_t val) {
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), "%016llX", (unsigned long long)val);
+                hx::push_code_font();
+                if (ImGui::SmallButton((std::string(buf) + "##" + id).c_str()))
+                    copy_hex64(regName, val);
+                hx::pop_code_font();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Click to copy %s (%s)", regName, buf);
+            };
             ImGui::TableSetColumnIndex(3);
-            ImGui::Text("%016llX\n%016llX", (unsigned long long)hits[i].context.Rcx,
-                        (unsigned long long)hits[i].context.Rdx);
+            reg_cell("RCX", "rcx", hits[i].context.Rcx);
             ImGui::TableSetColumnIndex(4);
-            ImGui::Text("%016llX\n%016llX", (unsigned long long)hits[i].context.R8,
-                        (unsigned long long)hits[i].context.R9);
+            reg_cell("RDX", "rdx", hits[i].context.Rdx);
             ImGui::TableSetColumnIndex(5);
-            ImGui::Text("%016llX %016llX\n%016llX %016llX",
-                        (unsigned long long)xmm_low(hits[i].context, 0),
-                        (unsigned long long)xmm_low(hits[i].context, 1),
-                        (unsigned long long)xmm_low(hits[i].context, 2),
-                        (unsigned long long)xmm_low(hits[i].context, 3));
+            reg_cell("RSP", "rsp", hits[i].context.Rsp);
             ImGui::TableSetColumnIndex(6);
-            if (hits[i].stackWords) {
-                ImGui::Text("rsp %016llX", (unsigned long long)hits[i].context.Rsp);
-                ImGui::Text("[+0] %016llX [+8] %016llX",
-                            (unsigned long long)hits[i].stack[0],
-                            (unsigned long long)hits[i].stack[1]);
-                ImGui::Text("[+16] %016llX [+24] %016llX",
-                            (unsigned long long)hits[i].stack[2],
-                            (unsigned long long)hits[i].stack[3]);
-            } else {
-                ImGui::TextDisabled("rsp %016llX (no stack snapshot)",
-                                    (unsigned long long)hits[i].context.Rsp);
-            }
-            ImGui::TableSetColumnIndex(7);
-            if (ImGui::Button("Disasm", ImVec2(84, 0))) {
-                // Point at the START of the writing instruction, not an arbitrary
-                // few bytes before the trap RIP (that used to land mid-instruction,
-                // so the Disasm tab opened 3-4 bytes past the hit).
+            if (ImGui::SmallButton("Disasm")) {
                 uintptr_t wstart = hits[i].rip;
                 int wlen = 0;
                 if (!writer_start(app, hits[i].rip, &wstart, &wlen)) wstart = hits[i].rip;
@@ -1257,14 +1288,13 @@ static void drawFindWrites(App& app) {
                 app.pendingTab = "Disasm";
             }
             ImGui::SameLine();
-            if (ImGui::Button("Make AOB", ImVec2(84, 0))) {
+            if (ImGui::SmallButton("Make AOB")) {
                 int wlen = 0;
                 std::string aob = make_aob_from_rip(app, hits[i].rip, &wlen);
                 if (!aob.empty()) {
                     snprintf(app.aobText, sizeof(app.aobText), "%s", aob.c_str());
                     app.scanKind = 1;
                     ImGui::SetClipboardText(aob.c_str());
-                    // Signature reconstruction supplies a candidate, not safe code admission.
                     snprintf(app.luaCode, sizeof(app.luaCode),
                              "-- auto-generated from Find Writes\n"
                              "local hit = umf.aob(\"%s\")\n"
@@ -1275,10 +1305,14 @@ static void drawFindWrites(App& app) {
                     app.addlog("AOB from writer @ " + addr_to_module(app, hits[i].rip) + " = " + aob);
                     app.toast("AOB copied -> Scanner + Lua candidate preview");
                 } else {
+                    app.addlog("Make AOB failed: could not decode writer instruction at " + addr_to_module(app, hits[i].rip));
                     app.toast("could not rebuild the instruction");
                 }
             }
-            if (ImGui::Button("Make Sig", ImVec2(84, 0))) {
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Copy instruction AOB to clipboard and populate the Scanner AOB box.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Make Sig")) {
                 int wlen = 0;
                 size_t matches = 0, fixed = 0;
                 hx::SignatureConfidence conf = hx::SignatureConfidence::Unusable;
@@ -1299,8 +1333,10 @@ static void drawFindWrites(App& app) {
                     app.toast("could not decode the writer instruction");
                 }
             }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Generate a wildcarded restart-proof signature and copy it to Scanner.");
             ImGui::SameLine();
-            if (ImGui::Button("+NOP cheat", ImVec2(108, 0))) {
+            if (ImGui::SmallButton("+NOP")) {
                 int wlen = 0;
                 std::string aob = make_aob_from_rip(app, hits[i].rip, &wlen);
                 if (!aob.empty()) {
@@ -1319,11 +1355,70 @@ static void drawFindWrites(App& app) {
                     app.toast("could not rebuild the instruction");
                 }
             }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Add a restart-proof AOB NOP cheat for this instruction to the Trainer tab.");
             ImGui::PopID();
         }
         ImGui::EndTable();
     }
     ImGui::EndChild();
+
+    // Selected-hit details panel: full untruncated registers, XMM0-3, and stack
+    // with one-click Copy and Struct/Hex/Cluster actions.
+    if (!hits.empty() && app.watchSelected >= 0 && app.watchSelected < (int)hits.size()) {
+        const auto& h = hits[(size_t)app.watchSelected];
+        ImGui::BeginChild("hitdetail", ImVec2(0, 0), true);
+        ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Selected Hit Details");
+        ImGui::SameLine();
+        ImGui::TextDisabled("%016llX  (%s)  hits=%llu", (unsigned long long)h.rip,
+                            addr_to_module(app, h.rip).c_str(), (unsigned long long)h.count);
+        ImGui::SameLine();
+        if (h.context.Rcx && ImGui::SmallButton("Struct [rcx]")) {
+            std::snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)h.context.Rcx);
+            struct_analyze(app, (uintptr_t)h.context.Rcx);
+            app.pendingTab = "Struct";
+        }
+        ImGui::SameLine();
+        if (h.context.Rcx && ImGui::SmallButton("Hex [rcx]")) {
+            std::snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)h.context.Rcx);
+            app.pendingTab = "Hex";
+        }
+        ImGui::SameLine();
+        if (h.context.Rcx && ImGui::SmallButton("Cluster [rcx]")) {
+            if (!app.clusterBusy.load()) {
+                cluster_start(app, (uintptr_t)h.context.Rcx);
+                app.pendingTab = "Cluster";
+            }
+        }
+        ImGui::Separator();
+        hx::push_code_font();
+        auto detail_reg = [&](const char* name, uint64_t val, bool sameLine) {
+            if (sameLine) ImGui::SameLine(0.0f, 18.0f);
+            ImGui::Text("%-4s %016llX", name, (unsigned long long)val);
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton((std::string("Copy##d") + name).c_str())) copy_hex64(name, val);
+        };
+        detail_reg("RCX", h.context.Rcx, false);
+        detail_reg("RDX", h.context.Rdx, true);
+        detail_reg("R8",  h.context.R8,  true);
+        detail_reg("R9",  h.context.R9,  false);
+        detail_reg("RSP", h.context.Rsp, true);
+        detail_reg("RIP", h.rip,         true);
+        ImGui::Text("XMM0 %016llX   XMM1 %016llX   XMM2 %016llX   XMM3 %016llX",
+                    (unsigned long long)xmm_low(h.context, 0),
+                    (unsigned long long)xmm_low(h.context, 1),
+                    (unsigned long long)xmm_low(h.context, 2),
+                    (unsigned long long)xmm_low(h.context, 3));
+        if (h.stackWords) {
+            ImGui::Text("Stack [+0] %016llX   [+8] %016llX   [+16] %016llX   [+24] %016llX",
+                        (unsigned long long)h.stack[0], (unsigned long long)h.stack[1],
+                        (unsigned long long)h.stack[2], (unsigned long long)h.stack[3]);
+        } else {
+            ImGui::TextDisabled("Stack: (no stack snapshot captured for this hit)");
+        }
+        hx::pop_code_font();
+        ImGui::EndChild();
+    }
 }
 
 // ── Struct dissector ──────────────────────────────────────────────────────────

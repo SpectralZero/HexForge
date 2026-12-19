@@ -192,25 +192,11 @@ void draw_disasm_tab(App& app) {
         uintptr_t ia = app.disasmMeta[i].first;
         int ilen = app.disasmMeta[i].second;
         uintptr_t tgt = app.disasmTarget[i];
-        if (ImGui::Selectable(app.disasmLines[i].c_str(), false, ImGuiSelectableFlags_AllowDoubleClick))
+        if (ImGui::Selectable(app.disasmLines[i].c_str(), false,
+                              ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_AllowOverlap))
             if (tgt && ImGui::IsMouseDoubleClicked(0)) follow = tgt;
-        // Inline annotation for this instruction, if one is recorded for its
-        // module+RVA. Cheap: a single map lookup per visible row.
-        uint32_t rowRva = 0;
-        if (const hx::ModuleEntry* rowMod = module_of(app, ia, rowRva)) {
-            if (const hx::XrefEntry* label = app.xrefs.find(rowMod->name, rowRva, hx::XrefKind::Label)) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.55f, 1), "%s", label->text.c_str());
-            }
-            if (const hx::XrefEntry* note = app.xrefs.find(rowMod->name, rowRva, hx::XrefKind::Comment)) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("// %s", note->text.c_str());
-            }
-        }
-        if (tgt) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "-> %llX", (unsigned long long)tgt);
-        }
+        // Context menu must immediately follow Selectable so inline label/note/target
+        // text does not replace the last-submitted item ID and break right-click.
         if (attached && ImGui::BeginPopupContextItem("insn")) {
             if (tgt && ImGui::MenuItem("Follow target")) follow = tgt;
             if (ImGui::MenuItem("NOP this instruction")) {
@@ -248,16 +234,25 @@ void draw_disasm_tab(App& app) {
                     const bool hadText = app.aaCode[0] != '\0';
                     if (import_aa_editor(app, tpl, name)) {
                         app.pendingTab = "Auto Asm";
-                        // Say explicitly that the editor was (re)written, so it is
-                        // never a silent no-op when the box already had text.
-                        app.addlog(std::string("cave script ") + (hadText ? "replaced the editor" : "opened") +
-                                   " for " + std::string(app.aaName) + " (" + std::to_string(tpl.size()) +
-                                   " bytes). Review it, then Check / Enable.");
-                        app.toast(hadText ? "cave script replaced the editor" : "cave script opened");
+                        if (unsafe > 0) {
+                            app.addlog("cave script warning: " + std::to_string(unsafe) +
+                                       " instruction(s) at " + mexpr +
+                                       " cannot be auto-relocated (RIP-relative or internal branch) - review // TODO(relocation) comments or pick a different site");
+                            app.toast("cave template needs manual relocation review (see // TODO)");
+                        } else {
+                            app.addlog(std::string("cave script ") + (hadText ? "replaced the editor" : "opened") +
+                                       " for " + std::string(app.aaName) + " (" + std::to_string(tpl.size()) +
+                                       " bytes). Review it, then Check / Enable.");
+                            app.toast(hadText ? "cave script replaced the editor" : "cave script opened");
+                        }
                     }
                 } else {
                     app.addlog("code cave: could not read the instruction bytes");
                 }
+            }
+            if (ImGui::MenuItem("Copy instruction")) {
+                ImGui::SetClipboardText(app.disasmLines[i].c_str());
+                app.toast("instruction copied");
             }
             if (ImGui::MenuItem("Copy as AOB")) {
                 uint8_t b[16] = {};
@@ -281,6 +276,23 @@ void draw_disasm_tab(App& app) {
                 app.pendingTab = "Find Writes";
             }
             ImGui::EndPopup();
+        }
+        // Inline annotation for this instruction, if one is recorded for its
+        // module+RVA. Cheap: a single map lookup per visible row.
+        uint32_t rowRva = 0;
+        if (const hx::ModuleEntry* rowMod = module_of(app, ia, rowRva)) {
+            if (const hx::XrefEntry* label = app.xrefs.find(rowMod->name, rowRva, hx::XrefKind::Label)) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.55f, 1), "%s", label->text.c_str());
+            }
+            if (const hx::XrefEntry* note = app.xrefs.find(rowMod->name, rowRva, hx::XrefKind::Comment)) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("// %s", note->text.c_str());
+            }
+        }
+        if (tgt) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "-> %llX", (unsigned long long)tgt);
         }
         ImGui::PopID();
     }

@@ -82,7 +82,8 @@ struct App {
     std::atomic<float> scanProgress{0.0f};
     size_t scanPage = 0;         // result paging (500 per page)
 
-    char hexAddr[32] = "";
+    char hexAddr[128] = "";
+    std::string hexStatus;
     uint8_t hexBuf[4096] = {};
     uint8_t hexPrev[4096] = {};
     bool hexRowOk[256] = {};     // readability per 16-byte row
@@ -128,7 +129,7 @@ struct App {
     uintptr_t ptrScanTarget = 0;
 
     // disassembler
-    char disasmAddr[32] = "";
+    char disasmAddr[128] = "";
     std::vector<std::string> disasmLines;
     std::vector<std::pair<uintptr_t, int>> disasmMeta;   // (addr, length) per line
     std::vector<uintptr_t> disasmTarget;                 // branch target per line (0 = none)
@@ -200,6 +201,12 @@ struct App {
     std::vector<StructField> structFields;
     std::vector<uintptr_t> structBack;   // follow-pointer history
     std::string structClass;             // RTTI class name, when detectable
+    char structNameBuf[96] = "";         // editable struct name for C++ export / layout
+    std::string structLastExport;
+    int structNewFieldType = 0;
+    char structNewFieldOffBuf[24] = "";
+    char structNewFieldName[64] = "";
+    bool structOpenAddPopup = false;
     std::string structStatus;
     int structEdit = -1;                 // field index being value-edited
     uintptr_t structEditBase = 0;

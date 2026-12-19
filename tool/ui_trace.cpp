@@ -140,12 +140,29 @@ const char* reg_name(int reg) {
     return reg >= 0 && reg < 9 ? names[reg] : "?";
 }
 
-void draw_bar_row(const char* label, uint64_t value, uint64_t count, double fraction) {
-    ImGui::Text("%s = %llu", label, (unsigned long long)value);
-    ImGui::SameLine(180);
+void draw_bar_row(const char* label, uint64_t value, uint64_t count, double fraction, int rowId) {
+    ImGui::PushID(rowId);
+    char txt[96];
+    snprintf(txt, sizeof(txt), "%s = %llu (0x%llX)", label, (unsigned long long)value, (unsigned long long)value);
+    ImGui::Selectable(txt, false, ImGuiSelectableFlags_AllowOverlap, ImVec2(240, 0));
+    if (ImGui::BeginPopupContextItem("trrow")) {
+        if (ImGui::MenuItem("Copy value (hex)")) {
+            char b[32];
+            snprintf(b, sizeof(b), "%llX", (unsigned long long)value);
+            ImGui::SetClipboardText(b);
+        }
+        if (ImGui::MenuItem("Copy value (dec)")) {
+            char b[32];
+            snprintf(b, sizeof(b), "%llu", (unsigned long long)value);
+            ImGui::SetClipboardText(b);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine(255);
     ImGui::Text("x%llu", (unsigned long long)count);
-    ImGui::SameLine(240);
+    ImGui::SameLine(315);
     ImGui::ProgressBar((float)fraction, ImVec2(160, 0), "");
+    ImGui::PopID();
 }
 
 } // namespace
@@ -259,7 +276,27 @@ void draw_trace_tab(App& app) {
             }
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Write the captured trace histograms, correlations, and timing to JSON.");
+            ImGui::SetTooltip("Write the captured trace JSON to %%LOCALAPPDATA%%\\HexForge\\traces\\.");
+        ImGui::SameLine();
+        if (ImGui::Button("Save JSON As...")) {
+            std::string def = "trace-" + trace_function_slug(app.traceLabel.empty() ? app.traceAddr : app.traceLabel) + ".json";
+            std::string picked = pick_file(true, L"JSON (*.json)\0*.json\0All files\0*.*\0", L"json", widen(def).c_str());
+            if (!picked.empty()) {
+                std::ofstream ofs(u2w(picked), std::ios::binary | std::ios::trunc);
+                if (ofs && ofs.write(app.traceJson.data(), (std::streamsize)app.traceJson.size())) {
+                    app.traceJsonPath = picked;
+                    app.traceLastPath = picked;
+                    app.traceStatus = "saved " + picked;
+                    app.addlog("trace: saved " + picked);
+                    app.toast("trace JSON saved");
+                } else {
+                    app.traceStatus = "could not write " + picked;
+                    app.toast("save failed");
+                }
+            }
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Choose a folder and file name to save the trace JSON.");
     }
     ImGui::TextDisabled("%s", app.traceStatus.c_str());
     if (app.traceRunning) {
@@ -342,8 +379,9 @@ void draw_trace_tab(App& app) {
             ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s - top %zu values:", reg_name(reg),
                                entries.size());
         }
-        for (const auto& e : entries)
-            draw_bar_row(reg_name(reg), e.value, e.count, (double)e.count / (double)maxCount);
+        for (size_t ei = 0; ei < entries.size(); ++ei)
+            draw_bar_row(reg_name(reg), entries[ei].value, entries[ei].count,
+                         (double)entries[ei].count / (double)maxCount, reg * 100 + (int)ei);
         if (reg == 3) ImGui::Separator();
     }
 

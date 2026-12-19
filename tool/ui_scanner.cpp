@@ -1,5 +1,6 @@
 // ui_scanner.cpp — Targets panel, Scanner tab, and Hex viewer (moved verbatim
 // out of app.cpp).
+#include "app_patch.hpp"
 #include "app_state.hpp"
 #include "app_utils.hpp"
 #include "app_worker.hpp"
@@ -397,13 +398,32 @@ static void draw_data_inspector(uintptr_t base, const uint8_t* b) {
 
 void draw_hex_tab(App& app) {
     bool attached = app.target.attached();
-    ImGui::SetNextItemWidth(200);
-    ImGui::InputText("##addr", app.hexAddr, sizeof(app.hexAddr));
+    ImGui::SetNextItemWidth(240);
+    const bool addrEnter = ImGui::InputTextWithHint("##addr", "address | module+offset", app.hexAddr,
+                                                    sizeof(app.hexAddr), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    uintptr_t base = (uintptr_t)strtoull(app.hexAddr, nullptr, 16);
-    auto set_base = [&](uintptr_t b) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)b); app.hexHasPrev = false; };
+    std::string resolveErr;
+    uintptr_t base = resolve_addr_input(app, app.hexAddr, &resolveErr);
+    auto set_base = [&](uintptr_t b) {
+        snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)b);
+        app.hexHasPrev = false;
+        app.hexStatus.clear();
+    };
     if (!attached) ImGui::BeginDisabled();
-    if (ImGui::Button("Go")) app.hexHasPrev = false;
+    if (ImGui::Button("Go") || addrEnter) {
+        std::string perr;
+        uintptr_t resolved = resolve_addr_input(app, app.hexAddr, &perr);
+        if (!resolved) {
+            app.hexStatus = perr.empty() ? "invalid address or module+offset" : perr;
+            app.addlog("hex: " + app.hexStatus + ": " + std::string(app.hexAddr));
+        } else {
+            base = resolved;
+            app.hexHasPrev = false;
+            app.hexStatus.clear();
+        }
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Accepts hex addresses (0x...) and module+offset (e.g. re3.exe+CD41E1).");
     ImGui::SameLine();
     ImGui::Checkbox("Live", &app.hexAuto);
     ImGui::SameLine();
@@ -421,6 +441,8 @@ void draw_hex_tab(App& app) {
     if (!attached) ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("wheel/arrows page; Live flashes changed bytes red");
+    if (!app.hexStatus.empty())
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "Hex: %s", app.hexStatus.c_str());
 
     int rows = app.hexBytes / 16;
     if (rows > 256) rows = 256;

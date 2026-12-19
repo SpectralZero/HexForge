@@ -3,6 +3,7 @@
 // Trainer, Copy all addresses) only run on an explicit user click.
 #include "app_state.hpp"
 #include "app_utils.hpp"
+#include "ui_struct.hpp"
 #include "ui_tabs.hpp"
 
 #include "imgui.h"
@@ -299,7 +300,8 @@ void draw_cluster_tab(App& app) {
 
     ImGui::BeginChild("clustermatch", ImVec2(0, 0), true);
     if (ImGui::BeginTable("clustertbl", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
-                                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+                                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                              ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
         ImGui::TableSetupColumn("Score", ImGuiTableColumnFlags_WidthFixed, 70);
         ImGui::TableSetupColumn("Field", ImGuiTableColumnFlags_WidthFixed, 70);
@@ -313,9 +315,31 @@ void draw_cluster_tab(App& app) {
             ImGui::TableSetColumnIndex(0);
             char ab[32];
             snprintf(ab, sizeof(ab), "%016llX", (unsigned long long)m.addr);
-            if (ImGui::Selectable(ab)) {
+            if (ImGui::Selectable(ab, false, ImGuiSelectableFlags_AllowOverlap)) {
                 snprintf(app.hexAddr, sizeof(app.hexAddr), "%s", ab);
                 app.pendingTab = "Hex";
+            }
+            if (ImGui::BeginPopupContextItem("cmctx")) {
+                if (ImGui::MenuItem("Copy address")) {
+                    ImGui::SetClipboardText(ab);
+                    app.toast("address copied");
+                }
+                if (targetOffset && ImGui::MenuItem("Copy address + offset")) {
+                    char ob[32];
+                    snprintf(ob, sizeof(ob), "%016llX", (unsigned long long)(m.addr + targetOffset));
+                    ImGui::SetClipboardText(ob);
+                    app.toast("address+offset copied");
+                }
+                if (ImGui::MenuItem("Open in Hex")) {
+                    snprintf(app.hexAddr, sizeof(app.hexAddr), "%s", ab);
+                    app.pendingTab = "Hex";
+                }
+                if (ImGui::MenuItem("Open in Struct")) {
+                    snprintf(app.structAddr, sizeof(app.structAddr), "%s", ab);
+                    struct_analyze(app, m.addr);
+                    app.pendingTab = "Struct";
+                }
+                ImGui::EndPopup();
             }
             ImGui::TableSetColumnIndex(1);
             ImGui::TextColored(m.score >= 0.9 ? ImVec4(0.24f, 0.86f, 0.52f, 1)
