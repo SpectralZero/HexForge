@@ -947,6 +947,14 @@ void draw_trainer_tab(App& app) {
     if (!app.trainerSelected.empty()) {
         ImGui::SameLine();
         if (ImGui::SmallButton(("Delete selected (" + std::to_string(app.trainerSelected.size()) + ")").c_str())) {
+            ImGui::OpenPopup("Delete Selected Cheats?");
+        }
+    }
+    if (ImGui::BeginPopupModal("Delete Selected Cheats?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Delete %zu selected cheat(s)?", app.trainerSelected.size());
+        ImGui::TextWrapped("Active code cheats will be disabled first; if disabling fails, those entries are kept.");
+        ImGui::Separator();
+        if (ImGui::Button("Delete", ImVec2(110, 0))) {
             trainer_push_undo(app);
             std::vector<size_t> del(app.trainerSelected.begin(), app.trainerSelected.end());
             std::sort(del.rbegin(), del.rend());
@@ -960,7 +968,11 @@ void draw_trainer_tab(App& app) {
             }
             app.trainerSelected.clear();
             app.hotkeysDirty = true;
+            ImGui::CloseCurrentPopup();
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(110, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
 
     // Build display order (filter + optional display-only sort/grouping).
@@ -1143,18 +1155,21 @@ void draw_trainer_tab(App& app) {
                 if (openEdit) ImGui::OpenPopup("edit_addr");
                 if (ImGui::BeginPopup("edit_addr")) {
                     ImGui::TextUnformatted("Edit cheat address (hex)");
+                    ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+                                       "Caution: manual addresses are not verified by the scanner and do not survive restart.");
                     ImGui::SetNextItemWidth(160);
                     bool enter = ImGui::InputText("##editaddr", app.trainerAddrEdit,
                                                   sizeof(app.trainerAddrEdit),
                                                   ImGuiInputTextFlags_EnterReturnsTrue |
                                                   ImGuiInputTextFlags_CharsHexadecimal);
-                    if (ImGui::Button("Apply") || enter) {
+                    if (ImGui::Button("Apply anyway") || enter) {
                         uint64_t parsed = 0;
                         if (parse_hex_uint(app.trainerAddrEdit, parsed) && parsed) {
+                            trainer_push_undo(app);
                             if (c.freeze && hx::is_value_cheat(c)) c.freeze = false;
                             c.addr = (uintptr_t)parsed;
                             app.hotkeysDirty = true;
-                            app.addlog("cheat address updated @ " + std::string(app.trainerAddrEdit));
+                            app.addlog("cheat address updated manually @ 0x" + std::string(app.trainerAddrEdit));
                             ImGui::CloseCurrentPopup();
                         } else {
                             ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "enter a nonzero hex address");

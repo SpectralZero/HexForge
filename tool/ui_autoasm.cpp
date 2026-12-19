@@ -435,6 +435,8 @@ void draw_autoasm_tab(App& app) {
         ImGui::SameLine();
         if (!attached) ImGui::BeginDisabled();
         if (ImGui::SmallButton("Disable all")) {
+            app.addlog("disabling " + std::to_string(app.aaActive.size()) +
+                       " cave(s) - ensure no target thread is executing inside a hot cave path");
             for (size_t i = app.aaActive.size(); i-- > 0;) {
                 std::string error;
                 if (hx::asm_disable(app.target, app.aaActive[i], &error)) {

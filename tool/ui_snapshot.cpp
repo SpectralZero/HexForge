@@ -555,22 +555,57 @@ void draw_snapshot_tab(App& app) {
             if (busy) ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::SmallButton("X")) {
-                std::string error;
-                if (hx::delete_snapshot_file(f.path, &error)) {
-                    app.addlog("deleted snapshot: " + f.name);
-                    if (app.snapshotLoadedPath == f.path) {
-                        app.snapshotLoadedPath.clear();
-                        app.snapshotLoaded = hx::Snapshot{};
-                    }
-                    app.snapshotRefreshList = true;
-                    app.snapshotSelected = -1;
-                } else {
-                    app.addlog("snapshot delete failed: " + error);
-                }
+                app.snapshotSelected = (int)i;
+                ImGui::CloseCurrentPopup();
+                // Trigger confirmation modal rendered below the table.
+                app.snapshotStatus = "confirm_delete:" + std::to_string(i);
             }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this snapshot from disk (asks for confirmation).");
             ImGui::PopID();
         }
         ImGui::EndTable();
+    }
+    {
+        static int pendingDeleteIdx = -1;
+        if (app.snapshotStatus.rfind("confirm_delete:", 0) == 0) {
+            pendingDeleteIdx = atoi(app.snapshotStatus.c_str() + 15);
+            app.snapshotStatus.clear();
+            if (pendingDeleteIdx >= 0 && pendingDeleteIdx < (int)app.snapshotFiles.size())
+                ImGui::OpenPopup("Delete Snapshot?");
+        }
+        if (ImGui::BeginPopupModal("Delete Snapshot?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (pendingDeleteIdx >= 0 && pendingDeleteIdx < (int)app.snapshotFiles.size()) {
+                const auto& f = app.snapshotFiles[(size_t)pendingDeleteIdx];
+                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Delete snapshot '%s' from disk?", f.name.c_str());
+                ImGui::TextDisabled("Path: %s", w2u(f.path).c_str());
+                ImGui::TextWrapped("This removes the HXSNAP01 file permanently and cannot be undone.");
+                ImGui::Separator();
+                if (ImGui::Button("Delete", ImVec2(110, 0))) {
+                    std::string error;
+                    if (hx::delete_snapshot_file(f.path, &error)) {
+                        app.addlog("deleted snapshot: " + f.name);
+                        if (app.snapshotLoadedPath == f.path) {
+                            app.snapshotLoadedPath.clear();
+                            app.snapshotLoaded = hx::Snapshot{};
+                        }
+                        app.snapshotRefreshList = true;
+                        app.snapshotSelected = -1;
+                    } else {
+                        app.addlog("snapshot delete failed: " + error);
+                    }
+                    pendingDeleteIdx = -1;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+                    pendingDeleteIdx = -1;
+                    ImGui::CloseCurrentPopup();
+                }
+            } else {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
     }
     if (app.snapshotFiles.empty())
         ImGui::TextDisabled("No saved snapshots yet. Attach, click Capture snapshot, act in-game, capture again.");
