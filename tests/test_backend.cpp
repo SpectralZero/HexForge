@@ -3697,6 +3697,55 @@ void test_backend(const std::function<void(bool, const std::string&)>& check) {
                   "expert disable: exact original bytes are restored on Disable");
         }
 
+        // E1 regression: an 8-byte mid-function Expert cave (3B + 5B window)
+        // installs a 5-byte rel32 jmp; recheck_patch_admission(Installed) on
+        // Disable must read the full certified 8-byte window instead of
+        // re-decoding only 5 bytes and tripping compare_metadata.
+        {
+            Fixture e1(true);
+            std::string attachErr;
+            check(e1.attach(attachErr), "expert disable E1: fixture attaches: " + attachErr);
+            const uintptr_t fnStart = kBase + kSealedFunction;
+            // Function layout (16 bytes; Fixture's worker RIP sits at +0x10):
+            //   +0x00: 5B  mov rbx, [rsp+0x48]     (48 8B 5C 24 48)
+            //   +0x05: 2B  nop; nop                (90 90)
+            //   +0x07: 3B  mov [rcx+0x20], eax     (89 41 20)        <-- Cave A (3B + 5B = 8-byte window!)
+            //   +0x0A: 5B  mov rdi, [rsp+0x40]     (48 8B 7C 24 40)
+            //   +0x0F: 1B  ret                     (C3)
+            const uint8_t fnBytes[16] = {
+                0x48, 0x8B, 0x5C, 0x24, 0x48,
+                0x90, 0x90,
+                0x89, 0x41, 0x20,
+                0x48, 0x8B, 0x7C, 0x24, 0x40,
+                0xC3
+            };
+            check(e1.fake->put(fnStart, fnBytes, sizeof(fnBytes), 0),
+                  "expert disable E1: plant 16-byte function with 8B mid-function site");
+            uint32_t newEnd = (uint32_t)(kSealedFunction + sizeof(fnBytes));
+            check(e1.fake->put(kBase + kSealedPdata + 4, &newEnd, sizeof(newEnd), 0),
+                  "expert disable E1: extend RUNTIME_FUNCTION endRva to 16 bytes");
+            char siteA[32];
+            snprintf(siteA, sizeof(siteA), "0x%llX", (unsigned long long)(fnStart + 7));
+            char scriptA[512];
+            snprintf(scriptA, sizeof(scriptA),
+                     "alloc(newmemA, 64, %s)\nlabel(returnhere)\nnewmemA:\n"
+                     "  mov eax, 11\n  jmp returnhere\n%s:\n  jmp newmemA\nreturnhere:\n",
+                     siteA, siteA);
+            hx::ActiveScript actA;
+            hx::AsmResult resA;
+            const bool onA = hx::asm_enable(e1.target, scriptA, "expert cave A (8B)", actA, resA,
+                                            /*dry=*/false, nullptr, nullptr, nullptr, /*expert=*/true);
+            check(onA, "expert disable E1: 8-byte mid-function cave A enables: " + resA.error);
+            std::string errA;
+            const bool offA = onA && hx::asm_disable(e1.target, actA, &errA);
+            check(offA && actA.restore.empty(),
+                  "expert disable E1: 8-byte mid-function cave A disables cleanly: " + errA);
+            uint8_t afterBytes[16] = {};
+            check(e1.target.read(fnStart, afterBytes, sizeof(afterBytes)) &&
+                  memcmp(afterBytes, fnBytes, sizeof(fnBytes)) == 0,
+                  "expert disable E1: exact original 16-byte function restored on Disable");
+        }
+
         // Wording regressions: assert-only and undefined label messages.
         {
             hx::ActiveScript a1;

@@ -228,18 +228,19 @@ void draw_disasm_tab(App& app) {
                         site = "\"" + mexpr.substr(0, plus) + "\"+" + mexpr.substr(plus + 1);
                     int reloc = 0, unsafe = 0;
                     std::string body = relocate_block(ia, ob.data(), total, reloc, unsafe, &app.modules);
-                    std::string tpl = hx::asm_cave_template(ia, total, body, site);
-                    char name[64];
-                    snprintf(name, sizeof(name), "cave %llX", (unsigned long long)ia);
-                    const bool hadText = app.aaCode[0] != '\0';
-                    if (import_aa_editor(app, tpl, name)) {
-                        app.pendingTab = "Auto Asm";
-                        if (unsafe > 0) {
-                            app.addlog("cave script warning: " + std::to_string(unsafe) +
-                                       " instruction(s) at " + mexpr +
-                                       " cannot be auto-relocated (RIP-relative or internal branch) - review // TODO(relocation) comments or pick a different site");
-                            app.toast("cave template needs manual relocation review (see // TODO)");
-                        } else {
+                    if (unsafe > 0) {
+                        std::string where = mexpr.empty() ? std::to_string((unsigned long long)ia) : mexpr;
+                        std::string msg = "instruction at " + where +
+                                          " is a branch or RIP-relative - cannot auto-relocate; pick a different site";
+                        app.addlog("code cave refused: " + msg);
+                        app.toast(msg);
+                    } else {
+                        std::string tpl = hx::asm_cave_template(ia, total, body, site);
+                        char name[64];
+                        snprintf(name, sizeof(name), "cave %llX", (unsigned long long)ia);
+                        const bool hadText = app.aaCode[0] != '\0';
+                        if (import_aa_editor(app, tpl, name)) {
+                            app.pendingTab = "Auto Asm";
                             app.addlog(std::string("cave script ") + (hadText ? "replaced the editor" : "opened") +
                                        " for " + std::string(app.aaName) + " (" + std::to_string(tpl.size()) +
                                        " bytes). Review it, then Check / Enable.");

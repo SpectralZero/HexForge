@@ -405,7 +405,8 @@ PatchAdmissionStatus parse_headers(PatchAdmissionCertificateData& data, std::vec
 }
 
 PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const PatchAdmissionSession& session,
-                                  uintptr_t origin, PatchAdmissionCertificateData& data, bool vendorTolerant) {
+                                  uintptr_t origin, PatchAdmissionCertificateData& data,
+                                  bool vendorTolerant, size_t knownWindowSize = 0) {
     data.session = session;
     data.vendorTolerant = vendorTolerant;
     auto status = select_module(source, origin, data.pe.module);
@@ -611,26 +612,42 @@ PatchAdmissionStatus inspect_image(const PatchAdmissionSource& source, const Pat
                                  "origin RVA 0x%X has only %u byte(s) before containing function End 0x%X",
                                  originRva, availableToEnd, end);
         const uint32_t maxWindow = static_cast<uint32_t>((std::min)(size_t{availableToEnd}, max_certified_body));
-        std::vector<uint8_t> window(maxWindow);
-        status = image_read(source, data, originRva, window.data(), window.size(), true);
-        if (!status) return status;
-        std::vector<uint32_t> starts;
-        size_t consumed = 0;
-        status = scan_window(window, starts, consumed);
-        if (!status) return status;
         uint32_t windowSize = 0;
-        if (originRva == begin && availableToEnd <= max_certified_body && consumed == availableToEnd) {
-            windowSize = availableToEnd;
+        std::vector<uint8_t> window;
+        if (knownWindowSize > 0) {
+            // During recheck (e.g. Installed state before Disable), the 5-byte
+            // jmp rel32 at origin decodes to 5 bytes even when the original
+            // certified window was wider (e.g. 3B + 5B = 8B). Read the exact
+            // certified window length so metadata and all installed bytes match.
+            if (knownWindowSize < 5 || knownWindowSize > maxWindow)
+                return refuse_detail(PatchAdmissionCode::ChangedMetadata,
+                                     "certified window size %zu no longer fits at origin RVA 0x%X (max %u)",
+                                     knownWindowSize, originRva, maxWindow);
+            windowSize = static_cast<uint32_t>(knownWindowSize);
+            window.resize(windowSize);
+            status = image_read(source, data, originRva, window.data(), window.size(), true);
+            if (!status) return status;
         } else {
-            for (uint32_t start : starts)
-                if (start >= 5) { windowSize = start; break; }
-            if (!windowSize && consumed >= 5) windowSize = consumed;
-            if (!windowSize)
-                return refuse_detail(PatchAdmissionCode::UnsupportedBody,
-                                     "origin RVA 0x%X cannot cover a five-byte entry with whole instructions before End 0x%X",
-                                     originRva, end);
+            window.resize(maxWindow);
+            status = image_read(source, data, originRva, window.data(), window.size(), true);
+            if (!status) return status;
+            std::vector<uint32_t> starts;
+            size_t consumed = 0;
+            status = scan_window(window, starts, consumed);
+            if (!status) return status;
+            if (originRva == begin && availableToEnd <= max_certified_body && consumed == availableToEnd) {
+                windowSize = availableToEnd;
+            } else {
+                for (uint32_t start : starts)
+                    if (start >= 5) { windowSize = start; break; }
+                if (!windowSize && consumed >= 5) windowSize = consumed;
+                if (!windowSize)
+                    return refuse_detail(PatchAdmissionCode::UnsupportedBody,
+                                         "origin RVA 0x%X cannot cover a five-byte entry with whole instructions before End 0x%X",
+                                         originRva, end);
+            }
+            window.resize(windowSize);
         }
-        window.resize(windowSize);
         data.originalBody = std::move(window);
         data.function = {origin, windowSize};
     }
@@ -941,7 +958,8 @@ PatchAdmissionStatus recheck_patch_admission(const PatchAdmissionCertificate& ce
         status = check_session(source, &data.session, current);
         if (!status) return status;
         PatchAdmissionCertificateData actual;
-        status = inspect_image(source, current, data.function.address, actual, data.vendorTolerant);
+        status = inspect_image(source, current, data.function.address, actual, data.vendorTolerant,
+                               data.vendorTolerant ? data.function.size : 0);
         if (!status) return status;
         status = compare_metadata(data, actual);
         if (!status) return status;
