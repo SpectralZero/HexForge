@@ -258,6 +258,8 @@ void draw_trace_tab(App& app) {
                 app.toast("trace JSON saved");
             }
         }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Write the captured trace histograms, correlations, and timing to JSON.");
     }
     ImGui::TextDisabled("%s", app.traceStatus.c_str());
     if (app.traceRunning) {
@@ -271,7 +273,7 @@ void draw_trace_tab(App& app) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Reveal in Explorer")) reveal_trace_path(app.traceLastPath);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Open the folder containing %s and select the file.", app.traceLastPath.c_str());
+            ImGui::SetTooltip("Open the folder and select the file.\n%s", app.traceLastPath.c_str());
     }
 
     if (app.traceJson.empty()) {

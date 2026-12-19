@@ -372,6 +372,8 @@ struct App {
     std::string clusterPendingStatus;
     bool clusterPendingError = false;
     std::vector<bool> clusterFrozen;
+    std::vector<uint8_t> clusterFieldEnabled;
+    int clusterFieldOffsetIdx = 0;         // 0 = base (+0x0), 1..N = sampled field index + 1
 
     // ── Cheat health + versioning (ADR-032) ────────────────────────────────
     std::vector<hx::CheatHealthReport> healthReports;
@@ -401,6 +403,7 @@ struct App {
     std::vector<hx::SnapshotChange> snapshotChanges;
     hx::SnapshotFilter snapshotFilter;
     int snapshotSort = 0;            // 0 address, 1 module+offset, 2 byte count, 3 group
+    int snapshotDiffDisplayMode = 0; // 0 Auto, 1 Hex, 2 Int, 3 Float
     std::string snapshotStatus = "no snapshot captured yet";
     bool snapshotDiffReady = false;
     std::thread snapshotThread;

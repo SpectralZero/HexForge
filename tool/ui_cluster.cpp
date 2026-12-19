@@ -44,6 +44,8 @@ void poll_cluster_worker(App& app) {
     app.clusterResult = std::move(result);
     app.clusterStatus = status;
     app.clusterFrozen.assign(app.clusterResult.matches.size(), false);
+    app.clusterFieldEnabled.assign(app.clusterResult.fields.size(), 1);
+    app.clusterFieldOffsetIdx = 0;
     app.addlog("cluster: " + status);
     if (error) app.toast("cluster failed - see Log");
 }
@@ -119,6 +121,8 @@ void draw_cluster_tab(App& app) {
         else app.addlog("cluster refused: invalid seed address");
     }
     if (!attached || busy) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Scan writable memory for objects with the same structural fingerprint as the seed.");
     if (busy) {
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) app.clusterCancel = true;
@@ -130,13 +134,44 @@ void draw_cluster_tab(App& app) {
                         "plus surrounding-byte similarity.", hx::kClusterMaxMatches);
 
     const hx::ClusterResult& res = app.clusterResult;
+    if (app.clusterFieldEnabled.size() != res.fields.size())
+        app.clusterFieldEnabled.assign(res.fields.size(), 1);
+    if (app.clusterFieldOffsetIdx < 0 || app.clusterFieldOffsetIdx > (int)res.fields.size())
+        app.clusterFieldOffsetIdx = 0;
+
     if (!res.fields.empty() && res.seed == (app.clusterSeed[0] ? strtoull(app.clusterSeed, nullptr, 16) : 0)) {
         ImGui::Separator();
-        ImGui::Text("Seed %016llX - sampled fields (%zu):", (unsigned long long)res.seed, res.fields.size());
-        ImGui::BeginChild("clusterfields", ImVec2(0, 86), true);
-        for (const auto& f : res.fields) {
-            ImGui::TextColored(f.distinctive ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.65f, 0.68f, 0.78f, 1),
-                               "%s%s", hx::cluster_field_text(f).c_str(), f.distinctive ? " *" : "");
+        size_t activeFields = 0;
+        for (uint8_t on : app.clusterFieldEnabled) if (on) ++activeFields;
+        ImGui::Text("Seed %016llX - sampled fields (%zu / %zu included):", (unsigned long long)res.seed,
+                    activeFields, res.fields.size());
+        ImGui::SameLine();
+        ImGui::TextDisabled("(higher weight = more distinctive; click Pick to target that offset)");
+        ImGui::BeginChild("clusterfields", ImVec2(0, 108), true);
+        for (size_t fi = 0; fi < res.fields.size(); ++fi) {
+            const auto& f = res.fields[fi];
+            ImGui::PushID((int)fi);
+            bool on = app.clusterFieldEnabled[fi] != 0;
+            if (ImGui::Checkbox("##cf", &on)) app.clusterFieldEnabled[fi] = on ? 1 : 0;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Toggle field visibility/emphasis in the fingerprint list.");
+            ImGui::SameLine();
+            ImGui::TextColored(on ? (f.distinctive ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(0.65f, 0.68f, 0.78f, 1))
+                                  : ImVec4(0.45f, 0.45f, 0.50f, 1),
+                               "%-34s  [w=%.2f %s]", hx::cluster_field_text(f).c_str(), f.weight,
+                               f.distinctive ? "distinctive" : "common");
+            ImGui::SameLine();
+            const bool picked = app.clusterFieldOffsetIdx == (int)fi + 1;
+            if (ImGui::SmallButton(picked ? "Picked" : "Pick")) {
+                app.clusterFieldOffsetIdx = (int)fi + 1;
+                if (f.kind == hx::ClusterFieldKind::Float) app.clusterSetType = 4;
+                else if (f.kind == hx::ClusterFieldKind::Pointer) app.clusterSetType = 3;
+                else if (f.kind == hx::ClusterFieldKind::Flag) app.clusterSetType = 0;
+                else app.clusterSetType = 2;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Target +0x%X for Set all, Freeze all, and Add all to Trainer.", f.offset);
+            ImGui::PopID();
         }
         ImGui::EndChild();
     }
@@ -151,33 +186,68 @@ void draw_cluster_tab(App& app) {
     if (ImGui::SmallButton("Clear results")) {
         app.clusterResult = hx::ClusterResult{};
         app.clusterFrozen.clear();
+        app.clusterFieldEnabled.clear();
+        app.clusterFieldOffsetIdx = 0;
         app.clusterStatus = "results cleared";
+    }
+
+    // Resolve chosen field offset for bulk actions (0 = base +0x0).
+    uint32_t targetOffset = 0;
+    std::string offsetPreview = "+0x0 (base)";
+    if (app.clusterFieldOffsetIdx > 0 && app.clusterFieldOffsetIdx <= (int)res.fields.size()) {
+        const auto& tf = res.fields[(size_t)(app.clusterFieldOffsetIdx - 1)];
+        targetOffset = tf.offset;
+        offsetPreview = hx::cluster_field_text(tf);
     }
 
     // Bulk actions — explicit clicks only, never automatic.
     if (!attached || shown.empty()) ImGui::BeginDisabled();
-    ImGui::SetNextItemWidth(110);
+    ImGui::SetNextItemWidth(170);
+    if (ImGui::BeginCombo("##coffset", offsetPreview.c_str())) {
+        if (ImGui::Selectable("+0x0 (base)", app.clusterFieldOffsetIdx == 0))
+            app.clusterFieldOffsetIdx = 0;
+        for (size_t fi = 0; fi < res.fields.size(); ++fi) {
+            const auto& tf = res.fields[fi];
+            const std::string lbl = hx::cluster_field_text(tf);
+            if (ImGui::Selectable(lbl.c_str(), app.clusterFieldOffsetIdx == (int)fi + 1)) {
+                app.clusterFieldOffsetIdx = (int)fi + 1;
+                if (tf.kind == hx::ClusterFieldKind::Float) app.clusterSetType = 4;
+                else if (tf.kind == hx::ClusterFieldKind::Pointer) app.clusterSetType = 3;
+                else if (tf.kind == hx::ClusterFieldKind::Flag) app.clusterSetType = 0;
+                else app.clusterSetType = 2;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Field offset added to each match address for Set all, Freeze all, and Add all to Trainer.");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(100);
     ImGui::InputTextWithHint("##cval", "set value", app.clusterSetValue, sizeof(app.clusterSetValue));
     ImGui::SameLine();
     const char* types[] = { "int8", "int16", "int32", "int64", "float", "double" };
-    ImGui::SetNextItemWidth(90);
+    ImGui::SetNextItemWidth(85);
     ImGui::Combo("##ctype", &app.clusterSetType, types, 6);
     ImGui::SameLine();
     if (ImGui::Button("Set all to value")) {
         size_t ok = 0, fail = 0;
         for (size_t idx : shown) {
-            uintptr_t a = res.matches[idx].addr;
+            uintptr_t a = res.matches[idx].addr + targetOffset;
             if (writeTyped(app, a, scanTypeOf(app.clusterSetType), app.clusterSetValue)) ++ok;
             else ++fail;
         }
-        app.addlog("cluster: set " + std::to_string(ok) + " object(s), " + std::to_string(fail) + " failed");
+        app.addlog("cluster: set " + std::to_string(ok) + " object(s) at +0x" +
+                   ([&] { char b[16]; snprintf(b, sizeof(b), "%X", targetOffset); return std::string(b); })() +
+                   ", " + std::to_string(fail) + " failed");
         app.toast("set " + std::to_string(ok) + " object(s)");
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Writes the entered value to this field in every match (destructive).");
     ImGui::SameLine();
     if (ImGui::Button("Freeze all")) {
         if (app.clusterFrozen.size() != res.matches.size()) app.clusterFrozen.assign(res.matches.size(), false);
         for (size_t idx : shown) {
-            uintptr_t a = res.matches[idx].addr;
+            uintptr_t a = res.matches[idx].addr + targetOffset;
             // Add/update a value cheat per address, set to freeze with the chosen value.
             bool found = false;
             for (auto& c : app.cheats) {
@@ -203,22 +273,28 @@ void draw_cluster_tab(App& app) {
         }
         app.addlog("cluster: froze " + std::to_string(shown.size()) + " object(s) in Trainer");
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Add/update Trainer entries at match+offset and enable Freeze.");
     ImGui::SameLine();
     if (ImGui::Button("Add all to Trainer")) {
-        for (size_t idx : shown) add_cheat_from(app, res.matches[idx].addr, app.clusterSetType);
+        for (size_t idx : shown) add_cheat_from(app, res.matches[idx].addr + targetOffset, app.clusterSetType);
         app.toast(std::to_string(shown.size()) + " added to Trainer");
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Add each match+offset as a Trainer entry without enabling Freeze.");
     ImGui::SameLine();
     if (ImGui::Button("Copy all addresses")) {
         std::string text;
         for (size_t idx : shown) {
             char b[32];
-            snprintf(b, sizeof(b), "%llX\n", (unsigned long long)res.matches[idx].addr);
+            snprintf(b, sizeof(b), "%llX\n", (unsigned long long)(res.matches[idx].addr + targetOffset));
             text += b;
         }
         ImGui::SetClipboardText(text.c_str());
         app.toast("addresses copied");
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Copy all shown match+offset addresses (one hex address per line).");
     if (!attached || shown.empty()) ImGui::EndDisabled();
 
     ImGui::BeginChild("clustermatch", ImVec2(0, 0), true);

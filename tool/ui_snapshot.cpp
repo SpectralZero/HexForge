@@ -275,6 +275,110 @@ std::string bytes_to_hex(const std::vector<uint8_t>& bytes, size_t maxBytes = 16
     return out;
 }
 
+std::string format_diff_value(const SnapshotChange& c, int mode) {
+    const size_t n = (std::min)(c.oldBytes.size(), c.newBytes.size());
+    char buf[256] = {};
+    if (mode == 1) { // Hex
+        return bytes_to_hex(c.oldBytes, 16) + " -> " + bytes_to_hex(c.newBytes, 16);
+    }
+    if (mode == 2) { // Int
+        if (n >= 8) {
+            int64_t a = 0, b = 0;
+            memcpy(&a, c.oldBytes.data(), 8);
+            memcpy(&b, c.newBytes.data(), 8);
+            snprintf(buf, sizeof(buf), "%lld -> %lld (%+lld)", (long long)a, (long long)b, (long long)(b - a));
+            return buf;
+        }
+        if (n >= 4) {
+            int32_t a = 0, b = 0;
+            memcpy(&a, c.oldBytes.data(), 4);
+            memcpy(&b, c.newBytes.data(), 4);
+            snprintf(buf, sizeof(buf), "%d -> %d (%+lld)", a, b, (long long)b - (long long)a);
+            return buf;
+        }
+        if (n >= 2) {
+            int16_t a = 0, b = 0;
+            memcpy(&a, c.oldBytes.data(), 2);
+            memcpy(&b, c.newBytes.data(), 2);
+            snprintf(buf, sizeof(buf), "%d -> %d (%+d)", (int)a, (int)b, (int)b - (int)a);
+            return buf;
+        }
+        if (n == 1) {
+            snprintf(buf, sizeof(buf), "%u -> %u (%+d)", (unsigned)c.oldBytes[0], (unsigned)c.newBytes[0],
+                     (int)c.newBytes[0] - (int)c.oldBytes[0]);
+            return buf;
+        }
+        return bytes_to_hex(c.oldBytes, 16) + " -> " + bytes_to_hex(c.newBytes, 16);
+    }
+    if (mode == 3) { // Float
+        if (n >= 8) {
+            double a = 0, b = 0;
+            memcpy(&a, c.oldBytes.data(), 8);
+            memcpy(&b, c.newBytes.data(), 8);
+            snprintf(buf, sizeof(buf), "%.6g -> %.6g (f64)", a, b);
+            return buf;
+        }
+        if (n >= 4) {
+            float a = 0, b = 0;
+            memcpy(&a, c.oldBytes.data(), 4);
+            memcpy(&b, c.newBytes.data(), 4);
+            snprintf(buf, sizeof(buf), "%.6g -> %.6g (f32)", (double)a, (double)b);
+            return buf;
+        }
+        return bytes_to_hex(c.oldBytes, 16) + " -> " + bytes_to_hex(c.newBytes, 16);
+    }
+    // Auto (0): interpreted value for typed changes + compact hex, or full hex for Other.
+    if (c.kind == hx::SnapshotValueKind::Float) {
+        if (n >= 8) {
+            double a = 0, b = 0;
+            memcpy(&a, c.oldBytes.data(), 8);
+            memcpy(&b, c.newBytes.data(), 8);
+            snprintf(buf, sizeof(buf), "%.6g -> %.6g  [%s -> %s]", a, b,
+                     bytes_to_hex(c.oldBytes, 8).c_str(), bytes_to_hex(c.newBytes, 8).c_str());
+            return buf;
+        }
+        snprintf(buf, sizeof(buf), "%.6g -> %.6g  [%s -> %s]", c.oldNumber, c.newNumber,
+                 bytes_to_hex(c.oldBytes, 8).c_str(), bytes_to_hex(c.newBytes, 8).c_str());
+        return buf;
+    }
+    if (c.kind == hx::SnapshotValueKind::Int || c.kind == hx::SnapshotValueKind::Bool) {
+        snprintf(buf, sizeof(buf), "%lld -> %lld (%+lld)  [%s -> %s]", (long long)c.oldNumber,
+                 (long long)c.newNumber, (long long)c.delta,
+                 bytes_to_hex(c.oldBytes, 8).c_str(), bytes_to_hex(c.newBytes, 8).c_str());
+        return buf;
+    }
+    return bytes_to_hex(c.oldBytes, 8) + " -> " + bytes_to_hex(c.newBytes, 8);
+}
+
+std::string format_diff_tooltip(const SnapshotChange& c) {
+    const size_t n = (std::min)(c.oldBytes.size(), c.newBytes.size());
+    std::string tip = "Hex: " + bytes_to_hex(c.oldBytes, 16) + " -> " + bytes_to_hex(c.newBytes, 16);
+    char line[160];
+    if (n >= 4) {
+        int32_t i32a = 0, i32b = 0;
+        float f32a = 0, f32b = 0;
+        memcpy(&i32a, c.oldBytes.data(), 4);
+        memcpy(&i32b, c.newBytes.data(), 4);
+        memcpy(&f32a, c.oldBytes.data(), 4);
+        memcpy(&f32b, c.newBytes.data(), 4);
+        snprintf(line, sizeof(line), "\nint32: %d -> %d (%+lld)\nfloat: %.6g -> %.6g",
+                 i32a, i32b, (long long)i32b - (long long)i32a, (double)f32a, (double)f32b);
+        tip += line;
+    }
+    if (n >= 8) {
+        int64_t i64a = 0, i64b = 0;
+        double f64a = 0, f64b = 0;
+        memcpy(&i64a, c.oldBytes.data(), 8);
+        memcpy(&i64b, c.newBytes.data(), 8);
+        memcpy(&f64a, c.oldBytes.data(), 8);
+        memcpy(&f64b, c.newBytes.data(), 8);
+        snprintf(line, sizeof(line), "\nint64: %lld -> %lld (%+lld)\ndouble: %.6g -> %.6g",
+                 (long long)i64a, (long long)i64b, (long long)(i64b - i64a), f64a, f64b);
+        tip += line;
+    }
+    return tip;
+}
+
 } // namespace
 
 void draw_snapshot_tab(App& app) {
@@ -291,6 +395,9 @@ void draw_snapshot_tab(App& app) {
     const char* scopeNames[] = { "All (whole process)", "Module", "Writable", "Range {base,size}" };
     ImGui::SetNextItemWidth(200);
     ImGui::Combo("scope", &app.snapshotScope, scopeNames, 4);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Module: the loaded PE image only; Writable: heap and stack;\n"
+                          "All: whole process (large); {base,size}: an explicit range.");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(220);
     ImGui::InputTextWithHint("##snapname", "snapshot name", app.snapshotName, sizeof(app.snapshotName));
@@ -336,6 +443,8 @@ void draw_snapshot_tab(App& app) {
     }
     if (busy) ImGui::EndDisabled();
     if (!attached) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Read-only, no debugger, no suspends.");
     (void)canCapture;
 
     if (busy) {
@@ -363,7 +472,7 @@ void draw_snapshot_tab(App& app) {
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90);
         ImGui::TableSetupColumn("Captured", ImGuiTableColumnFlags_WidthFixed, 150);
         ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 90);
-        ImGui::TableSetupColumn("A / B / actions", ImGuiTableColumnFlags_WidthFixed, 420);
+        ImGui::TableSetupColumn("A / B / actions", ImGuiTableColumnFlags_WidthFixed, 330);
         ImGui::TableHeadersRow();
         for (size_t i = 0; i < app.snapshotFiles.size(); ++i) {
             const auto& f = app.snapshotFiles[i];
@@ -528,14 +637,14 @@ void draw_snapshot_tab(App& app) {
     ImGui::SetNextItemWidth(80);
     int deltaVal = (int)app.snapshotFilter.delta;
     if (ImGui::InputInt("##sdelta", &deltaVal)) app.snapshotFilter.delta = deltaVal;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(120);
+    // Second filter row so controls never clip at 1280x720.
+    ImGui::SetNextItemWidth(160);
     char fieldPat[128] = {};
     snprintf(fieldPat, sizeof(fieldPat), "%s", app.snapshotFilter.fieldPattern.c_str());
     if (ImGui::InputTextWithHint("##fieldpat", "field name pattern", fieldPat, sizeof(fieldPat)))
         app.snapshotFilter.fieldPattern = fieldPat;
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(130);
+    ImGui::SetNextItemWidth(150);
     ImGui::InputTextWithHint("##rbase", "module+0x.. / range", app.snapshotLabelBase,
                              sizeof(app.snapshotLabelBase));
     if (ImGui::IsItemHovered())
@@ -550,8 +659,14 @@ void draw_snapshot_tab(App& app) {
 
     ImGui::SameLine();
     const char* sorts[] = { "address", "module+offset", "byte count", "group" };
-    ImGui::SetNextItemWidth(120);
+    ImGui::SetNextItemWidth(115);
     ImGui::Combo("sort", &app.snapshotSort, sorts, 4);
+    ImGui::SameLine();
+    const char* displayModes[] = { "Auto", "Hex", "Int", "Float" };
+    ImGui::SetNextItemWidth(85);
+    ImGui::Combo("view", &app.snapshotDiffDisplayMode, displayModes, 4);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Display mode for the Old -> New column: Auto, Hex, Int, or Float.");
 
     auto filtered = hx::filter_changes(app.snapshotChanges, app.snapshotFilter);
     std::vector<const SnapshotChange*> rows = filtered;
@@ -593,19 +708,22 @@ void draw_snapshot_tab(App& app) {
             ImGui::SetClipboardText(clip.c_str());
             app.toast("copied " + std::to_string(limit) + " diff block(s)");
         }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Copies every changed block as text.");
     }
 
     ImGui::BeginChild("snapdiff", ImVec2(0, 0), true);
     if (ImGui::BeginTable("sdifftbl", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
-                                             ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX)) {
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
-        ImGui::TableSetupColumn("Module+Offset", ImGuiTableColumnFlags_WidthFixed, 180);
-        ImGui::TableSetupColumn("Group", ImGuiTableColumnFlags_WidthFixed, 70);
+                                             ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                             ImGuiTableFlags_Resizable)) {
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 145);
+        ImGui::TableSetupColumn("Module+Offset", ImGuiTableColumnFlags_WidthFixed, 165);
+        ImGui::TableSetupColumn("Group", ImGuiTableColumnFlags_WidthFixed, 65);
         ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 55);
-        ImGui::TableSetupColumn("Old -> New", ImGuiTableColumnFlags_WidthFixed, 190);
-        ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 50);
-        ImGui::TableSetupColumn("First off / field", ImGuiTableColumnFlags_WidthFixed, 130);
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 280);
+        ImGui::TableSetupColumn("Old -> New", ImGuiTableColumnFlags_WidthFixed, 320);
+        ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 48);
+        ImGui::TableSetupColumn("First off / field", ImGuiTableColumnFlags_WidthFixed, 125);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 175);
         ImGui::TableHeadersRow();
         int actionAdd = -1;
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -621,18 +739,14 @@ void draw_snapshot_tab(App& app) {
             ImGui::TextUnformatted(hx::snapshot_group_name(c.group));
             ImGui::TableSetColumnIndex(3);
             ImGui::TextUnformatted(hx::snapshot_value_kind_name(c.kind));
-            if (c.kind == hx::SnapshotValueKind::Other) ImGui::TextDisabled("%s", bytes_to_hex(c.oldBytes, 8).c_str());
-            else if (c.kind == hx::SnapshotValueKind::Float)
-                ImGui::Text("%.6g -> %.6g", c.oldNumber, c.newNumber);
-            else
-                ImGui::Text("%lld -> %lld (%+lld)", (long long)c.oldNumber, (long long)c.newNumber,
-                            (long long)c.delta);
             ImGui::TableSetColumnIndex(4);
-            if (c.kind == hx::SnapshotValueKind::Other)
-                ImGui::TextDisabled("%s", bytes_to_hex(c.oldBytes, 8).c_str());
+            const std::string valStr = format_diff_value(c, app.snapshotDiffDisplayMode);
+            if (app.snapshotDiffDisplayMode == 1 || c.kind == hx::SnapshotValueKind::Other)
+                ImGui::TextDisabled("%s", valStr.c_str());
             else
-                ImGui::TextDisabled("%s -> %s", bytes_to_hex(c.oldBytes, 8).c_str(),
-                                    bytes_to_hex(c.newBytes, 8).c_str());
+                ImGui::TextUnformatted(valStr.c_str());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", format_diff_tooltip(c).c_str());
             ImGui::TableSetColumnIndex(5);
             ImGui::Text("%u", c.length);
             ImGui::TableSetColumnIndex(6);

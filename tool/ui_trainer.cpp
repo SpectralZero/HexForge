@@ -230,10 +230,18 @@ static void export_trainer(App& app, const std::wstring* chosen = nullptr) {
         return;
     }
     app.trainerLastPath = outPath;
+    size_t absCount = 0;
+    for (const auto& c : d.cheats) if (c.kind == 0) ++absCount;
     app.exportStatus = "exported " + w2u(outPath) + "  (targets " + d.target + ", " +
                        std::to_string(d.cheats.size()) + " cheats" +
                        (d.image.empty() ? "" : ", +image") + ", theme " +
                        hx::theme_of(d.theme).name + ")";
+    if (absCount > 0) {
+        std::string warn = "Warning: " + std::to_string(absCount) +
+                           " absolute-address value cheat(s) do not survive restart - use pointer or AOB cheats.";
+        app.addlog(warn);
+        app.exportStatus += " | " + warn;
+    }
     trainer_feedback(app, app.exportStatus, false);
 }
 
@@ -499,8 +507,7 @@ void draw_trainer_tab(App& app) {
         app.addlog("AOB NOP cheat added: open its 'i' popup and paste the code signature (hex bytes + ?? wildcards)");
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Add a code-patch cheat that NOPs the matched instruction(s).\n"
-                          "Paste an AOB from Find Writes -> Make AOB in the cheat's 'i' popup.");
+        ImGui::SetTooltip("Creates an AOB NOP cheat; open its 'i' popup to set the signature.");
     ImGui::SameLine();
     if (ImGui::Button("Add raw detour")) {
         // Unproven injection: defaults to NOT acknowledged, so Enable refuses until
@@ -530,7 +537,7 @@ void draw_trainer_tab(App& app) {
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Toggle a Lua script from the Trainer (and the in-game overlay).\n"
-                          "Runs through the injected runtime; requires HexForge Studio.");
+                          "Runs through the injected runtime in Studio and standalone exported trainers.");
     ImGui::SameLine();
     if (!attached) ImGui::BeginDisabled();
     if (ImGui::Button("Diagnose recipe")) {
@@ -555,21 +562,21 @@ void draw_trainer_tab(App& app) {
     if (!attached) ImGui::BeginDisabled();
     if (ImGui::Button("Validate All")) health_validate_all(app);
     if (!attached) ImGui::EndDisabled();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Validate every cheat against the live game build and report broken cheats with a suggested AOB.");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Check every cheat's AOB against the live game build.");
     static int healthFilter = 0; // 0 = All, 1 = Healthy only, 2 = Issues only
     ImGui::SameLine();
     ImGui::SetNextItemWidth(115);
     const char* healthFilterNames[] = { "Health: All", "Healthy only", "Issues only" };
     ImGui::Combo("##health-filter", &healthFilter, healthFilterNames, 3);
     ImGui::SameLine(); if (ImGui::Button("All OFF")) { for (auto& c : app.cheats) c.freeze = false; }
-    ImGui::SameLine();
+    // Export row on its own line so toolbar buttons never clip at 1280x720.
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.27f, 0.70f, 0.42f, 1.0f));
     if (ImGui::Button("Export Trainer (.exe)")) export_trainer(app);
     ImGui::PopStyleColor(2);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Fast path: writes the trainer next to this tool.\nThe full path is shown in the status line below.");
+        ImGui::SetTooltip("Fast path: writes next to this tool.");
     ImGui::SameLine();
     if (ImGui::Button("Export As...")) {
         std::string defaultName;
@@ -585,7 +592,7 @@ void draw_trainer_tab(App& app) {
         }
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Choose the folder and file name for the exported trainer.");
+        ImGui::SetTooltip("Pick a destination folder and file name.");
     ImGui::SameLine();
     const char* tgt = !app.attachedName.empty() ? app.attachedName.c_str()
                       : (app.selectedName.empty() ? "(attach a target)" : app.selectedName.c_str());
@@ -691,7 +698,7 @@ void draw_trainer_tab(App& app) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Reveal in Explorer")) reveal_path(app.trainerLastPath);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", w2u(app.trainerLastPath).c_str());
+            ImGui::SetTooltip("Open the folder and select the file.\n%s", w2u(app.trainerLastPath).c_str());
     }
     ImGui::TextDisabled("To change an amount (e.g. ammo), just edit its Value box and click Set - keep the same cheat, no need to add a new one. "
                         "Mode Toggle = Freeze/hotkey locks the value on/off (god mode, infinite ammo). Mode Set once = hotkey writes it one time. "
@@ -704,6 +711,15 @@ void draw_trainer_tab(App& app) {
     }
 
     health_draw_banner(app);
+    {
+        size_t absValueCount = 0;
+        for (const auto& c : app.cheats) if (c.kind == 0) ++absValueCount;
+        if (absValueCount > 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+                               "Note: %zu absolute-address value cheat(s) will not survive a game restart - use pointer or AOB cheats for exported trainers.",
+                               absValueCount);
+        }
+    }
     const char* types[] = { "int8", "int16", "int32", "int64", "float", "double" };
     const char* hks[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9" };
     const char* modes[] = { "Toggle", "Set once" };
@@ -747,7 +763,7 @@ void draw_trainer_tab(App& app) {
                 ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1), "Lua script");
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Runs a Lua enable chunk when switched on and a disable chunk when\n"
-                                      "switched off, through the injected runtime (HexForge Studio).");
+                                      "switched off, through the injected runtime (Studio and standalone trainers).");
             } else if (c.kind == 4) {
                 ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1),
                                    c.advanced ? "raw detour" : "raw (unacknowledged)");
@@ -1011,6 +1027,9 @@ void draw_trainer_tab(App& app) {
                     ImGui::SetNextItemWidth(340);
                     ImGui::InputText("##aob", c.aob, sizeof(c.aob));
                     if (ImGui::Button("Record version (AOB + bytes)")) health_record_version(app, i);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Saves a #VERSION block with the module TimeDateStamp and the matched bytes\n"
+                                          "so a future game build change is detected.");
                     if (c.version.present)
                         ImGui::TextDisabled("recorded %s, stamp %08X, bytes %s", c.version.tag.c_str(),
                                             (unsigned)c.version.moduleTimeDateStamp,
