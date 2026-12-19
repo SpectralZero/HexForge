@@ -94,10 +94,32 @@ void draw_targets(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Inject runtime", ImVec2(150, 0))) {
         std::string err;
-        if (hx::inject_dll(app.selectedPid, hx::runtime_dll_path(), err))
-            app.addlog("injected umf_runtime.dll into pid " + std::to_string(app.selectedPid));
-        else
+        std::string loadedRuntime;
+        const uint32_t pid = app.selectedPid;
+        if (hx::runtime_pipe_available(pid)) {
+            if (app.rt.connect(pid, err)) {
+                app.addlog("runtime already active in pid " + std::to_string(pid) +
+                           " - connected to existing pipe (no second inject)");
+                app.toast("connected to existing runtime");
+            } else {
+                app.addlog("runtime pipe exists in pid " + std::to_string(pid) +
+                           " but is busy or unreachable (" + err +
+                           ") - close the standalone trainer or restart the game");
+                app.toast("runtime already loaded - pipe busy");
+            }
+        } else if (hx::find_loaded_runtime_module(pid, loadedRuntime)) {
+            app.addlog("inject refused: pid " + std::to_string(pid) +
+                       " already has a runtime loaded (" + loadedRuntime +
+                       ") - close the trainer or restart the game");
+            app.toast("target already has a runtime loaded");
+        } else if (hx::inject_dll(pid, hx::runtime_dll_path(), err)) {
+            app.addlog("injected umf_runtime.dll into pid " + std::to_string(pid));
+            if (app.rt.connect(pid, err)) {
+                app.addlog("runtime connected (pid " + std::to_string(pid) + ")");
+            }
+        } else {
             app.addlog("inject failed: " + err);
+        }
     }
     if (!has) ImGui::EndDisabled();
     ImGui::EndChild();

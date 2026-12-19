@@ -3,6 +3,7 @@
 // resource-absent behaviour and the pure extraction/hash helpers are covered
 // here; the real embedded copy is exercised by the exported-training run.
 #include "../tool/embedded_runtime.hpp"
+#include "../tool/backend.hpp"
 
 #include <windows.h>
 
@@ -130,4 +131,10 @@ void test_embedded_runtime(const std::function<void(bool, const std::string&)>& 
 
     // runtime_temp_present is false when the embedded hash is absent.
     check(!hx::runtime_temp_present(), "embedded: no temp runtime is reported when nothing is embedded");
+
+    // Existing-runtime probe helpers fail closed on pid 0.
+    check(!hx::runtime_pipe_available(0), "embedded: runtime_pipe_available(0) is false");
+    std::string loadedName = "sentinel";
+    check(!hx::find_loaded_runtime_module(0, loadedName) && loadedName.empty(),
+          "embedded: find_loaded_runtime_module(0) returns false and clears output");
 }

@@ -18,8 +18,21 @@ bool is_writable_protect(uint32_t protect) {
            b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY;
 }
 
+bool ends_with_exe(const std::wstring& name) {
+    if (name.size() < 4) return false;
+    return _wcsicmp(name.c_str() + name.size() - 4, L".exe") == 0;
+}
+
+bool ends_with_exe_utf8(const std::string& name) {
+    if (name.size() < 4) return false;
+    return _stricmp(name.c_str() + name.size() - 4, ".exe") == 0;
+}
+
 const ModuleEntry* find_module_case(const std::vector<ModuleEntry>& modules, const std::string& name) {
-    if (name.empty()) return modules.empty() ? nullptr : &modules.front();
+    if (name.empty()) {
+        for (const auto& m : modules) if (ends_with_exe(m.name)) return &m;
+        return modules.empty() ? nullptr : &modules.front();
+    }
     std::wstring want;
     for (char c : name) want.push_back((wchar_t)(unsigned char)c);
     for (auto& c : want) c = (wchar_t)towlower(c);
@@ -56,9 +69,10 @@ bool read_pe_build(const Target& target, const ModuleEntry& m, uint32_t& stamp,
                    uint32_t& imageSize, uint32_t& hash32) {
     uint8_t dos[64] = {};
     if (!target.read(m.base, dos, sizeof(dos))) return false;
+    if (dos[0] != 'M' || dos[1] != 'Z') return false;
     uint32_t lfanew = 0;
     memcpy(&lfanew, dos + 0x3C, 4);
-    if (lfanew < 0x40 || lfanew > 0x1000) return false;
+    if (lfanew < 0x40 || lfanew > 0x4000) return false;
     uint8_t nt[264] = {};
     if (!target.read(m.base + lfanew, nt, sizeof(nt))) return false;
     if (memcmp(nt, "PE\0\0", 4) != 0) return false;
@@ -109,6 +123,10 @@ std::vector<ModuleBuildStamp> read_all_module_builds(const Target& target) {
     std::vector<ModuleBuildStamp> out;
     if (!target.attached()) return out;
     auto modules = target.modules();
+    if (modules.empty()) {
+        Sleep(10);
+        modules = target.modules();
+    }
     if (modules.size() > 512) modules.resize(512);
     for (const auto& m : modules) {
         ModuleBuildStamp s;
@@ -125,7 +143,15 @@ static TargetBuildInfo build_from_stamps(const std::vector<ModuleBuildStamp>& bu
     TargetBuildInfo info;
     const ModuleBuildStamp* chosen = nullptr;
     if (module.empty()) {
-        if (!builds.empty()) chosen = &builds.front();
+        for (const auto& b : builds) {
+            if (b.known && ends_with_exe_utf8(b.moduleName)) { chosen = &b; break; }
+        }
+        if (!chosen) {
+            for (const auto& b : builds) {
+                if (b.known) { chosen = &b; break; }
+            }
+        }
+        if (!chosen && !builds.empty()) chosen = &builds.front();
     } else {
         std::wstring want;
         for (char c : module) want.push_back((wchar_t)(unsigned char)c);
@@ -154,6 +180,21 @@ bool capture_cheat_version(const Target& target, const Cheat& cheat, CheatVersio
         if (error) *error = "attach to a target first";
         return false;
     }
+    // Validate AOB patterns before reading target PE headers so invalid or
+    // all-wildcard patterns always report the exact pattern refusal first.
+    std::vector<uint8_t> pattern;
+    std::vector<bool> mask;
+    const bool hasAob = cheat.aob[0] != '\0';
+    if (hasAob) {
+        if (!parse_aob(cheat.aob, pattern, mask)) {
+            if (error) *error = "AOB pattern is not valid hex with ?? wildcards";
+            return false;
+        }
+        if (!aob_has_fixed_byte(mask)) {
+            if (error) *error = "AOB pattern must contain at least one fixed byte";
+            return false;
+        }
+    }
     TargetBuildInfo build = builds ? build_from_stamps(*builds, cheat_module_name(cheat))
                                    : read_target_build_info(target, cheat_module_name(cheat));
     if (!build.known) {
@@ -166,20 +207,16 @@ bool capture_cheat_version(const Target& target, const Cheat& cheat, CheatVersio
     v.moduleTimeDateStamp = build.timeDateStamp;
     v.moduleSizeOfImage = build.sizeOfImage;
     v.exeHash32 = build.exeHash32;
-    if (cheat.aob[0]) {
-        std::vector<uint8_t> pattern;
-        std::vector<bool> mask;
-        if (parse_aob(cheat.aob, pattern, mask) && aob_has_fixed_byte(mask)) {
-            v.aob = pattern;
-            v.aobMask.reserve(mask.size());
-            for (bool m : mask) v.aobMask.push_back(m ? 1 : 0);
-            uintptr_t site = 0;
-            size_t count = 0;
-            site = target.pattern_find(pattern, mask, 0, 0, 2, true, &count);
-            if (site && count == 1) {
-                v.bytesAtMatch.assign(pattern.size(), 0);
-                if (!target.read(site, v.bytesAtMatch.data(), v.bytesAtMatch.size())) v.bytesAtMatch.clear();
-            }
+    if (hasAob) {
+        v.aob = pattern;
+        v.aobMask.reserve(mask.size());
+        for (bool m : mask) v.aobMask.push_back(m ? 1 : 0);
+        uintptr_t site = 0;
+        size_t count = 0;
+        site = target.pattern_find(pattern, mask, 0, 0, 2, true, &count);
+        if (site && count == 1) {
+            v.bytesAtMatch.assign(pattern.size(), 0);
+            if (!target.read(site, v.bytesAtMatch.data(), v.bytesAtMatch.size())) v.bytesAtMatch.clear();
         }
     }
     out = std::move(v);

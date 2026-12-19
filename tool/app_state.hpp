@@ -340,6 +340,7 @@ struct App {
     bool trainerStatusError = false;
     std::wstring trainerLastPath;
     bool hotkeysDirty = false;
+    char trainerAddrEdit[32] = "";   // hex address buffer for the Address edit popup
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
 
@@ -351,6 +352,7 @@ struct App {
     std::string traceStatus = "enter a function address or module+offset";
     std::string traceJson;
     std::string traceJsonPath;
+    std::string traceLastPath;      // last saved trace JSON (persists past Clear)
     int traceRecorded = 0;
 
     // ── Entity clustering from a seed (ADR-033) ────────────────────────────
@@ -413,6 +415,9 @@ struct App {
     bool snapshotPendingIsDiff = false;
     std::wstring snapshotPendingPath;   // saved capture path for "loaded" marker
     std::wstring snapshotLoadedPath;
+    hx::Snapshot snapshotLoaded;        // snapshot currently held in memory
+    hx::Snapshot snapshotPendingLoaded; // worker result for Load
+    bool snapshotPendingIsLoad = false;
     bool snapshotRefreshList = true;
     bool snapshotHasLastOptions = false;
     hx::SnapshotCaptureOptions snapshotLastOptions;

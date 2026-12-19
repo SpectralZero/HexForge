@@ -178,6 +178,8 @@ const char* protect_name(uint32_t protect);
 
 std::vector<ProcEntry> list_processes();
 std::vector<uint32_t> runtime_pids();            // pids exposing \\.\pipe\umf-studio-*
+bool runtime_pipe_available(uint32_t pid);       // true if \\.\pipe\umf-studio-<pid> is reachable
+bool find_loaded_runtime_module(uint32_t pid, std::string& loadedName);
 bool enable_debug_privilege();
 bool is_elevated();
 std::wstring runtime_dll_path();                 // umf_runtime.dll next to this exe

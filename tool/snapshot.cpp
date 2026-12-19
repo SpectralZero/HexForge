@@ -283,6 +283,31 @@ std::string snapshot_file_stem(const std::string& name) {
     return out;
 }
 
+std::string snapshot_default_name(int64_t timestamp) {
+    if (timestamp < 0) return "snap";
+    time_t t = (time_t)timestamp;
+    struct tm tm{};
+    if (localtime_s(&tm, &t) != 0) return "snap";
+    char b[64] = {};
+    if (strftime(b, sizeof(b), "snap-%Y-%m-%d-%H-%M-%S", &tm) == 0) return "snap";
+    return b;
+}
+
+std::string unique_snapshot_stem(const std::wstring& dir, const std::string& baseStem) {
+    const std::string base = snapshot_file_stem(baseStem);
+    std::wstring prefix = dir;
+    if (!prefix.empty() && prefix.back() != L'\\' && prefix.back() != L'/') prefix.push_back(L'\\');
+    for (int n = 1; n <= 999; ++n) {
+        const std::string suffix = n == 1 ? std::string() : "-" + std::to_string(n);
+        std::string candidate = base;
+        if (candidate.size() + suffix.size() > 64) candidate.resize(64 - suffix.size());
+        candidate += suffix;
+        const std::wstring path = prefix + utf8_to_wide(candidate) + L".hxs";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return candidate;
+    }
+    return base;
+}
+
 const char* snapshot_group_name(SnapshotGroup group) {
     switch (group) {
         case SnapshotGroup::Module: return "Module";

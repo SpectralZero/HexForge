@@ -106,6 +106,15 @@ std::wstring snapshot_directory();
 // Safe on-disk stem for a snapshot name (letters, digits, '-', '_').
 std::string snapshot_file_stem(const std::string& name);
 
+// Default auto-generated snapshot name for local unix time `timestamp`
+// ("snap-YYYY-MM-DD-HH-MM-SS"). Always generated fresh per capture.
+std::string snapshot_default_name(int64_t timestamp);
+
+// Make a unique on-disk stem in `dir` for `baseStem`: appends "-2", "-3", ...
+// when a file with that stem already exists, so a capture never overwrites an
+// earlier snapshot. Keeps the result within the 64-character on-disk limit.
+std::string unique_snapshot_stem(const std::wstring& dir, const std::string& baseStem);
+
 // Capture readable memory within the requested scope, bounded by `capBytes`.
 // Chunked reads (one region at a time); never writes or suspends. A capture
 // larger than the cap is refused before any bytes are stored (whole-process

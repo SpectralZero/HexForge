@@ -189,8 +189,12 @@ static void CreateRTV() {
 }
 static void CleanupRTV() { if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; } }
 static bool CreateDeviceD3D(HWND hwnd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 2;
+    sd.BufferDesc.Width = (UINT)(std::max)(1L, rc.right - rc.left);
+    sd.BufferDesc.Height = (UINT)(std::max)(1L, rc.bottom - rc.top);
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hwnd;
@@ -510,6 +514,23 @@ static void runner_tick_lua(Runner& r, double now) {
     }
 }
 
+static void runner_log_cleanup_note(const std::string& note) {
+    if (note.empty()) return;
+    OutputDebugStringA(("[HexForge Trainer] " + note + "\n").c_str());
+    wchar_t tmp[MAX_PATH]{};
+    DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (!n || n >= MAX_PATH) return;
+    std::wstring logPath = std::wstring(tmp, n) + L"hexforge-trainer.log";
+    HANDLE h = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        std::string line = note + "\r\n";
+        DWORD put = 0;
+        WriteFile(h, line.data(), (DWORD)line.size(), &put, nullptr);
+        CloseHandle(h);
+    }
+}
+
 static bool prepare_runner_close() noexcept {
     if (!g_run) return true;
     try {
@@ -581,7 +602,11 @@ static bool prepare_runner_close() noexcept {
                 g_run->runtimePid = 0;
                 g_run->overlayArmed = false;
                 g_run->attached = false;
-                hx::cleanup_runtime(nullptr);
+                std::string cleanupMsg;
+                if (!hx::cleanup_runtime(&cleanupMsg) && !cleanupMsg.empty()) {
+                    g_run->status = cleanupMsg;
+                    runner_log_cleanup_note(cleanupMsg);
+                }
                 return true;
             }
             g_run->status = "close delayed; target cleanup or executable lifetime remains owned: " + error;
@@ -591,7 +616,11 @@ static bool prepare_runner_close() noexcept {
         g_run->runtimePid = 0;
         g_run->overlayArmed = false;
         g_run->attached = false;
-        hx::cleanup_runtime(nullptr);
+        std::string cleanupMsg;
+        if (!hx::cleanup_runtime(&cleanupMsg) && !cleanupMsg.empty()) {
+            g_run->status = cleanupMsg;
+            runner_log_cleanup_note(cleanupMsg);
+        }
         return true;
     } catch (...) {
         // A failed message-boundary cleanup must keep the owner/window alive.
@@ -828,9 +857,9 @@ static void draw(Runner& r) {
     }
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const ImVec2 winSize = (vp->WorkSize.x > 0 && vp->WorkSize.y > 0) ? vp->WorkSize : ImVec2(1000, 640);
     ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(1280, 720), ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::SetNextWindowSize(winSize, ImGuiCond_Always);
     ImGui::Begin("##trainer", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus);
@@ -1138,6 +1167,10 @@ static void draw(Runner& r) {
         ImGui::TextDisabled("Published code caves stay retained until game exit; closing may wait for that exact target to exit.");
         if (r.rt.connected()) {
             ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "Embedded runtime connected (pid %u, Lua/overlay ready)", r.runtimePid);
+            if (!hx::runtime_temp_path().empty()) {
+                ImGui::TextDisabled("Temp runtime: %s (deleted after target exits, or scheduled for delete on reboot).",
+                                    w2u(hx::runtime_temp_path()).c_str());
+            }
         } else if (r.runtimeAttempted && runner_has_lua(r.doc)) {
             ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Embedded runtime not connected - Lua cheats wait for the target.");
         }
@@ -1213,6 +1246,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     std::wstring wtitle(run.doc.title.begin(), run.doc.title.end());
 
+    HBRUSH bgBrush = CreateSolidBrush(RGB(24, 24, 34));
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -1221,15 +1255,17 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
     wc.hIconSm = wc.hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = bgBrush;
     wc.lpszClassName = L"HexforgeTrainerWnd";
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, wtitle.c_str(), WS_OVERLAPPEDWINDOW,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 900, 600, nullptr, nullptr, hInst, nullptr);
+                                CW_USEDEFAULT, CW_USEDEFAULT, 1000, 640, nullptr, nullptr, hInst, nullptr);
     g_hwnd = hwnd;
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
         UnregisterClassW(wc.lpszClassName, hInst);
+        DeleteObject(bgBrush);
         return 1;
     }
     ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -1294,6 +1330,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, hInst);
-    hx::cleanup_runtime(nullptr);
+    DeleteObject(bgBrush);
+    std::string finalCleanup;
+    if (!hx::cleanup_runtime(&finalCleanup) && !finalCleanup.empty()) {
+        runner_log_cleanup_note(finalCleanup);
+    }
     return 0;
 }

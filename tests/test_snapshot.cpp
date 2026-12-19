@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <vector>
 #include <windows.h>
@@ -283,6 +284,34 @@ void test_snapshot(const std::wstring& directory,
             check(hx::format_snapshot_time(-1) == "invalid" &&
                   hx::format_snapshot_time(INT64_MAX) == "invalid",
                   "snapshot: out-of-range timestamps format safely without crashing");
+        }
+        // Auto-generated names are fresh per capture and stems never collide.
+        {
+            const int64_t now = (int64_t)time(nullptr);
+            const std::string a = hx::snapshot_default_name(now);
+            const std::string b = hx::snapshot_default_name(now + 1);
+            check(a.rfind("snap-", 0) == 0 && a.size() == 24 && hx::snapshot_file_stem(a) == a,
+                  "snapshot: default name is a filesystem-safe snap-YYYY-MM-DD-HH-MM-SS stamp");
+            check(a != b, "snapshot: default name advances with capture time (not constant)");
+            const std::wstring stemDir = directory + L"snapstem\\";
+            CreateDirectoryW(stemDir.c_str(), nullptr);
+            const std::string s1 = hx::unique_snapshot_stem(stemDir, "same-name");
+            check(s1 == "same-name", "snapshot: an unused stem is returned unchanged");
+            const std::wstring p1 = stemDir + std::wstring(s1.begin(), s1.end()) + L".hxs";
+            HANDLE h = CreateFileW(p1.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            const std::string s2 = hx::unique_snapshot_stem(stemDir, "same-name");
+            check(s2 == "same-name-2", "snapshot: a second capture gets a unique -2 stem");
+            const std::wstring p2 = stemDir + std::wstring(s2.begin(), s2.end()) + L".hxs";
+            h = CreateFileW(p2.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            const std::string s3 = hx::unique_snapshot_stem(stemDir, "same-name");
+            check(s3 == "same-name-3" && s3 != s2, "snapshot: a third capture gets a distinct -3 stem");
+            DeleteFileW(p1.c_str());
+            DeleteFileW(p2.c_str());
+            RemoveDirectoryW(stemDir.c_str());
         }
         DeleteFileW(path.c_str());
         auto listed = hx::list_snapshot_files(directory);

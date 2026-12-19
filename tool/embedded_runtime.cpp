@@ -269,6 +269,19 @@ bool inject_runtime(uint32_t pid, std::string* error) {
         if (error) *error = "injection requires a nonzero target pid";
         return false;
     }
+    if (runtime_pipe_available(pid)) {
+        // An existing runtime pipe is already active in this target; reuse it
+        // instead of injecting a second copy.
+        return true;
+    }
+    std::string loadedRuntime;
+    if (find_loaded_runtime_module(pid, loadedRuntime)) {
+        if (error) {
+            *error = "target already has a runtime loaded (" + loadedRuntime +
+                     ") — close the other tool or restart the game";
+        }
+        return false;
+    }
     std::wstring path;
     if (!extract_runtime(path, error)) return false;
     std::string injectErr;
@@ -306,7 +319,21 @@ bool cleanup_runtime(std::string* error) {
     // lingers; never unload live hooks from under a running process.
     const DWORD err = GetLastError();
     if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
-        MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        BOOL scheduled = MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        if (error) {
+            std::string narrow;
+            int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), (int)path.size(), nullptr, 0, nullptr, nullptr);
+            if (n > 0) {
+                narrow.resize((size_t)n);
+                WideCharToMultiByte(CP_UTF8, 0, path.c_str(), (int)path.size(), narrow.data(), n, nullptr, nullptr);
+            }
+            if (scheduled) {
+                *error = "runtime DLL held by target - scheduled for delete on reboot (close the game to remove " +
+                         narrow + ")";
+            } else {
+                *error = "runtime DLL held by target - close the game to remove " + narrow;
+            }
+        }
     }
     return false;
 }

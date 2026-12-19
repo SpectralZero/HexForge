@@ -105,6 +105,8 @@ void write_u32(std::vector<uint8_t>& b, size_t off, uint32_t v) { memcpy(b.data(
 
 // Build a minimal PE header at base+0 with TimeDateStamp / SizeOfImage.
 void init_pe(std::vector<uint8_t>& b, uint32_t stamp, uint32_t imageSize) {
+    b[0] = 'M';
+    b[1] = 'Z';
     write_u32(b, 0x3C, 0x80);
     memcpy(b.data() + 0x80, "PE\0\0", 4);
     write_u32(b, 0x80 + 8, stamp);
@@ -319,6 +321,39 @@ void test_cheat_health(const std::function<void(bool, const std::string&)>& chec
         check(!hx::parse_trainer("HEXFORGE1\n#LAYOUT=1|1|160|30|6|FF7D5CFF|-1:0:0\n"
                                  "plain|1000|2|7|0|0|0||0|0|\n", badVerDoc, &parseErr),
               "trainer: negative cheat index in #LAYOUT is refused instead of wrapping to SIZE_MAX");
+
+        // capture_cheat_version must reject an all-wildcard AOB before reading PE headers,
+        // even when the target module list is empty / unreadable.
+        {
+            auto savedMods = state->fake.modules;
+            state->fake.modules.clear();
+            hx::CheatVersion wv;
+            std::string werr;
+            check(!hx::capture_cheat_version(target, wild, wv, &werr) &&
+                  werr.find("fixed byte") != std::string::npos,
+                  "health: capture_cheat_version rejects all-wildcard AOB before PE header read");
+            state->fake.modules = savedMods;
+        }
+
+        // When a non-.exe module precedes the main .exe (even with an unreadable base),
+        // capture_cheat_version must prefer the main .exe PE header.
+        {
+            auto savedMods = state->fake.modules;
+            state->fake.modules = {
+                {L"hexforge-runtime-deadbeef.dll", kHealthBase + 0x90000, 0x1000, L"hexforge-runtime-deadbeef.dll"},
+                {L"game.exe", kHealthBase, 0x10000, L"game.exe"}
+            };
+            hx::Cheat c;
+            c.kind = 1;
+            snprintf(c.label, sizeof(c.label), "exe pref");
+            snprintf(c.aob, sizeof(c.aob), "48 89 5C 24 08 57 48 83 EC ??");
+            hx::CheatVersion ev;
+            std::string eerr;
+            check(hx::capture_cheat_version(target, c, ev, &eerr) && ev.present &&
+                  ev.moduleTimeDateStamp == state->fake.stamp && ev.moduleSizeOfImage == 0x10000,
+                  "health: capture_cheat_version prefers the main .exe module over leading DLLs");
+            state->fake.modules = savedMods;
+        }
     }
 
     target.detach();

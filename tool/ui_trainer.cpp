@@ -487,6 +487,21 @@ void draw_trainer_tab(App& app) {
 
     if (ImGui::Button("Add blank")) { app.cheats.push_back(Cheat{}); app.hotkeysDirty = true; }
     ImGui::SameLine();
+    if (ImGui::Button("Add AOB NOP")) {
+        Cheat c;
+        c.kind = 1;
+        c.mode = 0;
+        c.freeze = false;
+        strcpy_s(c.label, "AOB NOP");
+        strcpy_s(c.value, "1");
+        app.cheats.push_back(c);
+        app.hotkeysDirty = true;
+        app.addlog("AOB NOP cheat added: open its 'i' popup and paste the code signature (hex bytes + ?? wildcards)");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Add a code-patch cheat that NOPs the matched instruction(s).\n"
+                          "Paste an AOB from Find Writes -> Make AOB in the cheat's 'i' popup.");
+    ImGui::SameLine();
     if (ImGui::Button("Add raw detour")) {
         // Unproven injection: defaults to NOT acknowledged, so Enable refuses until
         // the operator ticks the box in the cheat's editor. In expert mode the
@@ -680,7 +695,7 @@ void draw_trainer_tab(App& app) {
     }
     ImGui::TextDisabled("To change an amount (e.g. ammo), just edit its Value box and click Set - keep the same cheat, no need to add a new one. "
                         "Mode Toggle = Freeze/hotkey locks the value on/off (god mode, infinite ammo). Mode Set once = hotkey writes it one time. "
-                        "Per-row [i] adds a note (e.g. in-game caps). GitHub/Discord/image are baked into the exported .exe.");
+                        "Per-row [i] adds a note (e.g. in-game caps). Double-click an Address to edit it. GitHub/Discord/image are baked into the exported .exe.");
     ImGui::Separator();
 
     if (app.cheats.empty()) {
@@ -741,10 +756,58 @@ void draw_trainer_tab(App& app) {
                                       "Not certified. Enable requires the acknowledgement in the 'i' popup.");
             } else if (c.kind == 3 && !valueAddr) {
                 ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "unresolved");
-            } else if (ImGui::Selectable(ab)) {
-                snprintf(app.hexAddr, sizeof(app.hexAddr), "%s", ab);
-                snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%s", ab);
-                app.pendingTab = "Hex";
+            } else {
+                bool openEdit = false;
+                if (ImGui::Selectable(ab, false, ImGuiSelectableFlags_AllowDoubleClick)) {
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && c.kind == 0) {
+                        snprintf(app.trainerAddrEdit, sizeof(app.trainerAddrEdit), "%llX",
+                                 (unsigned long long)c.addr);
+                        openEdit = true;
+                    } else {
+                        snprintf(app.hexAddr, sizeof(app.hexAddr), "%s", ab);
+                        snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%s", ab);
+                        app.pendingTab = "Hex";
+                    }
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Click: browse in Hex. Double-click or right-click: edit address.");
+                if (ImGui::BeginPopupContextItem("addrctx")) {
+                    if (ImGui::MenuItem("Edit address...", nullptr, false, c.kind == 0)) {
+                        snprintf(app.trainerAddrEdit, sizeof(app.trainerAddrEdit), "%llX",
+                                 (unsigned long long)c.addr);
+                        openEdit = true;
+                    }
+                    if (ImGui::MenuItem("Browse in Hex")) {
+                        snprintf(app.hexAddr, sizeof(app.hexAddr), "%s", ab);
+                        snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%s", ab);
+                        app.pendingTab = "Hex";
+                    }
+                    ImGui::EndPopup();
+                }
+                if (openEdit) ImGui::OpenPopup("edit_addr");
+                if (ImGui::BeginPopup("edit_addr")) {
+                    ImGui::TextUnformatted("Edit cheat address (hex)");
+                    ImGui::SetNextItemWidth(160);
+                    bool enter = ImGui::InputText("##editaddr", app.trainerAddrEdit,
+                                                  sizeof(app.trainerAddrEdit),
+                                                  ImGuiInputTextFlags_EnterReturnsTrue |
+                                                  ImGuiInputTextFlags_CharsHexadecimal);
+                    if (ImGui::Button("Apply") || enter) {
+                        uint64_t parsed = 0;
+                        if (parse_hex_uint(app.trainerAddrEdit, parsed) && parsed) {
+                            if (c.freeze && hx::is_value_cheat(c)) c.freeze = false;
+                            c.addr = (uintptr_t)parsed;
+                            app.hotkeysDirty = true;
+                            app.addlog("cheat address updated @ " + std::string(app.trainerAddrEdit));
+                            ImGui::CloseCurrentPopup();
+                        } else {
+                            ImGui::TextColored(ImVec4(1, 0.55f, 0.3f, 1), "enter a nonzero hex address");
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                }
             }
             if (c.kind == 3 && ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", hx::format_pointer_chain(c.pointer).c_str());

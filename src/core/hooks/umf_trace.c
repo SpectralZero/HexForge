@@ -70,6 +70,7 @@ static volatile LONG   g_trace_active = 0;
 static volatile LONG64 g_trace_max = 0;       /* 0 = unlimited */
 static volatile LONG   g_trace_generation = 0;
 static uintptr_t       g_trace_target = 0;
+static uintptr_t       g_trace_last_target = 0;  /* survives stop for trace JSON */
 static uint8_t*        g_trace_stub = NULL;
 static UmfTrampolineSlot* g_trace_slot = NULL;
 static void*           g_trace_original = NULL;
@@ -291,6 +292,7 @@ void umf_trace_reset(void) {
     memset(g_ring, 0, sizeof(g_ring));
     InterlockedExchange64(&g_trace_seq, 0);
     InterlockedExchange64(&g_trace_max, 0);
+    g_trace_last_target = 0;
     InterlockedExchange(&g_trace_generation, InterlockedCompareExchange(&g_trace_generation, 0, 0) + 1);
 }
 
@@ -343,6 +345,7 @@ bool umf_trace_start(uintptr_t target_addr, uint32_t max_calls) {
     umf_trace_reset();
     trace_ensure_freq();
     g_trace_target = target_addr;
+    g_trace_last_target = target_addr;
     InterlockedExchange64(&g_trace_max, (LONG64)max_calls);
     g_trace_original = NULL;
 
@@ -474,17 +477,26 @@ bool umf_trace_timing(uint64_t* min_ns, uint64_t* avg_ns, uint64_t* max_ns) {
     trace_ensure_freq();
     const uint32_t n = umf_trace_valid_count();
     uint64_t lo = UINT64_MAX, hi = 0, sum = 0, samples = 0;
+    uint64_t prevEntry = 0;
+    bool havePrev = false;
+    /* Timing is the gap between consecutive call entries (entry-to-entry),
+     * not the duration of the traced function itself: a single-instruction
+     * target would otherwise always round to 0 ns. */
     for (uint32_t i = 0; i < n; ++i) {
         UmfTraceHit h;
         if (!umf_trace_read(i, &h)) continue;
-        if (!h.end_tick || h.end_tick < h.tick) continue;
-        const uint64_t ticks = h.end_tick - h.tick;
-        const uint64_t ns = g_trace_freq.QuadPart
-            ? (uint64_t)((double)ticks * 1.0e9 / (double)g_trace_freq.QuadPart) : 0;
-        if (ns < lo) lo = ns;
-        if (ns > hi) hi = ns;
-        sum += ns;
-        samples++;
+        if (!h.tick) continue;
+        if (havePrev && h.tick >= prevEntry) {
+            const uint64_t ticks = h.tick - prevEntry;
+            const uint64_t ns = g_trace_freq.QuadPart
+                ? (uint64_t)((double)ticks * 1.0e9 / (double)g_trace_freq.QuadPart) : 0;
+            if (ns < lo) lo = ns;
+            if (ns > hi) hi = ns;
+            sum += ns;
+            samples++;
+        }
+        prevEntry = h.tick;
+        havePrev = true;
     }
     if (!samples) return false;
     *min_ns = lo;
@@ -591,7 +603,8 @@ bool umf_trace_write_json(char* out, size_t cap) {
     umf_trace_timing(&min_ns, &avg_ns, &max_ns);
     jb_printf(&j, "{\"function\":\"0x%llX\",\"count\":%llu,\"recorded\":%u,\"capacity\":%u,"
                   "\"timing\":{\"minNs\":%llu,\"avgNs\":%llu,\"maxNs\":%llu},\"registers\":{",
-              (unsigned long long)g_trace_target, (unsigned long long)umf_trace_count(), n,
+              (unsigned long long)(g_trace_last_target ? g_trace_last_target : g_trace_target),
+              (unsigned long long)umf_trace_count(), n,
               (unsigned)UMF_TRACE_RING, (unsigned long long)min_ns, (unsigned long long)avg_ns,
               (unsigned long long)max_ns);
     for (int reg = 0; reg < 9; ++reg) {

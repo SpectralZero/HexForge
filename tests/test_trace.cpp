@@ -6,6 +6,7 @@
 #include "test_framework.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <windows.h>
@@ -117,7 +118,8 @@ void run_trace_tests(void) {
         CHECK(total == 1000, "rax histogram counts sum to 1000");
     }
 
-    /* Timing: each call has a positive min/avg/max and min <= avg <= max. */
+    /* Timing: inter-call gap (entry-to-entry), positive min/avg/max with
+     * min <= avg <= max. */
     {
         uint64_t min_ns = 0, avg_ns = 0, max_ns = 0;
         CHECK(umf_trace_timing(&min_ns, &avg_ns, &max_ns), "timing is available after 1000 calls");
@@ -148,6 +150,20 @@ void run_trace_tests(void) {
             CHECK(strstr(json, "\"timing\"") != NULL && strstr(json, "\"registers\"") != NULL,
                   "trace JSON includes timing and registers");
             CHECK(strstr(json, "\"correlations\"") != NULL, "trace JSON includes correlations");
+            /* Bug 5 regression: the traced address survives stop and is persisted. */
+            char expectedAddr[32];
+            snprintf(expectedAddr, sizeof(expectedAddr), "\"function\":\"0x%llX\"",
+                     (unsigned long long)(uintptr_t)call4);
+            CHECK(strstr(json, expectedAddr) != NULL,
+                  "trace JSON persists the traced function address after stop");
+            CHECK(strstr(json, "\"function\":\"0x0\"") == NULL,
+                  "trace JSON never writes function 0x0 after a real trace");
+            /* Bug 4 regression: inter-call timing is nonzero for spaced calls. */
+            {
+                const char* p = strstr(json, "\"avgNs\":");
+                unsigned long long avg = p ? strtoull(p + 9, NULL, 10) : 0;
+                CHECK(avg > 0, "trace JSON timing reflects the gap between calls (avg > 0)");
+            }
             free(json);
         }
     }
@@ -209,6 +225,23 @@ void run_trace_tests(void) {
         CHECK(sum80 == 3240, "deep recursion (>64 shadow frames) returns exact value without crashing");
         CHECK(umf_trace_count() == 86, "deep recursion still counts every call (6 + 80 = 86)");
         CHECK(umf_trace_stop(), "recursive trace stops cleanly");
+    }
+
+    /* Bug 4: entry-to-entry gap for calls spaced ~20 ms must read ~20 ms, not
+     * the ~0.3 ns duration of a single instruction. Runs on a fresh trace so
+     * earlier ring checks keep their original hits. */
+    {
+        CHECK(umf_trace_start((uintptr_t)call2, 0), "trace starts for inter-call timing test");
+        for (int i = 0; i < 6; ++i) {
+            volatile int r = call2(i, 1);
+            (void)r;
+            if (i < 5) Sleep(20);
+        }
+        CHECK(umf_trace_stop(), "trace stops after inter-call timing test");
+        uint64_t min_ns = 0, avg_ns = 0, max_ns = 0;
+        CHECK(umf_trace_timing(&min_ns, &avg_ns, &max_ns), "timing is available for spaced calls");
+        CHECK(avg_ns >= 10ull * 1000ull * 1000ull && avg_ns <= 200ull * 1000ull * 1000ull,
+              "timing avg is the ~20 ms gap between calls, not a per-call duration");
     }
 
     /* Refusals: zero/invalid target and double start. */

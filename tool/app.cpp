@@ -1192,14 +1192,16 @@ static void drawFindWrites(App& app) {
                         struct_analyze(app, address);
                         app.pendingTab = "Struct";
                     }
-                    if (offset == 0 && !strcmp(reg.name, "rcx")) {
-                        std::snprintf(label, sizeof(label), "Cluster [rcx]");
-                        if (ImGui::MenuItem(label, nullptr, false, representable && address)) {
-                            if (app.clusterBusy.load()) app.addlog("cluster: a scan is already running");
-                            else {
-                                cluster_start(app, address);
-                                app.pendingTab = "Cluster";
-                            }
+                }
+                // Cluster [rcx] is available from the row menu regardless of the
+                // inspect offset: the seed is the incoming RCX object pointer.
+                {
+                    const uintptr_t rcxSeed = (uintptr_t)hits[i].context.Rcx;
+                    if (ImGui::MenuItem("Cluster [rcx]", nullptr, false, rcxSeed != 0)) {
+                        if (app.clusterBusy.load()) app.addlog("cluster: a scan is already running");
+                        else {
+                            cluster_start(app, rcxSeed);
+                            app.pendingTab = "Cluster";
                         }
                     }
                 }

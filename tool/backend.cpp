@@ -647,6 +647,40 @@ bool is_runtime_dll_basename(const std::wstring& basename) {
 }
 }
 
+bool runtime_pipe_available(uint32_t pid) {
+    if (!pid) return false;
+    const std::string name = "\\\\.\\pipe\\umf-studio-" + std::to_string(pid);
+    if (WaitNamedPipeA(name.c_str(), 50)) return true;
+    const DWORD err = GetLastError();
+    return err == ERROR_PIPE_BUSY || err == ERROR_SEM_TIMEOUT;
+}
+
+bool find_loaded_runtime_module(uint32_t pid, std::string& loadedName) {
+    loadedName.clear();
+    if (!pid) return false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    bool found = false;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            const std::wstring mod(me.szModule);
+            if (is_runtime_dll_basename(mod)) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, mod.c_str(), (int)mod.size(), nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    loadedName.resize((size_t)n);
+                    WideCharToMultiByte(CP_UTF8, 0, mod.c_str(), (int)mod.size(), loadedName.data(), n, nullptr, nullptr);
+                }
+                found = true;
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 bool inject_dll(uint32_t pid, const std::wstring& dll, std::string& err) {
     return inject_dll(pid, dll, err, InjectionOps::win32());
 }

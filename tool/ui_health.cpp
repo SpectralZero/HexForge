@@ -188,10 +188,14 @@ bool health_row_controls(App& app, size_t index) {
     const char* glyph = app.healthDismissed.count(index) && shown != hx::CheatHealth::Healthy ? "?" : health_glyph(shown);
     ImGui::TextColored(health_color(shown), "%s", glyph);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s%s%s", hx::cheat_health_name(shown),
-                          report.detail.empty() ? "" : " - ", report.detail.c_str());
+        ImGui::SetTooltip("%s%s%s%s%s", hx::cheat_health_name(shown),
+                          report.detail.empty() ? "" : " - ", report.detail.c_str(),
+                          shown == hx::CheatHealth::Unknown ? "\n" : "",
+                          shown == hx::CheatHealth::Unknown ? "click Validate to check health of this cheat" : "");
     ImGui::SameLine();
     if (ImGui::SmallButton("Validate")) health_validate_one(app, index);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Click Validate to check health of this cheat against the live game build.");
     const bool hasDetail = shown == hx::CheatHealth::Changed || shown == hx::CheatHealth::Broken;
     if (hasDetail) {
         ImGui::SameLine();

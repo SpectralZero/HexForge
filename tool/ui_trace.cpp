@@ -10,6 +10,7 @@
 #include "imgui.h"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -31,21 +32,6 @@ std::string trace_directory_utf8() {
     CreateDirectoryW(hfDir.c_str(), nullptr);
     CreateDirectoryW(traceDir.c_str(), nullptr);
     return w2u(traceDir) + "\\";
-}
-
-// Unwrap {"jsonrpc":"2.0","id":N,"result":{...}} to the inner {...} object.
-std::string unwrap_rpc_result(const std::string& raw) {
-    std::string body = raw;
-    size_t rp = body.find("\"result\":");
-    if (rp != std::string::npos) {
-        body = body.substr(rp + 9);
-        while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
-            body.pop_back();
-        if (!body.empty() && body.back() == '}') body.pop_back();
-    }
-    while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
-        body.pop_back();
-    return body;
 }
 
 bool json_find_string_after(const std::string& s, const std::string& key, std::string& out) {
@@ -71,6 +57,36 @@ bool json_find_string_after(const std::string& s, const std::string& key, std::s
     return !out.empty();
 }
 
+// Extract the "message" of a JSON-RPC error object, or empty when not an error.
+std::string rpc_error_message(const std::string& raw) {
+    if (raw.find("\"error\"") == std::string::npos) return {};
+    std::string msg;
+    if (json_find_string_after(raw, "message", msg)) return msg;
+    return "runtime error";
+}
+
+// Unwrap {"jsonrpc":"2.0","id":N,"result":{...}} to the inner {...} object.
+std::string unwrap_rpc_result(const std::string& raw) {
+    std::string body = raw;
+    size_t rp = body.find("\"result\":");
+    if (rp != std::string::npos) {
+        body = body.substr(rp + 9);
+        while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
+            body.pop_back();
+        if (!body.empty() && body.back() == '}') body.pop_back();
+    }
+    while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
+        body.pop_back();
+    return body;
+}
+
+void reveal_trace_path(const std::string& path) {
+    if (path.empty()) return;
+    const std::wstring w = u2w(path);
+    const std::wstring args = L"/select,\"" + w + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
 std::string trace_function_slug(const std::string& input) {
     std::string out;
     for (char c : input) {
@@ -83,23 +99,40 @@ std::string trace_function_slug(const std::string& input) {
     return out;
 }
 
-void save_trace_json(App& app, const std::string& fnLabel) {
-    std::string body = unwrap_rpc_result(app.traceJson);
-    if (body.empty()) {
-        app.traceStatus = "could not fetch trace JSON";
-        return;
+bool save_trace_json(App& app, const std::string& fnLabel) {
+    const std::string raw = app.traceJson;
+    const std::string rpcErr = rpc_error_message(raw);
+    if (!rpcErr.empty()) {
+        app.traceStatus = "could not fetch trace JSON: " + rpcErr;
+        app.addlog("trace: " + app.traceStatus);
+        app.toast("trace JSON failed: " + rpcErr);
+        return false;
+    }
+    std::string body = unwrap_rpc_result(raw);
+    if (body.empty() || body.front() != '{' || body.find("\"timing\"") == std::string::npos) {
+        app.traceStatus = "could not fetch trace JSON: runtime returned no trace data";
+        app.addlog("trace: " + app.traceStatus);
+        return false;
     }
     std::string dir = trace_directory_utf8();
     std::string path = dir + "trace-" + trace_function_slug(fnLabel) + ".json";
     std::ofstream ofs(u2w(path), std::ios::binary | std::ios::trunc);
     if (!ofs) {
-        app.traceStatus = "could not write " + path;
-        return;
+        app.traceStatus = "could not write " + path + " (directory or file is not writable)";
+        app.addlog("trace: " + app.traceStatus);
+        return false;
     }
     ofs.write(body.data(), (std::streamsize)body.size());
     ofs.close();
+    if (!ofs) {
+        app.traceStatus = "could not finish writing " + path;
+        app.addlog("trace: " + app.traceStatus);
+        return false;
+    }
     app.traceJsonPath = path;
+    app.traceLastPath = path;
     app.traceJson = body;
+    return true;
 }
 
 const char* reg_name(int reg) {
@@ -169,6 +202,7 @@ void draw_trace_tab(App& app) {
                 if (ok) {
                     app.traceRunning = true;
                     app.traceLabel = label;
+                    app.traceJsonPath.clear();
                     app.traceStatus = "tracing " + label + "...";
                     app.addlog("trace started at " + label);
                 } else {
@@ -177,6 +211,8 @@ void draw_trace_tab(App& app) {
                 }
             }
         }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Starts manual recording; click Stop trace to end recording and view results.");
     } else {
         if (ImGui::Button("Stop trace")) {
             std::string err;
@@ -189,11 +225,13 @@ void draw_trace_tab(App& app) {
                 std::string err2;
                 std::string json = app.rt.call("traceJson", "null", err2);
                 if (!json.empty()) {
-                    app.traceJson = unwrap_rpc_result(json);
+                    app.traceJson = json;   // raw reply; save_trace_json unwraps and validates
+                } else {
+                    app.traceJson.clear();
                 }
                 save_trace_json(app, app.traceLabel.empty() ? app.traceAddr : app.traceLabel);
                 if (!app.traceJsonPath.empty()) app.traceStatus = "stopped; saved " + app.traceJsonPath;
-                else app.traceStatus = "stopped";
+                else app.traceStatus = "stopped; " + app.traceStatus;
             } else {
                 app.traceStatus = "stop failed: " + err;
             }
@@ -215,8 +253,7 @@ void draw_trace_tab(App& app) {
     if (!app.traceJson.empty()) {
         ImGui::SameLine();
         if (ImGui::Button("Save trace JSON")) {
-            save_trace_json(app, app.traceLabel.empty() ? app.traceAddr : app.traceLabel);
-            if (!app.traceJsonPath.empty()) {
+            if (save_trace_json(app, app.traceLabel.empty() ? app.traceAddr : app.traceLabel)) {
                 app.traceStatus = "saved " + app.traceJsonPath;
                 app.toast("trace JSON saved");
             }
@@ -225,7 +262,16 @@ void draw_trace_tab(App& app) {
     ImGui::TextDisabled("%s", app.traceStatus.c_str());
     if (app.traceRunning) {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "(recording)");
+        ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "(recording - click Stop trace to end)");
+    }
+    if (!app.traceLastPath.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("| Last: %s", app.traceLastPath.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", app.traceLastPath.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reveal in Explorer")) reveal_trace_path(app.traceLastPath);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Open the folder containing %s and select the file.", app.traceLastPath.c_str());
     }
 
     if (app.traceJson.empty()) {
@@ -238,16 +284,23 @@ void draw_trace_tab(App& app) {
     // ── analysis view parsed directly from the runtime JSON ───────────────
     const std::string& j = app.traceJson;
     ImGui::Separator();
-    std::string countStr, minNs, avgNs, maxNs;
+    std::string countStr, minNs, avgNs, maxNs, fnAddr, recordedStr;
     json_find_string_after(j, "count", countStr);
+    json_find_string_after(j, "recorded", recordedStr);
+    json_find_string_after(j, "function", fnAddr);
     json_find_string_after(j, "minNs", minNs);
     json_find_string_after(j, "avgNs", avgNs);
     json_find_string_after(j, "maxNs", maxNs);
+    if (!fnAddr.empty() && fnAddr != "0x0")
+        ImGui::Text("Traced function: %s%s", fnAddr.c_str(),
+                    app.traceLabel.empty() ? "" : ("  (" + app.traceLabel + ")").c_str());
     ImGui::Text("Calls recorded: %s", countStr.c_str());
     ImGui::SameLine();
-    ImGui::TextDisabled("timing min %s ns / avg %s ns / max %s ns",
+    ImGui::TextDisabled("entry-to-entry timing min %s ns / avg %s ns / max %s ns",
                         minNs.empty() ? "0" : minNs.c_str(), avgNs.empty() ? "0" : avgNs.c_str(),
                         maxNs.empty() ? "0" : maxNs.c_str());
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Gap between consecutive call entries (not the duration of the traced function).");
 
     ImGui::BeginChild("traceanalysis", ImVec2(0, 0), true);
     // Registers: for each register, read the "top":[{value,count}...] entries.
