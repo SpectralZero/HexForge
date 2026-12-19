@@ -1,4 +1,4 @@
-# run_heavy.ps1 — HexForge heavy release gate.
+﻿# run_heavy.ps1 — HexForge heavy release gate.
 #
 # Runs every test binary the repository ships, repeats the full set, and fails
 # on a non-zero exit, a [FAIL] line, a crash dump, or a timeout. Use it before
@@ -122,6 +122,9 @@ for ($iter = 1; $iter -le $Iterations; ++$iter) {
             Write-Host ("  [FAIL] {0}  (could not start)" -f $test.Name) -ForegroundColor Red
             continue
         }
+        # In Windows PowerShell 5.1, Start-Process -PassThru with redirected stdio
+        # leaves $p.ExitCode as $null unless $p.Handle is cached before WaitForExit.
+        try { $null = $p.Handle } catch {}
         $finished = $p.WaitForExit($TimeoutSeconds * 1000)
         if ($finished) {
             # The timeout overload can return before the redirected readers and the
