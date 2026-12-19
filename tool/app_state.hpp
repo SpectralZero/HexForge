@@ -16,6 +16,7 @@
 #include "theme.hpp"
 #include "snapshot.hpp"
 #include "cheat_health.hpp"
+#include "code_editor.hpp"
 #include "cluster.hpp"
 
 #include <windows.h>
@@ -174,6 +175,9 @@ struct App {
     std::vector<std::string> aaNotes;
     int aaErrLine = 0;
     bool aaErr = false;
+    hx::CodeEditorState aaEditor;
+    bool aaShowRefPanel = true;
+    hx::CodeEditorState luaEditor;
     // Admit a decoded, stack-balanced cave body that is wider than the default
     // leaf form. Expert only removes the policy refusal; every structural check
     // (decode, stack, continuation, branch targets, RIP-relative) still applies.

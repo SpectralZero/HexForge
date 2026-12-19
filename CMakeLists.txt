@@ -308,6 +308,7 @@ add_executable(hexforge_tool WIN32
     tool/ui_trace.cpp
     tool/ui_disasm.cpp
     tool/ui_autoasm.cpp
+    tool/code_editor.cpp
     tool/ui_scanner.cpp
     tool/ui_runtime.cpp
     tool/ui_trainer.cpp

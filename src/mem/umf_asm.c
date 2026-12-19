@@ -904,6 +904,46 @@ size_t umf_asm_encode(const char* line, uint64_t rip, uint8_t* out, size_t cap, 
         }
     }
 
+    /* ── bswap r32 / r64 (Intel SDM Vol. 2: 0F C8+rd / REX.W 0F C8+rd) ── */
+    if (streqi(mn, "bswap")) {
+        if (nop != 1 || ops[0].kind != O_REG || (ops[0].reg_size != 4 && ops[0].reg_size != 8))
+            return fail(err, ec, "bswap requires a 32-bit or 64-bit general-purpose register");
+        uint8_t rex = 0;
+        if (ops[0].reg_size == 8) rex |= 0x48;
+        if (ops[0].reg_idx >= 8) rex |= 0x41;
+        if (rex) emit(&b, rex);
+        emit(&b, 0x0F);
+        emit(&b, (uint8_t)(0xC8 + (ops[0].reg_idx & 7)));
+        return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+    }
+
+    /* ── SSE int <-> float/double conversions (Intel SDM Vol. 2) ──
+     * cvtsi2ss: F3 [REX] 0F 2A /r  (xmm, r/m32 | r/m64)
+     * cvtsi2sd: F2 [REX] 0F 2A /r  (xmm, r/m32 | r/m64)
+     * cvttss2si: F3 [REX] 0F 2C /r (r32 | r64, xmm/m32)
+     * cvttsd2si: F2 [REX] 0F 2C /r (r32 | r64, xmm/m64) */
+    if (streqi(mn, "cvtsi2ss") || streqi(mn, "cvtsi2sd")) {
+        if (nop != 2 || ops[0].kind != O_REG || ops[0].reg_size != 16 ||
+            (ops[1].kind != O_REG && ops[1].kind != O_MEM))
+            return fail(err, ec, "cvtsi2ss/cvtsi2sd requires (xmm, r32/r64/mem)");
+        int size = ops[1].kind == O_REG ? ops[1].reg_size : (ops[1].mem.size_hint ? ops[1].mem.size_hint : 4);
+        if (size != 4 && size != 8)
+            return fail(err, ec, "cvtsi2ss/cvtsi2sd source must be 32-bit or 64-bit");
+        uint8_t pfx = streqi(mn, "cvtsi2ss") ? 0xF3 : 0xF2;
+        uint8_t op[2] = { 0x0F, 0x2A };
+        if (!emit_rm(&b, &pfx, 1, size == 8 ? 1 : 0, op, 2, ops[0].reg_idx, &ops[1], 0, 0, err, ec)) return 0;
+        return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+    }
+    if (streqi(mn, "cvttss2si") || streqi(mn, "cvttsd2si")) {
+        if (nop != 2 || ops[0].kind != O_REG || (ops[0].reg_size != 4 && ops[0].reg_size != 8) ||
+            !(ops[1].kind == O_MEM || (ops[1].kind == O_REG && ops[1].reg_size == 16)))
+            return fail(err, ec, "cvttss2si/cvttsd2si requires (r32/r64, xmm/mem)");
+        uint8_t pfx = streqi(mn, "cvttss2si") ? 0xF3 : 0xF2;
+        uint8_t op[2] = { 0x0F, 0x2C };
+        if (!emit_rm(&b, &pfx, 1, ops[0].reg_size == 8 ? 1 : 0, op, 2, ops[0].reg_idx, &ops[1], 0, 0, err, ec)) return 0;
+        return b.ok && b.n <= cap ? b.n : (size_t)fail(err, ec, "output buffer too small");
+    }
+
     return fail(err, ec, "unknown mnemonic");
 }
 

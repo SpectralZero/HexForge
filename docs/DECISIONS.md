@@ -954,6 +954,35 @@ valid unwind, mapping identity, exact byte state, and session identity.
 
 ---
 
+<a id="adr-036"></a>
+## ADR-036 — x64 encoder ISA completeness for general reverse engineering
+
+- **Date:** 2026-12-20
+- **Status:** Accepted (extends ADR-018)
+- **Context:** `src/mem/umf_asm.c` already covered core x64 GPR, ALU, shift,
+  bit-test, branch, stack, and SSE arithmetic instructions, but lacked byte
+  swapping (`bswap`) and scalar integer ↔ floating-point conversions
+  (`cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`) frequently needed in
+  general Windows reverse-engineering caves.
+- **Decision:** Add `bswap r32|r64` (`0F C8+rd` / `REX.W 0F C8+rd`),
+  `cvtsi2ss xmm, r/m32|64` (`F3 [REX] 0F 2A /r`), `cvtsi2sd xmm, r/m32|64`
+  (`F2 [REX] 0F 2A /r`), `cvttss2si r32|64, xmm/m32` (`F3 [REX] 0F 2C /r`), and
+  `cvttsd2si r32|64, xmm/m64` (`F2 [REX] 0F 2C /r`) per the Intel 64 and IA-32
+  Architectures Software Developer's Manual (Vol. 2), with exact-byte assertions
+  and Zydis decode round-trip tests in `tests/test_asm.c`. Entry-site admission
+  in `tool/patch_admission.cpp` remains unchanged: admitted entry forms are
+  `mov eax, imm32`, `jmp rel32` (5-byte `E9`), and 14-byte absolute indirect
+  `jmp qword ptr [rip+0]` (`FF 25`); `push imm64; ret` is intentionally not
+  admitted because it mutates the stack pointer at the entry boundary (ADR-025).
+- **Consequences:** General RE cave bodies can endian-swap and convert between
+  integers and floats/doubles without falling back to raw `db` bytes, while all
+  existing fail-closed admission invariants remain untouched.
+- **Alternatives:** Require users to hand-encode `db` bytes (rejected: error-prone
+  in real RE workflows); admit `push/ret` entry trampolines (rejected: breaks
+  stack-invariant entry proof).
+
+---
+
 <a id="adr-037"></a>
 ## ADR-037 — Hardware-aware dynamic limits and explicit large-cap confirmation
 

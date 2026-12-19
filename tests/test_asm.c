@@ -185,6 +185,21 @@ void run_asm_tests(void) {
     CHECK(rt("movaps xmm0, [rax]", R, "movaps", "xmm0"), "movaps xmm0,[rax]");
     CHECK(rt("comiss xmm0, xmm1", R, "comiss", "xmm1"), "comiss xmm0,xmm1");
 
+    /* ADR-036: bswap + scalar int <-> float/double conversions */
+    CHECK(bytes_eq("bswap eax", R, (const uint8_t[]){0x0F, 0xC8}, 2) &&
+          rt("bswap eax", R, "bswap", "eax"), "bswap eax exact bytes + Zydis round-trip");
+    CHECK(bytes_eq("bswap r9", R, (const uint8_t[]){0x49, 0x0F, 0xC9}, 3) &&
+          rt("bswap r9", R, "bswap", "r9"), "bswap r9 exact bytes + Zydis round-trip");
+    CHECK(rejects("bswap ax", R) && rejects("bswap al", R), "bswap rejects 16-bit and 8-bit registers");
+    CHECK(bytes_eq("cvtsi2ss xmm0, eax", R, (const uint8_t[]){0xF3, 0x0F, 0x2A, 0xC0}, 4) &&
+          rt("cvtsi2ss xmm0, eax", R, "cvtsi2ss", "eax"), "cvtsi2ss xmm0, eax exact bytes + round-trip");
+    CHECK(bytes_eq("cvtsi2sd xmm1, rax", R, (const uint8_t[]){0xF2, 0x48, 0x0F, 0x2A, 0xC8}, 5) &&
+          rt("cvtsi2sd xmm1, rax", R, "cvtsi2sd", "rax"), "cvtsi2sd xmm1, rax exact bytes + round-trip");
+    CHECK(bytes_eq("cvttss2si eax, xmm0", R, (const uint8_t[]){0xF3, 0x0F, 0x2C, 0xC0}, 4) &&
+          rt("cvttss2si eax, xmm0", R, "cvttss2si", "xmm0"), "cvttss2si eax, xmm0 exact bytes + round-trip");
+    CHECK(bytes_eq("cvttsd2si rcx, xmm2", R, (const uint8_t[]){0xF2, 0x48, 0x0F, 0x2C, 0xCA}, 5) &&
+          rt("cvttsd2si rcx, xmm2", R, "cvttsd2si", "xmm2"), "cvttsd2si rcx, xmm2 exact bytes + round-trip");
+
     /* r8-r15 memory base/index exercise REX.B / REX.X */
     CHECK(rt("mov eax, [r8+0x10]", R, "mov", "r8"), "mov eax,[r8+10] (REX.B)");
     CHECK(rt("mov eax, [rax+r9*2]", R, "mov", "r9*2"), "mov eax,[rax+r9*2] (REX.X)");

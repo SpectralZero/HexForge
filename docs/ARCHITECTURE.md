@@ -218,6 +218,7 @@ HexForge/
     app_utils.hpp
     app_worker.cpp
     app_worker.hpp
+    asm_docs.hpp
     autoasm.cpp
     autoasm.hpp
     backend.cpp
@@ -227,6 +228,8 @@ HexForge/
     cheat_health.hpp
     cluster.cpp
     cluster.hpp
+    code_editor.cpp
+    code_editor.hpp
     code_effects.cpp
     code_effects.hpp
     ct_import.cpp
@@ -440,7 +443,7 @@ flowchart LR
   n10 --> n0
   n11 -->|5| n0
   n12 -->|5| n0
-  n13 -->|3| n0
+  n13 -->|4| n0
 ```
 <!-- END GENERATED DEPENDENCY GRAPH -->
 
