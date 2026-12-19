@@ -572,14 +572,23 @@ bool draw_code_editor(const char* id, char* buf, size_t cap, CodeLang lang,
 
     // Draw syntax-highlighted tokens over the exact InputTextMultiline text origin.
     const ImVec2 textOrigin(origin.x + gutterW + 2.0f + padX, origin.y + padY);
+    if (cb.lineHint) {
+        if (st.cachedHintLines.size() != lines.size()) {
+            st.cachedHintLines.resize(lines.size());
+            st.cachedHints.resize(lines.size());
+        }
+    }
     for (size_t li = 0; li < lines.size(); ++li) {
         const float y = textOrigin.y + (float)li * lineH;
         draw_highlighted_line(dl, font, fontSize, ImVec2(textOrigin.x, y), lines[li], lang, col);
         if (cb.lineHint && !lines[li].empty()) {
-            const std::string hint = cb.lineHint(lines[li]);
-            if (!hint.empty()) {
+            if (st.cachedHintLines[li] != lines[li]) {
+                st.cachedHintLines[li] = lines[li];
+                st.cachedHints[li] = cb.lineHint(lines[li]);
+            }
+            if (!st.cachedHints[li].empty()) {
                 dl->AddText(font, fontSize, ImVec2(origin.x + gutterW + codeW + 8.0f, y),
-                            col.gutterText, hint.c_str());
+                            col.gutterText, st.cachedHints[li].c_str());
             }
         }
     }

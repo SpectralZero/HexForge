@@ -462,7 +462,13 @@ void draw_autoasm_tab(App& app) {
         if (ImGui::SmallButton("Edit")) {
             hx::code_editor_push_undo(app.aaEditor, app.aaCode);
             import_aa_editor(app, act.source, act.name);
+            app.aaStatus = "loaded active script '" + act.name +
+                           "' into editor - Disable the live script first before re-Enabling";
+            app.aaErr = false;
+            app.toast("Disable active script before re-Enabling");
         }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Copy this active script's source into the editor (Disable it first before re-Enabling).");
         if (!act.allocs.empty()) {
             ImGui::SameLine();
             char caveBtn[64];

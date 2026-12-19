@@ -31,6 +31,10 @@ struct CodeEditorState {
     int cursorCol = 1;          // 1-based
     int pendingCursorPos = -1;  // set cursor on next callback
     bool requestFocus = false;
+
+    // Per-line hint cache: avoids re-encoding unchanged lines on every keystroke.
+    std::vector<std::string> cachedHintLines;
+    std::vector<std::string> cachedHints;
 };
 
 struct CodeEditorCallbacks {

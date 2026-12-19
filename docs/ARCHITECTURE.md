@@ -249,6 +249,7 @@ HexForge/
     ipc.hpp
     leaf_cave.cpp
     leaf_cave.hpp
+    lua_docs.hpp
     lua_text.cpp
     lua_text.hpp
     mod_packager.cpp

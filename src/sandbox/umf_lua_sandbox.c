@@ -110,7 +110,7 @@ static __declspec(thread) int t_instruction_budget = 0;
 static void instruction_limit_hook(lua_State* L, lua_Debug* ar) {
     (void)ar;
     if (--t_instruction_budget <= 0) {
-        luaL_error(L, "[UMF] Script exceeded instruction limit (100M instructions)");
+        luaL_error(L, "[UMF] instruction budget exceeded (100M) - your script likely has an infinite loop");
     }
 }
 
