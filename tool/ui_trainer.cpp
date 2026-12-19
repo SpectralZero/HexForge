@@ -53,6 +53,35 @@ static void reveal_path(const std::wstring& path) {
     ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
+static void trainer_push_undo(App& app) {
+    if (app.trainerUndo.size() >= 16) app.trainerUndo.erase(app.trainerUndo.begin());
+    app.trainerUndo.push_back(app.cheats);
+}
+
+static bool trainer_pop_undo(App& app) {
+    if (app.trainerUndo.empty()) return false;
+    for (const auto& c : app.cheats) {
+        if (hx::code_cheat_owns_memory(c)) {
+            app.toast("disable active code cheats before Undo");
+            return false;
+        }
+    }
+    app.cheats = std::move(app.trainerUndo.back());
+    app.trainerUndo.pop_back();
+    app.trainerSelected.clear();
+    app.hotkeysDirty = true;
+    app.toast("trainer edit undone");
+    return true;
+}
+
+static std::string cheat_category(const hx::Cheat& c) {
+    if (c.label[0] == '[') {
+        const char* end = strchr(c.label + 1, ']');
+        if (end && end > c.label + 1) return std::string(c.label + 1, (size_t)(end - (c.label + 1)));
+    }
+    return {};
+}
+
 using hx::Cheat;
 static int hk_index(int vk) { return hx::hk_key_index(hx::hk_vk_of(vk)); }
 static int hk_vk(int index) { return hx::hk_key_vk(index); }
@@ -142,6 +171,9 @@ static bool publish_trainer_doc(App& app, hx::TrainerDoc&& doc, std::string* err
         copy_ui_text(app.trainerDiscord, doc.discord);
         copy_ui_text(app.trainerAuthor, doc.author);
         copy_ui_text(app.trainerVersion, doc.version);
+        if (hx::validate_layout(doc.layout, app.cheats.size()).ok) app.layout = doc.layout;
+        app.theme = doc.theme;
+        hx::apply_theme(app.theme);
     } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare trainer UI metadata"); }
     app.hotkeysDirty = true;
     return true;
@@ -171,8 +203,13 @@ static void load_trainer(App& app) {
         return;
     }
     app.trainerLastPath = full;
-    if (load_trainer_text(app, text))
-        trainer_feedback(app, "loaded " + w2u(full) + " (" + std::to_string(app.cheats.size()) + " cheats)", false);
+    if (load_trainer_text(app, text)) {
+        size_t versioned = 0;
+        for (const auto& c : app.cheats) if (c.version.present) ++versioned;
+        trainer_feedback(app, "Loaded: " + std::to_string(app.cheats.size()) + " cheats, " +
+                         std::to_string(versioned) + " versioned, theme " +
+                         hx::theme_of(app.theme).name + " (" + w2u(full) + ")", false);
+    }
     else
         trainer_feedback(app, "trainer load failed: " + w2u(full) + " (see log for the reason)", true);
 }
@@ -186,6 +223,26 @@ static void export_trainer(App& app, const std::wstring* chosen = nullptr) {
     if (!trainer_doc(app, d, &error)) {
         trainer_feedback(app, "trainer export failed: " + error, true);
         return;
+    }
+    // Apply Export Preparation checkboxes (Area 4.2).
+    {
+        std::vector<hx::Cheat> filtered;
+        filtered.reserve(d.cheats.size());
+        for (auto& c : d.cheats) {
+            if (c.kind == 5 && !app.trainerExportIncludeLua) continue;
+            if ((c.kind == 0 || c.kind == 3) && !app.trainerExportIncludeValue) continue;
+            if ((c.kind == 1 || c.kind == 2 || c.kind == 4) && !app.trainerExportIncludeCode) continue;
+            if (!app.trainerExportEmbedVersion) c.version = hx::CheatVersion{};
+            filtered.push_back(std::move(c));
+        }
+        if (filtered.empty()) {
+            trainer_feedback(app, "export failed: export filters excluded every cheat", true);
+            return;
+        }
+        d.cheats = std::move(filtered);
+        if (!app.trainerExportEmbedTheme) d.theme = hx::ThemeId::Dracula;
+        if (!app.trainerExportEmbedLayout || !hx::validate_layout(d.layout, d.cheats.size()).ok)
+            d.layout = hx::default_layout(d.cheats.size());
     }
     if (d.target.empty()) {
         trainer_feedback(app, "attach to the target first so the trainer knows which process to find", true);
@@ -300,6 +357,12 @@ static void import_ct_table(App& app) {
                    " skipped (see Log)";
     app.addlog(summary);
     app.toast(summary);
+    app.ctSummaryText = std::to_string(added) + " cheat(s) imported";
+    if (unresolved) app.ctSummaryText += "; " + std::to_string(unresolved) + " awaiting module";
+    if (result.skippedPointer) app.ctSummaryText += "; " + std::to_string(result.skippedPointer) + " pointer chain(s) skipped";
+    if (result.skippedScript) app.ctSummaryText += "; " + std::to_string(result.skippedScript) + " AA script(s) skipped";
+    if (result.skippedOther) app.ctSummaryText += "; " + std::to_string(result.skippedOther) + " other entry(ies) skipped";
+    app.ctSummaryModalOpen = true;
 }
 
 // True when a raw-detour script declares a dynamic variable with alloc(NAME,SIZE),
@@ -588,10 +651,14 @@ void draw_trainer_tab(App& app) {
     // Export row on its own line so toolbar buttons never clip at 1280x720.
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.33f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.27f, 0.70f, 0.42f, 1.0f));
-    if (ImGui::Button("Export Trainer (.exe)")) export_trainer(app);
+    if (ImGui::Button("Export Trainer (.exe)")) {
+        app.trainerExportChosenPath.clear();
+        if (attached && !app.healthValidated) health_validate_all(app);
+        app.trainerExportModalOpen = true;
+    }
     ImGui::PopStyleColor(2);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Fast path: writes next to this tool.");
+        ImGui::SetTooltip("Fast path: writes next to this tool (opens export check & options).");
     ImGui::SameLine();
     if (ImGui::Button("Export As...")) {
         std::string defaultName;
@@ -602,12 +669,68 @@ void draw_trainer_tab(App& app) {
         const std::string picked = pick_file(true, L"Trainer executable (*.exe)\0*.exe\0All files\0*.*\0",
                                              L"exe", widen(defaultName).c_str());
         if (!picked.empty()) {
-            const std::wstring chosen = widen(picked);
-            export_trainer(app, &chosen);
+            app.trainerExportChosenPath = widen(picked);
+            if (attached && !app.healthValidated) health_validate_all(app);
+            app.trainerExportModalOpen = true;
         }
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Pick a destination folder and file name.");
+        ImGui::SetTooltip("Pick a destination folder and file name (opens export check & options).");
+
+    if (app.trainerExportModalOpen) {
+        ImGui::OpenPopup("Export Trainer Preparation");
+        app.trainerExportModalOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Export Trainer Preparation", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        size_t nOk = 0, nChg = 0, nBrk = 0, nPau = 0, nUnk = 0, nAbs = 0;
+        for (size_t ci = 0; ci < app.cheats.size(); ++ci) {
+            if (app.cheats[ci].kind == 0) ++nAbs;
+            hx::CheatHealth h = ci < app.healthReports.size() ? app.healthReports[ci].health : hx::CheatHealth::Unknown;
+            if (h == hx::CheatHealth::Healthy) ++nOk;
+            else if (h == hx::CheatHealth::Changed) ++nChg;
+            else if (h == hx::CheatHealth::Broken) ++nBrk;
+            else if (h == hx::CheatHealth::Paused) ++nPau;
+            else ++nUnk;
+        }
+        ImGui::Text("Health summary: %zu OK, %zu Changed, %zu Broken, %zu Paused, %zu Unknown",
+                    nOk, nChg, nBrk, nPau, nUnk);
+        if (nBrk > 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
+                               "%zu cheat(s) are Broken - the exported trainer will start with them disabled.", nBrk);
+        }
+        if (nAbs > 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+                               "%zu absolute-address value cheat(s) will not survive a restart - use pointer or AOB cheats.", nAbs);
+        }
+        ImGui::Separator();
+        ImGui::TextUnformatted("Export options:");
+        ImGui::Checkbox("Include Lua cheats (uses embedded runtime)", &app.trainerExportIncludeLua);
+        ImGui::Checkbox("Include value / pointer cheats", &app.trainerExportIncludeValue);
+        ImGui::Checkbox("Include AOB NOP / code cheats", &app.trainerExportIncludeCode);
+        ImGui::Checkbox(("Embed active theme (" + std::string(hx::theme_of(app.theme).name) + ")").c_str(),
+                        &app.trainerExportEmbedTheme);
+        ImGui::Checkbox("Embed window layout", &app.trainerExportEmbedLayout);
+        ImGui::Checkbox("Embed health #VERSION records", &app.trainerExportEmbedVersion);
+        ImGui::Separator();
+        if (ImGui::Button("Export now", ImVec2(120, 0))) {
+            export_trainer(app, app.trainerExportChosenPath.empty() ? nullptr : &app.trainerExportChosenPath);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    if (app.ctSummaryModalOpen) {
+        ImGui::OpenPopup("CT Import Summary");
+        app.ctSummaryModalOpen = false;
+    }
+    if (ImGui::BeginPopupModal("CT Import Summary", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s", app.ctSummaryText.c_str());
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
     const char* tgt = !app.attachedName.empty() ? app.attachedName.c_str()
                       : (app.selectedName.empty() ? "(attach a target)" : app.selectedName.c_str());
@@ -714,6 +837,15 @@ void draw_trainer_tab(App& app) {
         if (ImGui::SmallButton("Reveal in Explorer")) reveal_path(app.trainerLastPath);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Open the folder and select the file.\n%s", w2u(app.trainerLastPath).c_str());
+        const bool isExe = app.trainerLastPath.size() >= 4 &&
+                           _wcsicmp(app.trainerLastPath.c_str() + app.trainerLastPath.size() - 4, L".exe") == 0;
+        if (isExe) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Run now"))
+                ShellExecuteW(nullptr, L"open", app.trainerLastPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Launch the exported standalone trainer executable.");
+        }
     }
     ImGui::TextDisabled("To change an amount (e.g. ammo), just edit its Value box and click Set - keep the same cheat, no need to add a new one. "
                         "Mode Toggle = Freeze/hotkey locks the value on/off (god mode, infinite ammo). Mode Set once = hotkey writes it one time. "
@@ -735,35 +867,193 @@ void draw_trainer_tab(App& app) {
                                absValueCount);
         }
     }
+    // Hotkey map panel (Area 4.5): lists assigned hotkeys, detects conflicts,
+    // and provides a per-row Test hotkey button.
+    if (ImGui::CollapsingHeader("Hotkey map")) {
+        std::unordered_map<int, int> keyCounts;
+        for (const auto& c : app.cheats) if (c.hotkey) ++keyCounts[c.hotkey];
+        bool anyHk = false;
+        for (size_t hi = 0; hi < app.cheats.size(); ++hi) {
+            auto& c = app.cheats[hi];
+            if (!c.hotkey) continue;
+            anyHk = true;
+            ImGui::PushID((int)(80000 + hi));
+            const bool dup = keyCounts[c.hotkey] > 1;
+            if (dup)
+                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "[CONFLICT] %s -> %s",
+                                   hx::hk_name(c.hotkey).c_str(), c.label);
+            else
+                ImGui::Text("%s -> %s", hx::hk_name(c.hotkey).c_str(), c.label);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Test hotkey")) {
+                if (c.mode == 1 && hx::is_value_cheat(c)) set_cheat_value(app, c);
+                else c.freeze = !c.freeze;
+                app.toast(std::string("hotkey fired: ") + c.label);
+            }
+            ImGui::PopID();
+        }
+        if (!anyHk) ImGui::TextDisabled("(no hotkeys assigned yet - pick a Key in the table below)");
+    }
+
+    // Search / filter / category / multi-select / Undo bar (Area 4.1).
+    const ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false))
+        trainer_pop_undo(app);
+    ImGui::SetNextItemWidth(200);
+    ImGui::InputTextWithHint("##trsearch", "filter by name or address...", app.trainerSearch, sizeof(app.trainerSearch));
+    ImGui::SameLine();
+    ImGui::Checkbox("Group by [Category]", &app.trainerGroupByCategory);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Group rows whose Name starts with [Category] (e.g. [Ammo] Infinite).");
+    ImGui::SameLine();
+    if (app.trainerUndo.empty()) ImGui::BeginDisabled();
+    if (ImGui::SmallButton("Undo")) trainer_pop_undo(app);
+    if (app.trainerUndo.empty()) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Undo last row edit/delete (Ctrl+Z).");
+    if (!app.trainerSelected.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(("Delete selected (" + std::to_string(app.trainerSelected.size()) + ")").c_str())) {
+            trainer_push_undo(app);
+            std::vector<size_t> del(app.trainerSelected.begin(), app.trainerSelected.end());
+            std::sort(del.rbegin(), del.rend());
+            for (size_t idx : del) {
+                if (idx >= app.cheats.size()) continue;
+                std::string error;
+                if (hx::code_cheat_owns_memory(app.cheats[idx]) && !hx::apply_patch_cheat(app.target, app.cheats[idx], false, &error))
+                    app.addlog("remove refused: " + error);
+                else
+                    app.cheats.erase(app.cheats.begin() + (ptrdiff_t)idx);
+            }
+            app.trainerSelected.clear();
+            app.hotkeysDirty = true;
+        }
+    }
+
+    // Build display order (filter + optional display-only sort/grouping).
+    std::vector<size_t> order;
+    order.reserve(app.cheats.size());
+    std::string searchLow = app.trainerSearch;
+    for (char& ch : searchLow) ch = (char)tolower((unsigned char)ch);
+    for (size_t i = 0; i < app.cheats.size(); ++i) {
+        if (healthFilter != 0 && i < app.healthReports.size()) {
+            const hx::CheatHealth h = app.healthReports[i].health;
+            if (healthFilter == 1 && h != hx::CheatHealth::Healthy) continue;
+            if (healthFilter == 2 && h != hx::CheatHealth::Changed && h != hx::CheatHealth::Broken) continue;
+        }
+        if (!searchLow.empty()) {
+            std::string nm = app.cheats[i].label;
+            for (char& ch : nm) ch = (char)tolower((unsigned char)ch);
+            char abuf[24];
+            snprintf(abuf, sizeof(abuf), "%llx", (unsigned long long)app.cheats[i].addr);
+            if (nm.find(searchLow) == std::string::npos && std::string(abuf).find(searchLow) == std::string::npos)
+                continue;
+        }
+        order.push_back(i);
+    }
+    if (app.trainerGroupByCategory) {
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return cheat_category(app.cheats[a]) < cheat_category(app.cheats[b]);
+        });
+    } else if (app.trainerSortCol >= 0) {
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            int cmp = 0;
+            if (app.trainerSortCol == 0) {
+                int ha = a < app.healthReports.size() ? (int)app.healthReports[a].health : 4;
+                int hb = b < app.healthReports.size() ? (int)app.healthReports[b].health : 4;
+                cmp = ha - hb;
+            } else if (app.trainerSortCol == 1) {
+                cmp = _stricmp(app.cheats[a].label, app.cheats[b].label);
+            } else if (app.trainerSortCol == 2) {
+                cmp = app.cheats[a].addr < app.cheats[b].addr ? -1 : (app.cheats[a].addr > app.cheats[b].addr ? 1 : 0);
+            } else if (app.trainerSortCol == 3) {
+                cmp = app.cheats[a].kind != app.cheats[b].kind ? (app.cheats[a].kind - app.cheats[b].kind)
+                                                               : (app.cheats[a].type - app.cheats[b].type);
+            }
+            return app.trainerSortAsc ? (cmp < 0) : (cmp > 0);
+        });
+    }
+
     const char* types[] = { "int8", "int16", "int32", "int64", "float", "double" };
     const char* hks[] = { "none", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9" };
     const char* modes[] = { "Toggle", "Set once" };
-    int removeIdx = -1;
+    int removeIdx = -1, dupIdx = -1, moveUpIdx = -1, moveDownIdx = -1;
     ImGui::BeginChild("trainerc", ImVec2(0, 0), true);
     if (ImGui::BeginTable("tr", 10, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
                                        ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
                                        ImGuiTableFlags_Resizable)) {
-        ImGui::TableSetupColumn("Health", ImGuiTableColumnFlags_WidthFixed, 118);
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 130);
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 110);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 70);
+        ImGui::TableSetupColumn("Health", ImGuiTableColumnFlags_WidthFixed, 138);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 115);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 72);
         ImGui::TableSetupColumn("Current", ImGuiTableColumnFlags_WidthFixed, 75);
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 75);
         ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 80);
         ImGui::TableSetupColumn("Freeze", ImGuiTableColumnFlags_WidthFixed, 55);
-        ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 65);
-        ImGui::TableSetupColumn("");
-        ImGui::TableHeadersRow();
-        for (size_t i = 0; i < app.cheats.size(); ++i) {
-            if (healthFilter != 0 && i < app.healthReports.size()) {
-                const hx::CheatHealth h = app.healthReports[i].health;
-                if (healthFilter == 1 && h != hx::CheatHealth::Healthy) continue;
-                if (healthFilter == 2 && h != hx::CheatHealth::Changed && h != hx::CheatHealth::Broken) continue;
+        ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 68);
+        ImGui::TableSetupColumn("Actions");
+        ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+        const char* colHeaders[10] = {"Health", "Name", "Address", "Type", "Current", "Value", "Mode", "Freeze", "Key", "Actions"};
+        for (int col = 0; col < 10; ++col) {
+            ImGui::TableSetColumnIndex(col);
+            if (col <= 3) {
+                std::string hdr = colHeaders[col];
+                if (app.trainerSortCol == col) hdr += app.trainerSortAsc ? " ^" : " v";
+                if (ImGui::Selectable((hdr + "##sort" + std::to_string(col)).c_str(), false)) {
+                    if (app.trainerSortCol == col) app.trainerSortAsc = !app.trainerSortAsc;
+                    else { app.trainerSortCol = col; app.trainerSortAsc = true; }
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Click to sort by %s (display-only - export preserves original order).", colHeaders[col]);
+            } else {
+                ImGui::TableHeader(colHeaders[col]);
             }
+        }
+        for (size_t rowPos = 0; rowPos < order.size(); ++rowPos) {
+            const size_t i = order[rowPos];
             Cheat& c = app.cheats[i];
             ImGui::TableNextRow();
+            if (app.trainerSelected.count(i))
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(125, 92, 255, 48));
             ImGui::PushID((int)i);
             ImGui::TableSetColumnIndex(0);
+            if (ImGui::Selectable("##rowsel", app.trainerSelected.count(i) != 0,
+                                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap, ImVec2(0, 0))) {
+                if (io.KeyShift && app.trainerLastSelected >= 0) {
+                    int lo = (std::min)(app.trainerLastSelected, (int)rowPos);
+                    int hi = (std::max)(app.trainerLastSelected, (int)rowPos);
+                    for (int k = lo; k <= hi && k < (int)order.size(); ++k)
+                        app.trainerSelected.insert(order[(size_t)k]);
+                } else if (io.KeyCtrl) {
+                    if (app.trainerSelected.count(i)) app.trainerSelected.erase(i);
+                    else app.trainerSelected.insert(i);
+                } else {
+                    app.trainerSelected.clear();
+                    app.trainerSelected.insert(i);
+                }
+                app.trainerLastSelected = (int)rowPos;
+            }
+            if (ImGui::BeginPopupContextItem("trrowctx")) {
+                if (ImGui::MenuItem("Duplicate")) dupIdx = (int)i;
+                if (ImGui::MenuItem("Copy row")) {
+                    char rbuf[256];
+                    snprintf(rbuf, sizeof(rbuf), "%s\t0x%llX\t%s\t%s", c.label,
+                             (unsigned long long)c.addr, types[std::clamp(c.type, 0, 5)], c.value);
+                    ImGui::SetClipboardText(rbuf);
+                    app.toast("row copied");
+                }
+                if (ImGui::MenuItem("Disable")) c.freeze = false;
+                if (attached && ImGui::MenuItem("Validate")) health_validate_one(app, i);
+                if (attached && c.kind == 1 && ImGui::MenuItem("Record version (AOB + bytes)"))
+                    health_record_version(app, i);
+                if (c.hotkey && ImGui::MenuItem("Clear hotkey")) { c.hotkey = 0; app.hotkeysDirty = true; }
+                ImGui::Separator();
+                if (i > 0 && ImGui::MenuItem("Move up")) moveUpIdx = (int)i;
+                if (i + 1 < app.cheats.size() && ImGui::MenuItem("Move down")) moveDownIdx = (int)i;
+                if (ImGui::MenuItem("Delete")) removeIdx = (int)i;
+                ImGui::EndPopup();
+            }
+            ImGui::SameLine(0.0f, 0.0f);
             health_row_controls(app, i);
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-1);
@@ -1078,11 +1368,40 @@ void draw_trainer_tab(App& app) {
         ImGui::EndTable();
     }
     ImGui::EndChild();
+    if (dupIdx >= 0 && (size_t)dupIdx < app.cheats.size()) {
+        trainer_push_undo(app);
+        std::vector<Cheat> one{app.cheats[(size_t)dupIdx]};
+        one[0].freeze = false;
+        hx::reset_code_cheat_state(one);
+        Cheat copy = std::move(one[0]);
+        copy.rtLuaOn = false;
+        copy.rtLuaPending = false;
+        copy.rtError.clear();
+        std::string nm = std::string(copy.label) + " copy";
+        snprintf(copy.label, sizeof(copy.label), "%s", nm.c_str());
+        app.cheats.insert(app.cheats.begin() + dupIdx + 1, std::move(copy));
+        app.hotkeysDirty = true;
+    }
+    if (moveUpIdx > 0 && (size_t)moveUpIdx < app.cheats.size()) {
+        trainer_push_undo(app);
+        std::swap(app.cheats[(size_t)moveUpIdx], app.cheats[(size_t)(moveUpIdx - 1)]);
+        app.hotkeysDirty = true;
+    }
+    if (moveDownIdx >= 0 && (size_t)moveDownIdx + 1 < app.cheats.size()) {
+        trainer_push_undo(app);
+        std::swap(app.cheats[(size_t)moveDownIdx], app.cheats[(size_t)(moveDownIdx + 1)]);
+        app.hotkeysDirty = true;
+    }
     if (removeIdx >= 0 && (size_t)removeIdx < app.cheats.size()) {
         auto& c = app.cheats[removeIdx];
         std::string error;
         if (hx::code_cheat_owns_memory(c) && !hx::apply_patch_cheat(app.target, c, false, &error))
             app.addlog("remove refused: " + error);
-        else { app.cheats.erase(app.cheats.begin() + removeIdx); app.hotkeysDirty = true; }
+        else {
+            trainer_push_undo(app);
+            app.cheats.erase(app.cheats.begin() + removeIdx);
+            app.trainerSelected.clear();
+            app.hotkeysDirty = true;
+        }
     }
 }

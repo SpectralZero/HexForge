@@ -352,6 +352,25 @@ struct App {
     std::wstring trainerLastPath;
     bool hotkeysDirty = false;
     char trainerAddrEdit[32] = "";   // hex address buffer for the Address edit popup
+    char trainerSearch[96] = "";     // filter rows by Name/Address substring
+    int trainerSortCol = -1;         // -1 none, 0 Health, 1 Name, 2 Address, 3 Type
+    bool trainerSortAsc = true;
+    bool trainerGroupByCategory = false;
+    std::unordered_set<size_t> trainerSelected;
+    int trainerLastSelected = -1;
+    std::vector<std::vector<hx::Cheat>> trainerUndo; // Ctrl+Z row edit/delete history (cap 16)
+    // Export preparation modal state (Area 4.2)
+    bool trainerExportModalOpen = false;
+    std::wstring trainerExportChosenPath;
+    bool trainerExportIncludeLua = true;
+    bool trainerExportIncludeValue = true;
+    bool trainerExportIncludeCode = true;
+    bool trainerExportEmbedTheme = true;
+    bool trainerExportEmbedLayout = true;
+    bool trainerExportEmbedVersion = true;
+    // CT import summary modal (Area 4.9)
+    bool ctSummaryModalOpen = false;
+    std::string ctSummaryText;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
 

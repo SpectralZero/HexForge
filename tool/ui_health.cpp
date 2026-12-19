@@ -23,9 +23,9 @@ namespace {
 const char* health_glyph(hx::CheatHealth h) {
     switch (h) {
         case hx::CheatHealth::Healthy: return "OK";
-        case hx::CheatHealth::Changed: return "!";
-        case hx::CheatHealth::Broken: return "X";
-        case hx::CheatHealth::Paused: return "||";
+        case hx::CheatHealth::Changed: return "Changed";
+        case hx::CheatHealth::Broken: return "Broken";
+        case hx::CheatHealth::Paused: return "Paused";
         case hx::CheatHealth::Unknown: return "?";
     }
     return "?";
