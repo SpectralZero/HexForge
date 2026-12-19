@@ -1,12 +1,15 @@
-// ui_help.cpp — Help tab renderer (moved verbatim out of app.cpp).
+// ui_help.cpp — Help tab renderer (Expert RE reference, workflows, shortcuts, and message catalog).
 #include "app_state.hpp"
 #include "ui_tabs.hpp"
 #include "imgui.h"
 
 void draw_help_tab(App& app) {
     (void)app;
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "What each tab does");
+    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "HexForge Reference & Expert RE Guide");
+    ImGui::TextDisabled("For any Windows process you own or are authorized to analyze. "
+                        "Live-process analysis only (static PE file mode without a running process is on the roadmap).");
     ImGui::Separator();
+
     auto item = [](const char* name, const char* desc) {
         ImGui::Bullet();
         ImGui::SameLine();
@@ -14,28 +17,164 @@ void draw_help_tab(App& app) {
         ImGui::SameLine();
         ImGui::TextWrapped("- %s", desc);
     };
+
     ImGui::BeginChild("helpc", ImVec2(0, 0), true);
-    item("TARGETS (left)", "Pick a process (search by name or PID). Attach = read/write its memory. Inject runtime = load the engine for hooks/overlay (not needed for scanning). Green [runtime] = already injected.");
-    item("Wizard", "Start here. A guided 4-step flow: choose Health/Money/Ammo/Speed/Other, enter the in-target number, change it and say up/down/same, then click 'Make cheat' to drop it straight into the Trainer. No scanner knowledge needed.");
-    item("Scanner", "Find a value. Set type (int32 first; HP is often float; money often double), type the number, First Scan. Change it in-game, pick increased/decreased, Next Scan. Repeat to a few results. int32 and float scans use an AVX2 fast path when your CPU has it. Results are paged (500 per page) - use the page buttons to see them all. Right-click a result -> Add to Trainer / Watch / Hex / Disasm. 'First Scan (unknown)' when you don't know the number. Switch 'search' to AOB pattern (byte signature, survives updates) or Text string.");
-    item("Trainer", "Saved value, AOB NOP, cave-script, pointer-chain, and Lua cheats. Pointer cheats re-resolve the path before each write; if the path is broken, writes pause rather than reuse an old address. Toggle mode flips Freeze; Set once writes on the hotkey. Locked/floor/cap freezes and F1-F12 hotkeys work in-game. The Health column at the far left checks cheats against the live game build (Validate / Validate All; states: OK, Changed, Broken, Paused, Unknown), shows a game build-change banner when TimeDateStamp differs, and lets you Record version (AOB + bytes) in a cheat's 'i' popup to persist a #VERSION block. Save/Load preserves paths and metadata in .hexforge, and Export Trainer / Export As produces a single self-contained .exe carrying the embedded runtime, fonts, #THEME, and layout — every cheat kind (value, pointer, NOP, code cave, Lua), overlay, and speedhack work standalone with no Studio installed.");
-    item("Snapshots", "Read-only capture of target memory and semantic diff of two snapshots. Choose Module, Writable, All (whole process), or Range {base,size} scope (size cap configurable in Settings). Pick snapshot A (first/older) and B (second/newer), then click Diff to inspect changed blocks with Auto/Hex/Int/Float display modes and per-change Add to Trainer / Inspect in Hex / Inspect in Struct actions. Snapshots persist as HXSNAP01 binary files under %LOCALAPPDATA%\\HexForge\\snapshots\\; click Load on any on-disk row to reload it into memory.");
-    item("Cluster", "Entity clustering from a seed object (reachable from a Find Writes hit or the Struct tab). Samples structural fields around the seed and runs a weighted read-only scan across writable memory (capped at 200 matches; refuses non-writable seeds). Inspect field distinctiveness weights, pick a field offset for bulk actions, and use Set all / Freeze all / Add all to Trainer / Copy all addresses on explicit click.");
-    item("Trace", "Observation-only function call tracer running at C speed inside the injected runtime. Records per-register argument histograms, return value histogram, strong arg->return correlations, and entry-to-entry timing (gap between consecutive calls). Recording is manual Start / Stop (no Duration field); stopping saves JSON under %LOCALAPPDATA%\\HexForge\\traces\\ with a Reveal in Explorer shortcut.");
-    item("Pointer Scan", "Search for module+offset paths to an address using the background scan, progress and Cancel. Save map, restart the game, Load map, then Revalidate. Green means the path currently reaches readable memory, not proof it is the right object; compare it to the value you found again. Choose a cheat type and click Add to Trainer to save a resolving path as a restart-tolerant value cheat.");
-    item("Find Writes", "Becomes the target's debugger and arms a CPU hardware breakpoint to catch the exact instructions that write/read an address. This is how you find shared code (e.g. the ammo-decrement that hits every weapon) to NOP in Disasm. Click Stop to detach cleanly. KNOWN LIMITATION: this is the only feature that uses Windows hardware breakpoints; in the debug-detach window under heavy thread churn Windows can deliver a breakpoint exception after detach and terminate the target (STATUS_SINGLE_STEP). Documented Windows debug-API limitation (LLVM PR #115712, GDB windows-nat.c), not a HexForge defect; HexForge fails closed but the target can die. Measured 1/40 idle, 5/40 under contention. Opt-in only.");
-    item("Disasm", "CPU instructions at an address (Zydis). Auto-updates when you jump here from elsewhere. Double-click (or right-click Follow) a jump/call to navigate, '< Back' returns. Right-click to NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch who writes, or 'Create code cave here' to build an Auto Asm script for that instruction.");
-    item("Auto Asm", "The pro feature: an auto assembler. It allocates a code cave in the target (near the patch site so a 5-byte jmp reaches it), assembles your instructions into it, and redirects the target's code there - so one patch covers EVERY weapon/entity instead of freezing one value. 'Check' validates the whole script (caves, labels, encodings) without writing anything; 'Enable' applies it through a stopped/debugger barrier with entry and cave readback; 'Disable' restores original bytes and retains published caves until target exit. Easiest start: Find Writes -> Disasm -> right-click -> Create code cave here.");
-    item("Hex", "Raw bytes at an address. Pick a view size (256 B..4 KB), page with the arrows or mouse wheel. Tick 'Live' to re-read every frame - changed bytes flash red; the Data Inspector shows int/float/double. Click a byte to edit it. Unmapped rows show ??.");
-    item("Struct", "A struct-dissector view. Enter a base address (from a Pointer Scan result or Hex) and click Analyze: it guesses the field layout (pointers, floats, ints) and reads the RTTI class name if the object has a vtable. Then NAME the fields you work out, change a field's Type, double-click a value to edit it live, and click Follow on a pointer to walk into the next object ('< Back' returns). Save layout / Load layout store the naming per class, so next session you load it onto any object of that type. Right-click a field for Add to Trainer / Watch who writes / Copy offset.");
-    item("Watch", "Pin addresses to see their values live and freeze them, without building a trainer. Right-click a Scanner result -> Add to Watch.");
-    item("Memory Map", "All memory regions of the target with protection (RW-, R-X...). Click a region to jump to it in Hex.");
-    item("Modules", "Loaded DLLs with base + size. Click a module to list its exported functions (filterable); each export has Disasm/Hex buttons - the fastest way to find a function to hook or patch.");
-    item("Settings", "Appearance: five professional themes (Dracula default) with a fixed brand violet, switched live and saved to hexforge.ini. Inter is the UI font and JetBrains Mono is used for code, hex and script surfaces. The selected theme is embedded as #THEME in exported trainers, so the standalone exe matches the Studio.");
-    item("Runtime", "Only after Inject runtime: talk to the engine over its pipe (\\\\.\\pipe\\umf-studio-<pid>) - mitigations, hook/mod lists, and sandboxed Lua, with a live log. Lua has read/write/aob/nop/hook plus alloc/assemble/detour, an opt-in {mutate=true} hook whose fifth ctx argument can write captured registers/floats and skip the original, and umf.unhook(id) to restore one hook. umf.unhook returns true only after the target bytes verify restored and false for an already-inactive id; hook ids are slot-based and reused, so clear the id after unhooking. Exported standalone trainers embed the runtime as RCDATA 201, extract it to %TEMP%\\hexforge-runtime-<hash>.dll on first Lua toggle, inject it, and delete it on exit (or schedule MOVEFILE_DELAY_UNTIL_REBOOT if the target still holds it).");
-    item("Log", "What the tool did. A full copy is also written to hexforge.log next to the exe. Crashes write hexforge-crash.dmp.");
-    ImGui::Separator();
-    ImGui::TextWrapped("Quick infinite-ammo recipe: Attach -> Scanner int32 = ammo -> shoot -> Next Scan decreased -> repeat to 1-3 results -> right-click -> Add to Trainer -> set Value + tick Freeze (or assign F1).");
-    ImGui::TextWrapped("Values changing too fast? That is normal - lots of memory (positions, timers, animation, RNG) updates every frame. Lock onto the steady one: use 'changed/unchanged' between actions, or open the address in Hex with Live on and watch which bytes stop moving when you act. Health is usually float; ammo/money usually int; big money sometimes double.");
+
+    if (ImGui::CollapsingHeader("What each tab does", ImGuiTreeNodeFlags_DefaultOpen)) {
+        item("TARGETS (left)",
+             "Pick any running Windows process (search by name or PID). Attach opens a handle for memory reading, "
+             "scanning, disassembly, snapshots, and external patches without injecting any DLL. Inject runtime loads "
+             "umf_runtime.dll into the target only when you need in-process Lua, trampoline hooks, call tracing, "
+             "speedhack, or the DX11 overlay. Green [runtime] indicates the pipe is connected.");
+        item("Wizard",
+             "Guided 4-step workflow for quickly isolating a changing numeric value (e.g. a counter, health, or balance) "
+             "and promoting it into the Trainer without configuring scanner options manually.");
+        item("Scanner",
+             "Typed value scanner (int8/16/32/64, float, double), AOB byte-signature scanner, and UTF-8/UTF-16 string "
+             "scanner. int32 and float scans use an AVX2 fast path when available. Unknown first-scan candidate cap is "
+             "RAM-aware and configurable in Settings. Results are paged (500/page). Right-click -> Add to Trainer / "
+             "Watch / Hex / Disasm.");
+        item("Trainer",
+             "Manages value, pointer-chain, AOB NOP, code-cave, and Lua entries. Supports multi-select, column sorting, "
+             "search/health filtering, Ctrl+Z undo, hotkey map, and Health validation (OK / Changed / Broken / Paused / "
+             "Unknown) with #VERSION build records. Export Trainer / Export As produces a single self-contained .exe "
+             "carrying the embedded runtime, fonts, #THEME, and #LAYOUT — all five cheat kinds, overlay, and speedhack "
+             "work standalone with no Studio installed.");
+        item("Snapshots",
+             "Read-only capture of target memory and semantic diff of two snapshots (Module, Writable, All, or Range "
+             "{base,size} scope; hardware-aware size cap in Settings). Pick A (older) and B (newer), click Diff, switch "
+             "between Auto / Hex / Int / Float display modes, and Copy or Save diff (.txt / .json). Snapshots persist "
+             "as HXSNAP01 files under %LOCALAPPDATA%\\HexForge\\snapshots\\ with a Load button per on-disk row.");
+        item("Cluster",
+             "Weighted read-only peer discovery from a seed object (reachable from Find Writes or Struct). Samples "
+             "structural fields around the seed, scans writable memory (cap 200; refuses non-writable seeds), shows "
+             "per-field distinctiveness weights, and lets you pick a field offset for Set all / Freeze all / Add all.");
+        item("Trace",
+             "Observation-only function call tracer running inside the injected runtime. Records per-register argument "
+             "histograms, return value histogram, strong arg->return correlations, and entry-to-entry timing (gap "
+             "between consecutive calls) in a configurable lock-free ring (4096-65536 in Settings). Recording is manual "
+             "Start / Stop; stopping saves JSON under %LOCALAPPDATA%\\HexForge\\traces\\ with Reveal in Explorer.");
+        item("Pointer Scan",
+             "Searches for module+offset pointer chains to an address with progress and Cancel. Save map, restart the "
+             "target, Load map, and Revalidate. Green means the chain currently reaches readable memory — verify the "
+             "live value before promoting to a restart-tolerant pointer cheat.");
+        item("Find Writes",
+             "Attaches as the target's debugger and arms a CPU hardware breakpoint to catch exact instructions writing "
+             "or reading an address, capturing full register + stack context with one-click Copy and Struct/Hex/Cluster "
+             "jumps. Click Stop to detach cleanly. KNOWN LIMITATION: in the debug-detach window under heavy thread "
+             "churn, Windows can deliver a queued breakpoint exception after detach and terminate the target "
+             "(STATUS_SINGLE_STEP — documented Windows debug-API limitation, LLVM PR #115712). Opt-in only.");
+        item("Disasm",
+             "Zydis x64 disassembler with module+offset navigation, < Back / Fwd > history, Compact row density, "
+             "labels/notes (persisted per module+RVA), Export .asm / .map, and Show callers (static rel32 xrefs). "
+             "Right-click to Follow, NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch writes, or Create code cave.");
+        item("Auto Asm",
+             "Syntax-highlighted x64 auto-assembler with live per-line byte preview, autocomplete, hover ISA docs, "
+             "reference/template sidebar, line-number error jump, and Ctrl+F/H/Z/Y. Check validates caves, labels, "
+             "asserts, aobscanmodule, and admission without writing; Enable applies under a thread-stopped debugger "
+             "barrier with readback; Disable restores exact original bytes and retains published caves until target exit.");
+        item("Hex",
+             "Raw memory inspector (256 B..4 KB window), Live change highlighting, Data Inspector (int/float/double), "
+             "module+offset Go, inline byte editing, search, and Copy as hex / C array.");
+        item("Struct",
+             "Live struct dissector with RTTI class detection, editable struct/field names and types, + field modal, "
+             "pointer Follow / < Back, save/load .hxs layouts, and C++ header export with static_assert sizeof/offsetof.");
+        item("Watch",
+             "Pin arbitrary addresses for live monitoring and optional freezing without adding them to a trainer document.");
+        item("Memory Map",
+             "All virtual memory regions of the target (Base, Size, Protection, State, Type, Module). Click a region "
+             "to open in Hex or copy the region table.");
+        item("Modules",
+             "Loaded images with base, size, path, and filterable exported functions (Disasm/Hex buttons per export).");
+        item("Settings",
+             "Five themes (Dracula default, brand violet #7D5CFF), hardware-aware limits (snapshot cap, trace ring, "
+             "scan candidate cap), Expert mode acknowledgement, experimental speedhack, elevation status, and OFL licenses.");
+        item("Runtime",
+             "In-process Lua IDE (syntax highlighting, autocomplete, umf.* API browser, RE cookbook, snippet library, "
+             "persisted REPL history) over \\\\.\\pipe\\umf-studio-<pid>. Supports up to 128 hooks, opt-in {mutate=true} "
+             "register mutation, umf.unhook verification, mitigations, and live log. Exported trainers embed this runtime "
+             "as RCDATA 201 and extract/inject it to %TEMP%\\hexforge-runtime-<hash>.dll on demand.");
+        item("Log",
+             "Chronological action log mirrored to hexforge.log next to the exe. Unhandled crashes write hexforge-crash.dmp.");
+    }
+
+    if (ImGui::CollapsingHeader("Expert RE Workflows")) {
+        item("1. Find & patch a shared writer",
+             "Attach -> Scanner (narrow target address) -> right-click Watch who writes -> trigger target action -> "
+             "inspect hit registers -> Disasm -> right-click Create code cave here -> Check -> Enable (or +NOP cheat).");
+        item("2. Reverse an unknown struct & export C++",
+             "Capture object base from Find Writes (RCX/RDX) or Pointer Scan -> click Struct[rcx] -> Analyze -> rename "
+             "fields and set types -> Follow nested pointers -> Save layout (.hxs) -> Export C++ header.");
+        item("3. Diff two process states without guessing types",
+             "Snapshots -> choose Module or Writable scope -> Capture (state A) -> trigger state change in target -> "
+             "Capture (state B) -> select A and B -> Diff -> switch Auto/Hex/Int/Float -> Inspect in Hex/Struct or Save diff.");
+        item("4. Discover peer objects from one known instance",
+             "From a known struct base (Find Writes or Struct) -> Cluster [rcx] -> review sampled field weights -> "
+             "Scan writable memory -> pick a target field offset -> inspect or bulk-edit peer instances.");
+        item("5. Profile a hot function without changing behavior",
+             "Inject runtime -> Disasm or Modules -> find function entry -> Trace tab -> Start trace -> exercise target -> "
+             "Stop trace -> inspect argument/return histograms, correlations, and entry-to-entry timing -> Save JSON.");
+        item("6. Prototype hooks & memory analysis in Lua",
+             "Inject runtime -> Runtime tab -> open the Cookbook or umf.* API browser -> test in REPL or editor -> "
+             "use umf.hook(addr, fn) for observation or {mutate=true} for register edits -> save reusable snippets.");
+        item("7. Package a standalone executable",
+             "Trainer tab -> verify Health (Validate All / Record version for AOB cheats) -> review hotkeys & layout -> "
+             "Export Trainer / Export As -> confirm in Export Preparation modal -> test the single .exe without Studio.");
+    }
+
+    if (ImGui::CollapsingHeader("Keyboard Shortcuts")) {
+        if (ImGui::BeginTable("help_keys", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+            ImGui::TableSetupColumn("Where", ImGuiTableColumnFlags_WidthFixed, 140.0f);
+            ImGui::TableSetupColumn("Action");
+            ImGui::TableHeadersRow();
+            const char* rows[][3] = {
+                {"Ctrl+Z / Ctrl+Y", "Auto Asm, Lua", "Undo / Redo in the syntax-highlighted code editor"},
+                {"Ctrl+Z", "Trainer", "Undo last row edit / reorder / delete (safe while code cheats active)"},
+                {"Ctrl+F / Ctrl+H", "Auto Asm, Lua", "Find / Find & Replace in the code editor"},
+                {"Tab / Enter", "Auto Asm, Lua", "Accept autocomplete suggestion"},
+                {"Ctrl+Enter", "Runtime REPL", "Execute current Lua snippet"},
+                {"Up / Down", "Runtime REPL", "Browse persisted command history"},
+                {"Double-click", "Disasm", "Follow branch/call target"},
+                {"F1 - F12", "Trainer / Exported", "Trigger bound cheat hotkeys (toggle freeze or set once)"},
+                {"Ctrl+Click / Shift+Click", "Trainer", "Multi-select rows for bulk Enable / Disable / Delete"},
+            };
+            for (const auto& r : rows) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(r[0]);
+                ImGui::TableNextColumn(); ImGui::TextDisabled("%s", r[1]);
+                ImGui::TableNextColumn(); ImGui::TextWrapped("%s", r[2]);
+            }
+            ImGui::EndTable();
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Message Catalog (What does this refusal mean?)")) {
+        item("cave body refused: ...",
+             "The cave body violates structural safety rules (e.g., an internal branch leaves the cave, unbalanced RSP, "
+             "or non-leaf instructions without Expert mode). Enable Expert mode only if you have audited the instructions, "
+             "or pick a non-branching site.");
+        item("only mov-eax imm32, rel32 jmp, or 14-byte absolute jmp is supported",
+             "Auto Asm entry-form admission only permits certified entry transfers (leaf mov eax, imm32 or jmp to a "
+             "verified cave). Use alloc(newmem,...) + jmp newmem rather than raw inline instruction replacement.");
+        item("assertion bytes do not match the held target",
+             "An assert(addr, bytes) directive failed against live target memory. The target build or address differs "
+             "from the script; nothing was written.");
+        item("AOB pattern must contain at least one fixed byte",
+             "An all-wildcard pattern (e.g. '?? ?? ?? ??') would match every address and is rejected fail-closed.");
+        item("snapshot refused: needed > 80% of available RAM / exceeds cap",
+             "The selected capture scope exceeds either your Settings snapshot cap or 80% of currently free host RAM. "
+             "Raise the cap in Settings or switch to Module / Range scope.");
+        item("runtime already active in pid ... - connected to existing pipe",
+             "The target already has a HexForge runtime loaded (e.g., from a standalone trainer). Studio reused the "
+             "existing IPC pipe instead of injecting a duplicate DLL.");
+        item("runtime DLL held by target - scheduled for delete on reboot",
+             "Windows cannot delete an extracted %TEMP%\\hexforge-runtime-<hash>.dll while the target still maps it. "
+             "Closing the target (or rebooting) releases and removes the file.");
+        item("instruction at ... is a branch or RIP-relative - cannot auto-relocate",
+             "Create code cave refused to emit a broken template because the chosen instruction uses RIP-relative "
+             "addressing or branches out of the cave. Pick an adjacent non-branching instruction.");
+    }
+
     ImGui::EndChild();
 }

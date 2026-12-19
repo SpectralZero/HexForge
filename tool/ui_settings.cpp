@@ -202,6 +202,7 @@ void draw_settings_tab(App& app) {
     ImGui::Separator();
     ImGui::TextUnformatted("About");
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s v%s", hx::kBrandName, hx::kVersion);
+    ImGui::TextDisabled("For any Windows process you own or are authorized to analyze.");
     ImGui::TextDisabled("Native memory scanner, Zydis auto-assembler + trampoline hooks, hardware Find Writes,");
     ImGui::TextDisabled("snapshots/semantic diff, cheat health/versioning, entity clustering, call tracer,");
     ImGui::TextDisabled("struct dissector, DX11 overlay, async Lua engine, and one-file standalone trainers.");

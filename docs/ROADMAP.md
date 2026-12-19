@@ -26,6 +26,9 @@ and safety review before implementation.
 - **Per-cheat runtime overlay pin / hide in standalone trainers** — let authors
   choose which rows appear in the in-game DX11 overlay directly in the saved
   `#LAYOUT` metadata.
+- **Static PE file mode (opening an EXE/DLL from disk without a running process)** —
+  not supported; HexForge is currently live-process only (Attach to a running
+  Windows process).
 
 ## Deliberate Safety Boundaries (Not Scheduled for Removal)
 

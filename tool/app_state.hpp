@@ -135,6 +135,11 @@ struct App {
     std::vector<std::pair<uintptr_t, int>> disasmMeta;   // (addr, length) per line
     std::vector<uintptr_t> disasmTarget;                 // branch target per line (0 = none)
     std::vector<std::string> disasmHistory;              // back-navigation stack
+    std::vector<std::string> disasmForward;              // forward-navigation stack
+    bool disasmCompact = false;
+    uintptr_t disasmCallersFor = 0;
+    std::vector<uintptr_t> disasmCallers;
+    bool disasmCallersOpen = false;
     uintptr_t disasmLast = 0;                            // last address disassembled
 
     // code patches (for revert)
@@ -371,6 +376,8 @@ struct App {
     // CT import summary modal (Area 4.9)
     bool ctSummaryModalOpen = false;
     std::string ctSummaryText;
+    bool trainerThemePromptOpen = false;
+    hx::ThemeId trainerLoadedTheme = hx::ThemeId::Dracula;
     bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
 

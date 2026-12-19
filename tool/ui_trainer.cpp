@@ -60,9 +60,21 @@ static void trainer_push_undo(App& app) {
 
 static bool trainer_pop_undo(App& app) {
     if (app.trainerUndo.empty()) return false;
-    for (const auto& c : app.cheats) {
-        if (hx::code_cheat_owns_memory(c)) {
-            app.toast("disable active code cheats before Undo");
+    const auto& prev = app.trainerUndo.back();
+    // Allow undo freely for value/name/layout edits; only refuse if an actively
+    // applied code cheat owning target memory would be removed or altered.
+    for (const auto& cur : app.cheats) {
+        if (!hx::code_cheat_owns_memory(cur)) continue;
+        bool preserved = false;
+        for (const auto& old : prev) {
+            if (old.kind == cur.kind && old.rtAddr == cur.rtAddr && old.script == cur.script &&
+                strcmp(old.aob, cur.aob) == 0 && old.rtApplied == cur.rtApplied) {
+                preserved = true;
+                break;
+            }
+        }
+        if (!preserved) {
+            app.toast("disable active code cheat '" + std::string(cur.label) + "' before undoing this change");
             return false;
         }
     }
@@ -172,8 +184,10 @@ static bool publish_trainer_doc(App& app, hx::TrainerDoc&& doc, std::string* err
         copy_ui_text(app.trainerAuthor, doc.author);
         copy_ui_text(app.trainerVersion, doc.version);
         if (hx::validate_layout(doc.layout, app.cheats.size()).ok) app.layout = doc.layout;
-        app.theme = doc.theme;
-        hx::apply_theme(app.theme);
+        if (doc.theme != app.theme) {
+            app.trainerLoadedTheme = doc.theme;
+            app.trainerThemePromptOpen = true;
+        }
     } catch (const std::bad_alloc&) { return input_error(error, "not enough memory to prepare trainer UI metadata"); }
     app.hotkeysDirty = true;
     return true;
@@ -729,6 +743,25 @@ void draw_trainer_tab(App& app) {
         ImGui::TextWrapped("%s", app.ctSummaryText.c_str());
         ImGui::Separator();
         if (ImGui::Button("OK", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    if (app.trainerThemePromptOpen) {
+        ImGui::OpenPopup("Switch Theme?");
+        app.trainerThemePromptOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Switch Theme?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("This document was authored in %s. Switch Studio's active theme to match?",
+                           hx::theme_of(app.trainerLoadedTheme).name);
+        ImGui::Separator();
+        if (ImGui::Button("Switch theme", ImVec2(120, 0))) {
+            app.theme = app.trainerLoadedTheme;
+            hx::apply_theme(app.theme);
+            save_settings(app);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Keep current", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::SameLine();

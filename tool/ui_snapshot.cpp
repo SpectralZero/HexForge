@@ -710,6 +710,48 @@ void draw_snapshot_tab(App& app) {
         }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Copies every changed block as text.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Save diff...")) {
+            std::string p = pick_file(true, L"Diff text (*.txt)\0*.txt\0JSON (*.json)\0*.json\0All files\0*.*\0",
+                                      L"txt", L"snapshot-diff.txt");
+            if (!p.empty()) {
+                const bool isJson = p.size() >= 5 && _stricmp(p.c_str() + p.size() - 5, ".json") == 0;
+                const size_t limit = (std::min)(rows.size(), (size_t)20000);
+                std::string out;
+                out.reserve(limit * 96);
+                if (isJson) {
+                    out += "[\n";
+                    for (size_t ri = 0; ri < limit; ++ri) {
+                        const SnapshotChange& c = *rows[ri];
+                        char line[256];
+                        snprintf(line, sizeof(line),
+                                 "  {\"address\":\"0x%llX\",\"bytes\":%u,\"group\":\"%s\",\"kind\":\"%s\",\"old\":\"%s\",\"new\":\"%s\"}%s\n",
+                                 (unsigned long long)c.addr, c.length,
+                                 hx::snapshot_group_name(c.group), hx::snapshot_value_kind_name(c.kind),
+                                 bytes_to_hex(c.oldBytes, 16).c_str(), bytes_to_hex(c.newBytes, 16).c_str(),
+                                 ri + 1 < limit ? "," : "");
+                        out += line;
+                    }
+                    out += "]\n";
+                } else {
+                    for (size_t ri = 0; ri < limit; ++ri) {
+                        const SnapshotChange& c = *rows[ri];
+                        char line[256];
+                        snprintf(line, sizeof(line), "%016llX\t%uB\t%s\t%s\t%s\t%s\n",
+                                 (unsigned long long)c.addr, c.length,
+                                 hx::snapshot_group_name(c.group), hx::snapshot_value_kind_name(c.kind),
+                                 c.fieldName.empty() ? "-" : c.fieldName.c_str(),
+                                 format_diff_value(c, app.snapshotDiffDisplayMode).c_str());
+                        out += line;
+                    }
+                }
+                std::string err;
+                if (hx::save_file(widen(p), out, &err)) app.toast("saved diff to " + p);
+                else app.addlog("save diff failed: " + err);
+            }
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Export filtered diff blocks to a .txt or .json file.");
     }
 
     ImGui::BeginChild("snapdiff", ImVec2(0, 0), true);

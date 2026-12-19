@@ -35,16 +35,69 @@ void draw_disasm_tab(App& app) {
         if (!a) { if (!perr.empty()) app.addlog("disasm: " + perr + ": " + std::string(text)); return; }
         disassemble_at(app, a);
     };
-    if (ImGui::Button("Disassemble") || addrEnter) go_disasm(app.disasmAddr);
+    if (ImGui::Button("Disassemble") || addrEnter) {
+        app.disasmForward.clear();
+        go_disasm(app.disasmAddr);
+    }
     ImGui::SameLine();
     bool canBack = !app.disasmHistory.empty();
     if (!canBack) ImGui::BeginDisabled();
     if (ImGui::Button("< Back")) {
+        char cur[24];
+        snprintf(cur, sizeof(cur), "%llX", (unsigned long long)app.disasmLast);
+        if (app.disasmLast) app.disasmForward.push_back(cur);
         std::string a = app.disasmHistory.back();
         app.disasmHistory.pop_back();
         disassemble_at(app, (uintptr_t)strtoull(a.c_str(), nullptr, 16));
     }
     if (!canBack) ImGui::EndDisabled();
+    ImGui::SameLine();
+    bool canFwd = !app.disasmForward.empty();
+    if (!canFwd) ImGui::BeginDisabled();
+    if (ImGui::Button("Fwd >")) {
+        char cur[24];
+        snprintf(cur, sizeof(cur), "%llX", (unsigned long long)app.disasmLast);
+        if (app.disasmLast) app.disasmHistory.push_back(cur);
+        std::string a = app.disasmForward.back();
+        app.disasmForward.pop_back();
+        disassemble_at(app, (uintptr_t)strtoull(a.c_str(), nullptr, 16));
+    }
+    if (!canFwd) ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::Checkbox("Compact", &app.disasmCompact);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compact row spacing in the disassembly listing.");
+    ImGui::SameLine();
+    if (app.disasmLines.empty()) ImGui::BeginDisabled();
+    if (ImGui::Button("Export .asm...")) {
+        std::string p = pick_file(true, L"Disassembly (*.asm;*.txt)\0*.asm;*.txt\0All files\0*.*\0", L"asm", L"disasm.asm");
+        if (!p.empty()) {
+            std::string out;
+            for (const auto& l : app.disasmLines) { out += l; out += "\n"; }
+            std::string err;
+            if (hx::save_file(widen(p), out, &err)) app.toast("disassembly exported");
+            else app.addlog("disasm export failed: " + err);
+        }
+    }
+    if (app.disasmLines.empty()) ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Export .map...")) {
+        std::string p = pick_file(true, L"Symbol Map (*.map;*.txt)\0*.map;*.txt\0All files\0*.*\0", L"map", L"symbols.map");
+        if (!p.empty()) {
+            std::string out = "  Address         Publics by Value\n\n";
+            for (const auto& m : app.modules) {
+                for (const auto& e : app.xrefs.entries_for(m.name)) {
+                    char line[640];
+                    snprintf(line, sizeof(line), " 0001:%08X       %s  ; %s\n",
+                             e.rva, e.text.c_str(), w2u(m.name).c_str());
+                    out += line;
+                }
+            }
+            std::string err;
+            if (hx::save_file(widen(p), out, &err)) app.toast("symbol map exported");
+            else app.addlog("map export failed: " + err);
+        }
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Export saved module+RVA labels/notes in standard .map format.");
     if (!attached) ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("click a jump/call target to follow; right-click to NOP / copy");
@@ -187,6 +240,7 @@ void draw_disasm_tab(App& app) {
     ImGui::BeginChild("dis", ImVec2(0, 0), true);
     uintptr_t follow = 0;
     hx::push_code_font();
+    if (app.disasmCompact) ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 1.0f));
     for (size_t i = 0; i < app.disasmLines.size(); ++i) {
         ImGui::PushID((int)i);
         uintptr_t ia = app.disasmMeta[i].first;
@@ -271,6 +325,29 @@ void draw_disasm_tab(App& app) {
                 snprintf(ab, sizeof(ab), "%llX", (unsigned long long)ia);
                 ImGui::SetClipboardText(ab);
             }
+            if (ImGui::MenuItem("Show callers (static xrefs)")) {
+                app.disasmCallers.clear();
+                app.disasmCallersFor = ia;
+                uint32_t targetRva = 0;
+                if (const hx::ModuleEntry* cm = module_of(app, ia, targetRva)) {
+                    // Bounded static scan of the containing module for 5-byte rel32 CALL (E8) / JMP (E9).
+                    const size_t maxScan = (std::min)(cm->size, (size_t)(64u << 20));
+                    std::vector<uint8_t> chunk(256u * 1024u);
+                    for (size_t off = 0; off + 5 <= maxScan && app.disasmCallers.size() < 256; off += chunk.size() - 4) {
+                        const size_t n = (std::min)(chunk.size(), maxScan - off);
+                        if (!app.target.read(cm->base + off, chunk.data(), n)) continue;
+                        for (size_t k = 0; k + 5 <= n && app.disasmCallers.size() < 256; ++k) {
+                            if (chunk[k] != 0xE8 && chunk[k] != 0xE9) continue;
+                            int32_t rel = 0;
+                            memcpy(&rel, chunk.data() + k + 1, 4);
+                            uintptr_t site = cm->base + off + k;
+                            if (site + 5 + (intptr_t)rel == ia)
+                                app.disasmCallers.push_back(site);
+                        }
+                    }
+                }
+                app.disasmCallersOpen = true;
+            }
             if (ImGui::MenuItem("Show in Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)ia); app.pendingTab = "Hex"; }
             if (ImGui::MenuItem("Watch who writes here")) {
                 snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)ia);
@@ -297,9 +374,33 @@ void draw_disasm_tab(App& app) {
         }
         ImGui::PopID();
     }
+    if (app.disasmCompact) ImGui::PopStyleVar();
     hx::pop_code_font();
     if (app.disasmLines.empty()) ImGui::TextDisabled("Enter an address and Disassemble (attached target).");
     ImGui::EndChild();
+
+    if (app.disasmCallersOpen) {
+        ImGui::OpenPopup("Static Callers (rel32)");
+        app.disasmCallersOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Static Callers (rel32)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Static rel32 CALL/JMP callers of 0x%llX (%zu found):",
+                    (unsigned long long)app.disasmCallersFor, app.disasmCallers.size());
+        ImGui::BeginChild("##callerslist", ImVec2(420, 220), true);
+        for (size_t ci = 0; ci < app.disasmCallers.size(); ++ci) {
+            char lb[96];
+            snprintf(lb, sizeof(lb), "%016llX  (%s)", (unsigned long long)app.disasmCallers[ci],
+                     addr_to_module(app, app.disasmCallers[ci]).c_str());
+            if (ImGui::Selectable(lb)) {
+                follow = app.disasmCallers[ci];
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (app.disasmCallers.empty()) ImGui::TextDisabled("(no direct rel32 callers found in containing module)");
+        ImGui::EndChild();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
 
     if (follow) {
         char cur[20];
