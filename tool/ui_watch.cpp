@@ -1,4 +1,4 @@
-// ui_watch.cpp — Watch tab renderer (moved verbatim out of app.cpp).
+// ui_watch.cpp — Watch tab renderer (live update note + right-click row context menu).
 #include "app_state.hpp"
 #include "app_utils.hpp"
 #include "ui_tabs.hpp"
@@ -28,7 +28,7 @@ void draw_watch_tab(App& app) {
         app.watches.push_back(w);
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("Pin addresses to see them live. Freeze locks them. Right-click a Scanner result -> Add to Watch.");
+    ImGui::TextDisabled("Update rate: live (60/s). Pin addresses to monitor or freeze; right-click row for actions.");
     ImGui::Separator();
 
     if (app.watches.empty()) { ImGui::TextDisabled("No watches yet."); return; }
@@ -57,12 +57,29 @@ void draw_watch_tab(App& app) {
                 ImGui::SetClipboardText(ab);
                 app.toast("address copied");
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to copy address (%s).", ab);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to copy address (%s); right-click for row menu.", ab);
+            const std::string nowVal = attached ? fmtValueAt(app.target, w.addr, scanTypeOf(w.type)) : "-";
+            if (ImGui::BeginPopupContextItem("##wctx")) {
+                if (ImGui::MenuItem("Copy address")) {
+                    ImGui::SetClipboardText(ab);
+                    app.toast("address copied");
+                }
+                if (ImGui::MenuItem("Copy value")) {
+                    ImGui::SetClipboardText(nowVal.c_str());
+                    app.toast("value copied");
+                }
+                if (ImGui::MenuItem("Open in Hex")) {
+                    snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)w.addr);
+                    app.pendingTab = "Hex";
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Remove")) removeIdx = (int)i;
+                ImGui::EndPopup();
+            }
             ImGui::TableSetColumnIndex(2);
             ImGui::SetNextItemWidth(-1);
             ImGui::Combo("##t", &w.type, types, 6);
             ImGui::TableSetColumnIndex(3);
-            const std::string nowVal = attached ? fmtValueAt(app.target, w.addr, scanTypeOf(w.type)) : "-";
             if (ImGui::Selectable(nowVal.c_str(), false, ImGuiSelectableFlags_AllowOverlap)) {
                 ImGui::SetClipboardText(nowVal.c_str());
                 app.toast("value copied");
@@ -77,7 +94,10 @@ void draw_watch_tab(App& app) {
             if (ImGui::SmallButton("Set"))
                 writeTyped(app, w.addr, scanTypeOf(w.type), w.value);
             ImGui::SameLine();
-            if (ImGui::SmallButton("Hex")) snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)w.addr);
+            if (ImGui::SmallButton("Hex")) {
+                snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)w.addr);
+                app.pendingTab = "Hex";
+            }
             ImGui::SameLine();
             if (ImGui::SmallButton("X")) removeIdx = (int)i;
             ImGui::PopID();

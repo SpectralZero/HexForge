@@ -1,4 +1,4 @@
-// ui_modules.cpp — Modules tab renderer (moved verbatim out of app.cpp).
+// ui_modules.cpp — Modules tab renderer (filterable, resizable, copyable modules and exports).
 #include "app_state.hpp"
 #include "app_utils.hpp"
 #include "ui_tabs.hpp"
@@ -8,31 +8,68 @@
 #include <string>
 
 void draw_modules_tab(App& app) {
+    static char modSearch[128] = "";
     if (ImGui::Button("Refresh")) app.modules = app.target.modules();
     ImGui::SameLine();
-    ImGui::TextDisabled("%zu modules - click one to list its exported functions", app.modules.size());
+    ImGui::SetNextItemWidth(200);
+    ImGui::InputTextWithHint("##modf", "filter modules", modSearch, sizeof(modSearch));
+    ImGui::SameLine();
+    ImGui::TextDisabled("%zu modules - click one to list exports; right-click to copy", app.modules.size());
 
+    std::string mf = lower(modSearch);
     ImGui::BeginChild("mods", ImVec2(0, 220), true);
-    if (ImGui::BeginTable("mod", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-        ImGui::TableSetupColumn("Module");
-        ImGui::TableSetupColumn("Base");
-        ImGui::TableSetupColumn("Size");
+    if (ImGui::BeginTable("mod", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+        ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 220);
+        ImGui::TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90);
+        ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
-        for (const auto& m : app.modules) {
+        for (size_t i = 0; i < app.modules.size(); ++i) {
+            const auto& m = app.modules[i];
+            std::string nameU = w2u(m.name);
+            std::string pathU = w2u(m.path);
+            if (!mf.empty() && lower(nameU).find(mf) == std::string::npos &&
+                lower(pathU).find(mf) == std::string::npos)
+                continue;
             ImGui::TableNextRow();
+            ImGui::PushID((int)i);
             ImGui::TableSetColumnIndex(0);
-            ImGui::PushID((int)m.base);
-            if (ImGui::Selectable(w2u(m.name).c_str(), app.modSel == m.base, ImGuiSelectableFlags_SpanAllColumns)) {
+            if (ImGui::Selectable(nameU.c_str(), app.modSel == m.base, ImGuiSelectableFlags_SpanAllColumns)) {
                 app.modSel = m.base;
-                app.modSelName = w2u(m.name);
+                app.modSelName = nameU;
                 app.modExports = app.target.module_exports(m.base);
                 app.addlog("module " + app.modSelName + ": " + std::to_string(app.modExports.size()) + " exports");
             }
-            ImGui::PopID();
+            if (ImGui::BeginPopupContextItem("##modctx")) {
+                if (ImGui::MenuItem("Copy base")) {
+                    char ab[32];
+                    snprintf(ab, sizeof(ab), "%016llX", (unsigned long long)m.base);
+                    ImGui::SetClipboardText(ab);
+                    app.toast("module base copied");
+                }
+                if (ImGui::MenuItem("Copy name")) {
+                    ImGui::SetClipboardText(nameU.c_str());
+                    app.toast("module name copied");
+                }
+                if (!pathU.empty() && ImGui::MenuItem("Copy full path")) {
+                    ImGui::SetClipboardText(pathU.c_str());
+                    app.toast("module path copied");
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Open base in Hex")) {
+                    snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)m.base);
+                    app.pendingTab = "Hex";
+                }
+                ImGui::EndPopup();
+            }
             ImGui::TableSetColumnIndex(1);
             ImGui::Text("%016llX", (unsigned long long)m.base);
             ImGui::TableSetColumnIndex(2);
             ImGui::Text("%llu KB", (unsigned long long)(m.size / 1024));
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextDisabled("%s", pathU.c_str());
+            ImGui::PopID();
         }
         ImGui::EndTable();
     }
@@ -46,7 +83,8 @@ void draw_modules_tab(App& app) {
     if (app.modExports.empty())
         ImGui::TextDisabled("No name exports (or headers unreadable).");
     ImGui::BeginChild("exports", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("exp", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
+    if (ImGui::BeginTable("exp", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
         ImGui::TableSetupColumn("Function");
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 130);

@@ -16,7 +16,7 @@
 
 void draw_settings_tab(App& app) {
     ImGui::TextColored(accent_color(0), "Settings");
-    ImGui::TextDisabled("Saved to hexforge.ini next to the exe.");
+    ImGui::TextDisabled("Config file: %s", w2u(exe_dir() + L"hexforge.ini").c_str());
     ImGui::Separator();
 
     ImGui::TextUnformatted("Appearance");
@@ -134,6 +134,16 @@ void draw_settings_tab(App& app) {
         }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Maximum candidates stored by an unknown first scan (0 = Auto sized to 25%% of free RAM).");
+
+        if (ImGui::Button("Reset limits to defaults")) {
+            app.snapshotCapMb = recMb;
+            app.traceRingCap = 16384;
+            app.scanCapMillions = 0;
+            save_settings(app);
+            app.toast("limits reset to hardware defaults");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Resets snapshot cap to recommended (%zu MB), trace ring to 16384, and scan cap to Auto.", recMb);
     }
 
     ImGui::Separator();

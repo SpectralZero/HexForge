@@ -475,7 +475,54 @@ void draw_hex_tab(App& app) {
             ImGui::SameLine();
             ImGui::TextDisabled("editing +%X (%016llX)", app.hexSel, (unsigned long long)(base + app.hexSel));
         } else {
-            ImGui::TextDisabled("Click any byte below to edit it.");
+            ImGui::TextDisabled("Click any byte below to edit it; right-click to copy as hex or C array.");
+        }
+        // Inline search in current hex buffer (hex bytes or ASCII).
+        static char hexFind[128] = "";
+        static bool hexFindAscii = false;
+        ImGui::SetNextItemWidth(200);
+        ImGui::InputTextWithHint("##hexfind", hexFindAscii ? "search ASCII..." : "search hex (e.g. 89 41 20)",
+                                 hexFind, sizeof(hexFind));
+        ImGui::SameLine();
+        ImGui::Checkbox("ASCII##hfa", &hexFindAscii);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Find next") && hexFind[0]) {
+            std::vector<uint8_t> needle;
+            if (hexFindAscii) {
+                for (const char* p = hexFind; *p; ++p) needle.push_back((uint8_t)*p);
+            } else {
+                const char* p = hexFind;
+                while (*p) {
+                    while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+                    if (!*p) break;
+                    char* end = nullptr;
+                    unsigned long v = strtoul(p, &end, 16);
+                    if (end == p) break;
+                    needle.push_back((uint8_t)(v & 0xFF));
+                    p = end;
+                }
+            }
+            if (!needle.empty() && (int)needle.size() <= app.hexBytes) {
+                int start = (app.hexSel >= 0 && app.hexSel + 1 < app.hexBytes) ? app.hexSel + 1 : 0;
+                int found = -1;
+                for (int pass = 0; pass < 2 && found < 0; ++pass) {
+                    int lo = pass == 0 ? start : 0;
+                    int hi = pass == 0 ? app.hexBytes - (int)needle.size() : (std::min)(start, app.hexBytes - (int)needle.size());
+                    for (int pos = lo; pos <= hi; ++pos) {
+                        if (memcmp(app.hexBuf + pos, needle.data(), needle.size()) == 0) {
+                            found = pos;
+                            break;
+                        }
+                    }
+                }
+                if (found >= 0) {
+                    app.hexSel = found;
+                    snprintf(app.hexEditByte, sizeof(app.hexEditByte), "%02X", app.hexBuf[found]);
+                    app.hexStatus.clear();
+                } else {
+                    app.hexStatus = "pattern not found in current hex window";
+                }
+            }
         }
         ImGui::Separator();
     }
@@ -515,6 +562,52 @@ void draw_hex_tab(App& app) {
                 if (ImGui::Selectable(bb, app.hexSel == idx, 0, ImVec2(19, 0))) {
                     app.hexSel = idx;
                     snprintf(app.hexEditByte, sizeof(app.hexEditByte), "%02X", byte);
+                }
+                if (ImGui::BeginPopupContextItem("##hexctx")) {
+                    auto fmt_hex_range = [&](int start, int count) {
+                        std::string out;
+                        char b[4];
+                        for (int k = 0; k < count && start + k < app.hexBytes; ++k) {
+                            if (k) out += ' ';
+                            snprintf(b, sizeof(b), "%02X", app.hexBuf[start + k]);
+                            out += b;
+                        }
+                        return out;
+                    };
+                    auto fmt_c_array = [&](int start, int count) {
+                        std::string out = "const uint8_t bytes[] = { ";
+                        char b[8];
+                        for (int k = 0; k < count && start + k < app.hexBytes; ++k) {
+                            if (k) out += ", ";
+                            snprintf(b, sizeof(b), "0x%02X", app.hexBuf[start + k]);
+                            out += b;
+                        }
+                        out += " };";
+                        return out;
+                    };
+                    if (ImGui::MenuItem("Copy address")) {
+                        char ab[32];
+                        snprintf(ab, sizeof(ab), "%016llX", (unsigned long long)(base + idx));
+                        ImGui::SetClipboardText(ab);
+                        app.toast("address copied");
+                    }
+                    if (ImGui::MenuItem("Copy 16-byte row as hex")) {
+                        ImGui::SetClipboardText(fmt_hex_range(off, 16).c_str());
+                        app.toast("row copied as hex");
+                    }
+                    if (ImGui::MenuItem("Copy 16-byte row as C array")) {
+                        ImGui::SetClipboardText(fmt_c_array(off, 16).c_str());
+                        app.toast("row copied as C array");
+                    }
+                    if (ImGui::MenuItem("Copy entire view as hex")) {
+                        ImGui::SetClipboardText(fmt_hex_range(0, app.hexBytes).c_str());
+                        app.toast("hex view copied");
+                    }
+                    if (ImGui::MenuItem("Copy entire view as C array")) {
+                        ImGui::SetClipboardText(fmt_c_array(0, app.hexBytes).c_str());
+                        app.toast("hex view copied as C array");
+                    }
+                    ImGui::EndPopup();
                 }
                 ImGui::PopStyleColor();
                 ImGui::PopID();
