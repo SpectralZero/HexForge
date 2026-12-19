@@ -21,14 +21,26 @@
 
 namespace hx {
 
-// Default whole-process snapshot cap: 200 MB. Configurable in Settings.
+// Hardware-aware snapshot cap bounds (ADR-037). Default is computed at startup
+// from GlobalMemoryStatusEx: min(totalRAM * 0.25, 8192 MB).
 inline constexpr size_t kSnapshotDefaultCap = 200u * 1024u * 1024u;
 inline constexpr size_t kSnapshotMinCap = 8u * 1024u * 1024u;
-inline constexpr size_t kSnapshotMaxCap = 2048u * 1024u * 1024u;
+inline constexpr size_t kSnapshotWarnCap = 2048ull * 1024ull * 1024ull;
+inline constexpr size_t kSnapshotMaxCap = 32768ull * 1024ull * 1024ull;
 inline constexpr size_t kSnapshotMaxName = 96;
 inline constexpr size_t kSnapshotMaxRegions = 65536;
 inline constexpr size_t kSnapshotMaxChanges = 500000;
-inline constexpr size_t kSnapshotMaxFileBytes = kSnapshotDefaultCap + 16u * 1024u * 1024u;
+inline constexpr size_t kSnapshotMaxFileBytes = kSnapshotMaxCap + 16ull * 1024ull * 1024ull;
+
+struct HostMemoryInfo {
+    uint64_t totalBytes = 0;
+    uint64_t availBytes = 0;
+    bool ok = false;
+};
+
+HostMemoryInfo host_memory_info();
+size_t recommended_snapshot_cap_bytes(uint64_t totalPhysBytes);
+size_t max_snapshot_cap_bytes(uint64_t totalPhysBytes);
 
 enum class SnapshotScope { Process, Module, Writable, Range };
 
@@ -82,6 +94,7 @@ struct SnapshotCaptureOptions {
     uintptr_t rangeBase = 0;   // Range scope
     size_t rangeSize = 0;
     size_t capBytes = kSnapshotDefaultCap;
+    uint64_t availRamBytesOverride = 0; // 0 = query GlobalMemoryStatusEx; non-zero = test override
     std::string name;
     uint32_t pid = 0;
     std::string targetName;

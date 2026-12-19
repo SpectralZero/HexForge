@@ -36,9 +36,10 @@ bool start_first_scan(App& app, bool unknown, int typeIndex, const char* input, 
     app.scanning = true;
     hx::ScanType type = scanTypeOf(typeIndex);
     bool wo = forceWritable ? true : app.writableOnly;
-    app.scanThread = std::thread([&app, unknown, type, value, wo, rangeLo, rangeHi] {
+    const size_t scanCapOverride = app.scanCapMillions > 0 ? (size_t)app.scanCapMillions * 1000000u : 0;
+    app.scanThread = std::thread([&app, unknown, type, value, wo, rangeLo, rangeHi, scanCapOverride] {
         size_t n = unknown
-            ? app.target.first_scan_unknown(type, wo, &app.scanCancel, &app.scanProgress, 0, rangeLo, rangeHi)
+            ? app.target.first_scan_unknown(type, wo, &app.scanCancel, &app.scanProgress, scanCapOverride, rangeLo, rangeHi)
             : app.target.first_scan(type, value, wo, &app.scanCancel, &app.scanProgress);
         app.scanResultCount = n;
         app.scanResultCancelled = app.scanCancel.load();

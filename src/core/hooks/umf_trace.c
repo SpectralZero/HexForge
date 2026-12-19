@@ -27,7 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define UMF_TRACE_RING       16384u
+#define UMF_TRACE_RING       UMF_TRACE_RING_MAX
 #define UMF_TRACE_RELAY_OFF  0x400u
 #define UMF_TRACE_POST_OFF   0x480u
 #define UMF_TRACE_FRAME      0x118u   /* 0x118 % 16 == 8: RSP aligns after sub */
@@ -64,7 +64,8 @@ typedef struct {
     LONG     generation;  /* trace generation when pushed */
 } TraceFrame;
 
-static TraceRingHit g_ring[UMF_TRACE_RING];
+static TraceRingHit g_ring[UMF_TRACE_RING_MAX];
+static volatile LONG   g_trace_ring_cap = (LONG)UMF_TRACE_RING_DEFAULT;
 static volatile LONG64 g_trace_seq = 0;       /* calls recorded (monotonic) */
 static volatile LONG   g_trace_active = 0;
 static volatile LONG64 g_trace_max = 0;       /* 0 = unlimited */
@@ -110,7 +111,8 @@ static uint64_t trace_enter(uint64_t* args, uint64_t retAddr, uint64_t postStub)
         if (prev == seq) break;
         seq = prev;
     }
-    const uint32_t ringSlot = (uint32_t)(seq % UMF_TRACE_RING);
+    const uint32_t cap = (uint32_t)InterlockedCompareExchange(&g_trace_ring_cap, 0, 0);
+    const uint32_t ringSlot = (uint32_t)(seq % (LONG64)cap);
     TraceRingHit* h = &g_ring[ringSlot];
     InterlockedExchange64(&h->seq, -1);
     h->rcx = args[0];
@@ -143,7 +145,8 @@ static uint64_t trace_on_return(uint64_t resultRax, uint64_t xmm0low) {
     if (t_trace_depth <= 0) return 0;
     const TraceFrame f = t_trace_stack[--t_trace_depth];
     if (f.generation == InterlockedCompareExchange(&g_trace_generation, 0, 0)) {
-        const uint32_t ringSlot = (uint32_t)(f.seq % UMF_TRACE_RING);
+        const uint32_t cap = (uint32_t)InterlockedCompareExchange(&g_trace_ring_cap, 0, 0);
+        const uint32_t ringSlot = (uint32_t)(f.seq % (LONG64)cap);
         TraceRingHit* h = &g_ring[ringSlot];
         if (InterlockedCompareExchange64(&h->seq, f.seq, f.seq) == f.seq) {
             h->rax = resultRax;
@@ -302,11 +305,27 @@ uint64_t umf_trace_count(void) {
 
 uint32_t umf_trace_valid_count(void) {
     const LONG64 total = InterlockedCompareExchange64(&g_trace_seq, 0, 0);
+    const LONG64 cap = (LONG64)InterlockedCompareExchange(&g_trace_ring_cap, 0, 0);
     if (total <= 0) return 0;
-    return (uint32_t)(total < (LONG64)UMF_TRACE_RING ? total : (LONG64)UMF_TRACE_RING);
+    return (uint32_t)(total < cap ? total : cap);
 }
 
-uint64_t umf_trace_capacity(void) { return UMF_TRACE_RING; }
+uint64_t umf_trace_capacity(void) {
+    return (uint64_t)InterlockedCompareExchange(&g_trace_ring_cap, 0, 0);
+}
+
+bool umf_trace_set_capacity(uint32_t capacity) {
+    if (umf_trace_active()) return false;
+    if (capacity < UMF_TRACE_RING_MIN || capacity > UMF_TRACE_RING_MAX) return false;
+    InterlockedExchange(&g_trace_ring_cap, (LONG)capacity);
+    return true;
+}
+
+uint64_t umf_trace_dropped(void) {
+    const LONG64 total = InterlockedCompareExchange64(&g_trace_seq, 0, 0);
+    const LONG64 cap = (LONG64)InterlockedCompareExchange(&g_trace_ring_cap, 0, 0);
+    return total > cap ? (uint64_t)(total - cap) : 0;
+}
 
 bool umf_trace_active(void) {
     return InterlockedCompareExchange(&g_trace_active, 1, 1) != 0;
@@ -316,11 +335,12 @@ bool umf_trace_read(uint32_t index, UmfTraceHit* out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     const LONG64 total = InterlockedCompareExchange64(&g_trace_seq, 0, 0);
-    if (total <= 0) return false;
-    const LONG64 first = total > (LONG64)UMF_TRACE_RING ? total - (LONG64)UMF_TRACE_RING : 0;
+    const LONG64 cap = (LONG64)InterlockedCompareExchange(&g_trace_ring_cap, 0, 0);
+    if (total <= 0 || cap <= 0) return false;
+    const LONG64 first = total > cap ? total - cap : 0;
     const LONG64 seq = first + (LONG64)index;
     if (seq >= total) return false;
-    const uint32_t slot = (uint32_t)(seq % UMF_TRACE_RING);
+    const uint32_t slot = (uint32_t)(seq % cap);
     TraceRingHit* h = &g_ring[slot];
     if (InterlockedCompareExchange64(&h->seq, seq, seq) != seq) return false;
     out->sequence = (uint64_t)seq;
@@ -601,11 +621,12 @@ bool umf_trace_write_json(char* out, size_t cap) {
     const uint32_t n = umf_trace_valid_count();
     uint64_t min_ns = 0, avg_ns = 0, max_ns = 0;
     umf_trace_timing(&min_ns, &avg_ns, &max_ns);
-    jb_printf(&j, "{\"function\":\"0x%llX\",\"count\":%llu,\"recorded\":%u,\"capacity\":%u,"
+    jb_printf(&j, "{\"function\":\"0x%llX\",\"count\":%llu,\"recorded\":%u,\"capacity\":%u,\"dropped\":%llu,"
                   "\"timing\":{\"minNs\":%llu,\"avgNs\":%llu,\"maxNs\":%llu},\"registers\":{",
               (unsigned long long)(g_trace_last_target ? g_trace_last_target : g_trace_target),
               (unsigned long long)umf_trace_count(), n,
-              (unsigned)UMF_TRACE_RING, (unsigned long long)min_ns, (unsigned long long)avg_ns,
+              (unsigned)umf_trace_capacity(), (unsigned long long)umf_trace_dropped(),
+              (unsigned long long)min_ns, (unsigned long long)avg_ns,
               (unsigned long long)max_ns);
     for (int reg = 0; reg < 9; ++reg) {
         uint64_t vals[5], cnts[5];

@@ -406,7 +406,11 @@ struct App {
     char snapshotRename[96] = "";
     char snapshotLabelBase[32] = "";  // object base for StructLayout field labels
     bool snapshotUseLayoutLabels = true;
-    size_t snapshotCapMb = hx::kSnapshotDefaultCap / (1024u * 1024u);
+    size_t snapshotCapMb = hx::recommended_snapshot_cap_bytes(hx::host_memory_info().totalBytes) / (1024u * 1024u);
+    bool snapshotCapConfirmOpen = false;
+    int snapshotCapPendingMb = 0;
+    int traceRingCap = 16384;        // 4096..65536 (ADR-037)
+    int scanCapMillions = 0;         // 0 = Auto (RAM-aware), 1..96M (ADR-037)
     std::vector<hx::SnapshotChange> snapshotChanges;
     hx::SnapshotFilter snapshotFilter;
     int snapshotSort = 0;            // 0 address, 1 module+offset, 2 byte count, 3 group

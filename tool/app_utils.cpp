@@ -408,9 +408,9 @@ void save_settings(App& app) {
     std::wstring path = exe_dir() + L"hexforge.ini";
     char text[1024];
     int count = snprintf(text, sizeof(text),
-        "theme=%s\nwritableOnly=%d\nluaRunOnConnect=%d\nexpertMode=%d\nluaScriptPath=%s\nsnapshotCapMb=%zu\n",
+        "theme=%s\nwritableOnly=%d\nluaRunOnConnect=%d\nexpertMode=%d\nluaScriptPath=%s\nsnapshotCapMb=%zu\ntraceRingCap=%d\nscanCapMillions=%d\n",
         hx::theme_slug(app.theme), app.writableOnly ? 1 : 0, app.luaRunOnConnect ? 1 : 0,
-        app.expertMode ? 1 : 0, app.luaScriptPath, app.snapshotCapMb);
+        app.expertMode ? 1 : 0, app.luaScriptPath, app.snapshotCapMb, app.traceRingCap, app.scanCapMillions);
     std::string error;
     if (count < 0 || (size_t)count >= sizeof(text) ||
         !hx::save_file(path, std::string_view(text, (size_t)count), &error))

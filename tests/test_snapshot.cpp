@@ -328,6 +328,28 @@ void test_snapshot(const std::wstring& directory,
         check(!refused.ok && refused.error.find("exceeds") != std::string::npos &&
               refused.error.find("cap") != std::string::npos,
               "snapshot: whole-process capture over the cap is refused with a clear message");
+
+        // ADR-037: hardware-aware dynamic snapshot cap formulas + RAM pressure check.
+        const uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t MiB = 1024ull * 1024ull;
+        check(hx::recommended_snapshot_cap_bytes(32ull * GiB) == 8192ull * MiB,
+              "snapshot: 32 GiB host recommends 8192 MB cap");
+        check(hx::recommended_snapshot_cap_bytes(16ull * GiB) == 4096ull * MiB,
+              "snapshot: 16 GiB host recommends 4096 MB cap");
+        check(hx::recommended_snapshot_cap_bytes(128ull * GiB) == 8192ull * MiB,
+              "snapshot: 128 GiB host caps recommended default at 8192 MB");
+        check(hx::max_snapshot_cap_bytes(32ull * GiB) == 16384ull * MiB &&
+              hx::max_snapshot_cap_bytes(128ull * GiB) == 32768ull * MiB &&
+              hx::max_snapshot_cap_bytes(2ull * GiB) == 2048ull * MiB,
+              "snapshot: dynamic slider max scales with host RAM [2048..32768 MB]");
+        hx::SnapshotCaptureOptions pressureOpts;
+        pressureOpts.scope = hx::SnapshotScope::Process;
+        pressureOpts.capBytes = 16u * 1024u * 1024u;
+        pressureOpts.availRamBytesOverride = 4096; // planned is 2 pages (8192) > 80% of 4096
+        pressureOpts.name = "ram-pressure";
+        auto pRefused = hx::capture_snapshot(target, pressureOpts);
+        check(!pRefused.ok && pRefused.error.find("available host RAM") != std::string::npos,
+              "snapshot: capture exceeding 80% of available host RAM is refused with scope advice");
         check(refused.snapshot.bytes.empty(), "snapshot: cap refusal stores no bytes");
     }
 

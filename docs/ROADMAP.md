@@ -16,6 +16,11 @@ and safety review before implementation.
 - **Call-graph / caller discovery and stepping debugger (ADR-023/028)** —
   revisit only if a concrete analysis workflow cannot be resolved from Find
   Writes hit context, snapshot diffs, and the call tracer.
+- **Snapshot streaming to a memory-mapped file** — large captures (multi-GB
+  whole-process snapshots) currently buffer in RAM before persisting to
+  `%LOCALAPPDATA%\HexForge\snapshots\`. Streaming region chunks directly to a
+  memory-mapped `HXSNAP01` file would eliminate the 2x RAM footprint during
+  diffs.
 - **Snapshot diff export (CSV / JSON)** — structured export of filtered diff
   blocks alongside the v2.1.0 clipboard copy action.
 - **Per-cheat runtime overlay pin / hide in standalone trainers** — let authors

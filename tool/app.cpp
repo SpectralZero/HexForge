@@ -1454,6 +1454,14 @@ static void load_settings(App& app) {
             if (mb >= (long)(hx::kSnapshotMinCap / (1024u * 1024u)) &&
                 mb <= (long)(hx::kSnapshotMaxCap / (1024u * 1024u))) app.snapshotCapMb = (size_t)mb;
         }
+        else if (k == "traceRingCap") {
+            int cap = atoi(v.c_str());
+            if (cap >= 4096 && cap <= 65536) app.traceRingCap = cap;
+        }
+        else if (k == "scanCapMillions") {
+            int capM = atoi(v.c_str());
+            if (capM >= 0 && capM <= 96) app.scanCapMillions = capM;
+        }
     }
 }
 

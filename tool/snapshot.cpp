@@ -237,6 +237,39 @@ void classify_value(SnapshotChange& c) {
 
 } // namespace
 
+HostMemoryInfo host_memory_info() {
+    HostMemoryInfo info;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        info.totalBytes = ms.ullTotalPhys;
+        info.availBytes = ms.ullAvailPhys;
+        info.ok = true;
+    }
+    return info;
+}
+
+size_t recommended_snapshot_cap_bytes(uint64_t totalPhysBytes) {
+    if (!totalPhysBytes) return kSnapshotDefaultCap;
+    const uint64_t quarter = totalPhysBytes / 4ull;
+    const uint64_t maxRec = 8192ull * 1024ull * 1024ull;
+    uint64_t rec = quarter < maxRec ? quarter : maxRec;
+    if (rec < kSnapshotMinCap) rec = kSnapshotMinCap;
+    // Align down to whole MB for clean Settings display.
+    rec = (rec / (1024ull * 1024ull)) * (1024ull * 1024ull);
+    return (size_t)rec;
+}
+
+size_t max_snapshot_cap_bytes(uint64_t totalPhysBytes) {
+    const uint64_t floorMax = kSnapshotWarnCap; // 2048 MB
+    if (!totalPhysBytes) return (size_t)floorMax;
+    const uint64_t half = totalPhysBytes / 2ull;
+    uint64_t hi = half < kSnapshotMaxCap ? half : kSnapshotMaxCap;
+    if (hi < floorMax) hi = floorMax;
+    hi = (hi / (1024ull * 1024ull)) * (1024ull * 1024ull);
+    return (size_t)hi;
+}
+
 bool snapshot_page_readable(uint32_t protect) {
     if (protect & PAGE_GUARD) return false;
     const uint32_t b = protect & 0xFF;
@@ -424,6 +457,25 @@ SnapshotCaptureResult capture_snapshot(const Target& target,
                  (double)planned / (1024.0 * 1024.0), options.capBytes / (1024u * 1024u));
         result.error = msg;
         return result;
+    }
+    // Host RAM pressure gate (ADR-037): refuse before allocating if the capture
+    // would consume more than 80% of currently available physical memory.
+    {
+        uint64_t availRam = options.availRamBytesOverride;
+        if (!availRam) {
+            const HostMemoryInfo mem = host_memory_info();
+            if (mem.ok) availRam = mem.availBytes;
+        }
+        const uint64_t pressureLimit = (availRam / 5ull) * 4ull;
+        if (availRam > 0 && planned > pressureLimit) {
+            char msg[320];
+            snprintf(msg, sizeof(msg),
+                     "snapshot refused: %.1f MB exceeds 80%% of available host RAM (%.1f MB free) - "
+                     "use Module, Writable, or Range {base,size} scope instead",
+                     (double)planned / (1024.0 * 1024.0), (double)availRam / (1024.0 * 1024.0));
+            result.error = msg;
+            return result;
+        }
     }
     if (selected.size() > kSnapshotMaxRegions) {
         result.error = "snapshot refused: too many memory regions";

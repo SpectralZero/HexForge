@@ -647,6 +647,61 @@ void run_lua_hook_tests(void) {
     CHECK(!umf_hook_target_installed(taddr), "detach_state restores the target");
     CHECK((int)call(2, 3) == 5, "target usable after detach_state");
 
+    /* ── ADR-037 trampoline pool stress: install all UMF_MAX_LUA_HOOKS (128)
+     * hooks in one session across 128 distinct executable stubs (spanning 8
+     * dynamic 64 KB trampoline blocks), verify none fails, verify 129th refuses
+     * with an actionable message, and verify umf.unhook releases every slot. ── */
+    {
+        const size_t nTargets = (size_t)UMF_MAX_LUA_HOOKS + 1;
+        const size_t stride = 32;
+        uint8_t* stubs = (uint8_t*)VirtualAlloc(NULL, nTargets * stride,
+                                                MEM_COMMIT | MEM_RESERVE,
+                                                PAGE_EXECUTE_READWRITE);
+        CHECK(stubs != NULL, "pool stress: allocated 129 executable target stubs");
+        if (stubs) {
+            for (size_t i = 0; i < nTargets; ++i) {
+                uint8_t* p = stubs + i * stride;
+                /* 16-byte prologue: mov eax, (uint32_t)i; nop*10; ret */
+                p[0] = 0xB8;
+                uint32_t imm = (uint32_t)i;
+                memcpy(p + 1, &imm, 4);
+                memset(p + 5, 0x90, 10);
+                p[15] = 0xC3;
+                memset(p + 16, 0xCC, 16);
+            }
+            FlushInstructionCache(GetCurrentProcess(), stubs, nTargets * stride);
+            lua_pushinteger(L, (lua_Integer)(uintptr_t)stubs);
+            lua_setglobal(L, "STRESS_BASE");
+            lua_pushinteger(L, (lua_Integer)stride);
+            lua_setglobal(L, "STRESS_STRIDE");
+            lua_pushinteger(L, (lua_Integer)UMF_MAX_LUA_HOOKS);
+            lua_setglobal(L, "STRESS_MAX");
+
+            CHECK(umf_lua_run_string(L,
+                  "STRESS_IDS = {}\n"
+                  "for i = 0, STRESS_MAX - 1 do\n"
+                  "  local addr = STRESS_BASE + i * STRESS_STRIDE\n"
+                  "  STRESS_IDS[i + 1] = umf.hook(addr, function() end, { allow_any = true })\n"
+                  "end\n"
+                  "assert(#STRESS_IDS == STRESS_MAX)\n"),
+                  "pool stress: installed all 128 Lua hooks across dynamic trampoline pool without exhaustion");
+            CHECK(umf_lua_hook_active_count() == UMF_MAX_LUA_HOOKS,
+                  "pool stress: active hook count equals UMF_MAX_LUA_HOOKS (128)");
+            CHECK(umf_lua_run_string(L,
+                  "local ok, err = pcall(umf.hook, STRESS_BASE + STRESS_MAX * STRESS_STRIDE, function() end, { allow_any = true })\n"
+                  "assert(not ok and tostring(err):find('128/128', 1, true))\n"),
+                  "pool stress: 129th hook refuses cleanly with actionable 128/128 message");
+            CHECK(umf_lua_run_string(L,
+                  "for i = 1, STRESS_MAX do\n"
+                  "  assert(umf.unhook(STRESS_IDS[i]) == true)\n"
+                  "end\n"),
+                  "pool stress: umf.unhook released all 128 hooks cleanly");
+            CHECK(umf_lua_hook_active_count() == 0,
+                  "pool stress: active hook count returned to 0 after unhooking all 128");
+            VirtualFree(stubs, 0, MEM_RELEASE);
+        }
+    }
+
     umf_lua_destroy_sandbox(L);
     umf_shutdown();
     CHECK(1, "umf_shutdown after Lua hook tests");

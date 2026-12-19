@@ -405,6 +405,7 @@ static void handle_request(const char* line) {    char id[64];
     } else if (strcmp(method, "traceStart") == 0) {
         char addrs[64];
         char maxs[32];
+        char caps[32];
         if (!json_get_string(line, "address", addrs, sizeof(addrs))) {
             send_error(id, -32602, "missing 'address'");
             return;
@@ -412,9 +413,15 @@ static void handle_request(const char* line) {    char id[64];
         unsigned long long addr = strtoull(addrs, NULL, 16);
         unsigned long max_calls = 0;
         if (json_get_string(line, "maxCalls", maxs, sizeof(maxs))) max_calls = (unsigned)strtoul(maxs, NULL, 10);
+        if (json_get_string(line, "ringCap", caps, sizeof(caps))) {
+            unsigned long ring_cap = strtoul(caps, NULL, 10);
+            if (ring_cap >= UMF_TRACE_RING_MIN && ring_cap <= UMF_TRACE_RING_MAX)
+                umf_trace_set_capacity((uint32_t)ring_cap);
+        }
         bool ok = umf_trace_start((uintptr_t)addr, max_calls);
-        char res[128];
-        snprintf(res, sizeof(res), "{\"ok\":%s,\"address\":\"0x%llX\"}", ok ? "true" : "false", addr);
+        char res[160];
+        snprintf(res, sizeof(res), "{\"ok\":%s,\"address\":\"0x%llX\",\"capacity\":%llu}",
+                 ok ? "true" : "false", addr, (unsigned long long)umf_trace_capacity());
         send_result(id, res);
 
     } else if (strcmp(method, "traceStop") == 0) {
@@ -426,10 +433,11 @@ static void handle_request(const char* line) {    char id[64];
         send_result(id, res);
 
     } else if (strcmp(method, "traceStatus") == 0) {
-        char res[160];
-        snprintf(res, sizeof(res), "{\"active\":%s,\"count\":%llu,\"recorded\":%u,\"capacity\":%llu}",
+        char res[192];
+        snprintf(res, sizeof(res), "{\"active\":%s,\"count\":%llu,\"recorded\":%u,\"capacity\":%llu,\"dropped\":%llu}",
                  umf_trace_active() ? "true" : "false", (unsigned long long)umf_trace_count(),
-                 umf_trace_valid_count(), (unsigned long long)umf_trace_capacity());
+                 umf_trace_valid_count(), (unsigned long long)umf_trace_capacity(),
+                 (unsigned long long)umf_trace_dropped());
         send_result(id, res);
 
     } else if (strcmp(method, "traceJson") == 0) {

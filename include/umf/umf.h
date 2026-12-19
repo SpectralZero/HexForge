@@ -507,7 +507,7 @@ UMF_API bool umf_hook_target_installed(void* target_addr);
  * Each Lua `umf.hook(target, fn)` slot records the arguments and result of its
  * most recent call. These read a snapshot for one slot; the fields are plain
  * integers written by the game thread, so a read never blocks the target. */
-#define UMF_MAX_LUA_HOOKS 32
+#define UMF_MAX_LUA_HOOKS 128
 
 typedef struct {
     int      id;
@@ -571,7 +571,12 @@ UMF_API bool     umf_trace_active(void);
 UMF_API void     umf_trace_reset(void);
 UMF_API uint64_t umf_trace_count(void);
 UMF_API uint32_t umf_trace_valid_count(void);
+#define UMF_TRACE_RING_MIN      4096u
+#define UMF_TRACE_RING_DEFAULT  16384u
+#define UMF_TRACE_RING_MAX      65536u
 UMF_API uint64_t umf_trace_capacity(void);
+UMF_API bool     umf_trace_set_capacity(uint32_t capacity);
+UMF_API uint64_t umf_trace_dropped(void);
 UMF_API bool     umf_trace_read(uint32_t index, UmfTraceHit* out);
 /* reg: 0..3 rcx/rdx/r8/r9, 4..7 xmm0..3 low 64, 8 rax. Returns top entries. */
 UMF_API int      umf_trace_histogram(int reg, uint64_t* values, uint64_t* counts, int max);

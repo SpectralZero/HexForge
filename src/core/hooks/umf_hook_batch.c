@@ -38,6 +38,9 @@ void umf_queue_hook_enable(UmfHookTarget* target) {
         g_batch[g_batch_count].target = target;
         g_batch[g_batch_count].enable = true;
         g_batch_count++;
+    } else {
+        UMF_WARN("hook batch full (%d/%d) - call umf_commit_hooks() before queueing more hooks",
+                 g_batch_count, UMF_MAX_BATCH);
     }
     ReleaseSRWLockExclusive(&g_batch_lock);
 }
@@ -48,6 +51,9 @@ void umf_queue_hook_disable(UmfHookTarget* target) {
         g_batch[g_batch_count].target = target;
         g_batch[g_batch_count].enable = false;
         g_batch_count++;
+    } else {
+        UMF_WARN("hook batch full (%d/%d) - call umf_commit_hooks() before queueing more hooks",
+                 g_batch_count, UMF_MAX_BATCH);
     }
     ReleaseSRWLockExclusive(&g_batch_lock);
 }

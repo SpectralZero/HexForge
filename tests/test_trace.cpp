@@ -249,7 +249,31 @@ void run_trace_tests(void) {
         CHECK(!umf_trace_start(0, 0), "trace refuses a zero target");
         CHECK(umf_trace_start((uintptr_t)call4, 0), "trace starts for double-start test");
         CHECK(!umf_trace_start((uintptr_t)call4, 0), "trace refuses a second concurrent start");
+        CHECK(!umf_trace_set_capacity(8192), "trace refuses ring resize while active");
         CHECK(umf_trace_stop(), "trace stops after double-start refusal");
+    }
+
+    /* ADR-037: configurable trace ring capacity (4096..65536) and drop counter. */
+    {
+        CHECK(!umf_trace_set_capacity(1024), "trace refuses ring capacity below 4096");
+        CHECK(!umf_trace_set_capacity(100000), "trace refuses ring capacity above 65536");
+        CHECK(umf_trace_set_capacity(4096) && umf_trace_capacity() == 4096,
+              "trace accepts 4096 ring capacity while idle");
+        CHECK(umf_trace_start((uintptr_t)call2, 0), "trace starts with 4096 ring capacity");
+        for (int i = 0; i < 5000; ++i) {
+            volatile int r = call2(i, 1);
+            (void)r;
+        }
+        CHECK(umf_trace_stop(), "trace stops after 4096-ring overflow test");
+        CHECK(umf_trace_count() == 5000 && umf_trace_valid_count() == 4096 &&
+              umf_trace_dropped() == 904,
+              "trace reports exact dropped count (5000 - 4096 = 904)");
+        char jbuf[32768];
+        CHECK(umf_trace_write_json(jbuf, sizeof(jbuf)) &&
+              strstr(jbuf, "\"capacity\":4096") != NULL &&
+              strstr(jbuf, "\"dropped\":904") != NULL,
+              "trace JSON includes configured capacity and exact dropped count");
+        CHECK(umf_trace_set_capacity(UMF_TRACE_RING_DEFAULT), "trace restores default 16384 capacity");
     }
 
     umf_shutdown();

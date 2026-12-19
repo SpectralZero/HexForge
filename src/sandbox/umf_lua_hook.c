@@ -83,7 +83,7 @@ static void lh_set_state(LuaHook* h, lua_State* L) {
 /* Per-frame callbacks registered by Lua `umf.on_frame(fn)`. Only the persistent
  * eval sandbox may register one, so a mod state that is later destroyed can
  * never be ticked. Registration and ticking both happen under the exec lock. */
-#define UMF_MAX_FRAME_CALLBACKS 8
+#define UMF_MAX_FRAME_CALLBACKS 32
 typedef struct { bool used; int ref; } LuaFrameCallback;
 static LuaFrameCallback g_frame_cbs[UMF_MAX_FRAME_CALLBACKS];
 static volatile LONG    g_frame_count = 0;
@@ -916,7 +916,8 @@ static int l_umf_hook(lua_State* L) {
         id = g_lua_hook_count++;
     } else {
         ReleaseSRWLockExclusive(&g_lua_lock);
-        return luaL_error(L, "too many Lua hooks");
+        return luaL_error(L, "too many Lua hooks (%d/%d in use) - call umf.unhook(id) to free a slot",
+                          UMF_MAX_LUA_HOOKS, UMF_MAX_LUA_HOOKS);
     }
     LuaHook* h = &g_lua_hooks[id];
     memset(h, 0, sizeof(*h));
@@ -1601,7 +1602,9 @@ static int l_on_frame(lua_State* L) {
     int slot = -1;
     for (int i = 0; i < UMF_MAX_FRAME_CALLBACKS; i++)
         if (!g_frame_cbs[i].used) { slot = i; break; }
-    if (slot < 0) return luaL_error(L, "umf.on_frame: too many frame callbacks");
+    if (slot < 0)
+        return luaL_error(L, "umf.on_frame: all %d frame callback slots are in use - call umf.off_frame(id) to free one",
+                          UMF_MAX_FRAME_CALLBACKS);
     lua_pushvalue(L, 1);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     g_frame_cbs[slot].used = true;

@@ -951,3 +951,44 @@ valid unwind, mapping identity, exact byte state, and session identity.
   heuristics); embedding a second Lua VM directly in the runner (rejected:
   cannot execute in-target hooks/overlay/speedhack); converting the Studio itself
   into a one-file binary (rejected: unnecessary and slows iteration).
+
+---
+
+<a id="adr-037"></a>
+## ADR-037 — Hardware-aware dynamic limits and explicit large-cap confirmation
+
+- **Date:** 2026-12-20
+- **Status:** Accepted
+- **Context:** Fixed low ceilings such as a 2048 MB snapshot cap, 32 Lua hook
+  slots, 8 frame callbacks, and a fixed 16384-entry trace ring silently blocked
+  legitimate reverse-engineering sessions on modern 16–128 GB x64 hosts without
+  providing an actionable way to scale to the machine.
+- **Decision:** Separate arbitrary UX limits from safety invariants:
+  1. **Snapshot cap:** Query host physical memory via Win32
+     `GlobalMemoryStatusEx` (`MEMORYSTATUSEX.ullTotalPhys` / `ullAvailPhys`;
+     Microsoft Learn Win32 `sysinfoapi.h`). Default cap = `min(totalRAM * 0.25,
+     8192 MB)`; Settings slider max = `max(2048 MB, min(totalRAM * 0.50,
+     32768 MB))`. Raising the cap above 2048 MB requires an explicit modal
+     confirmation detailing single-snapshot RAM, 2× diff RAM, and disk usage.
+     Before capture allocates memory, refuse fail-closed if the planned size
+     exceeds 80% of `ullAvailPhys` and recommend Module, Writable, or Range
+     scope.
+  2. **Runtime & trace limits:** Raise `UMF_MAX_LUA_HOOKS` from 32 to 128 and
+     `UMF_MAX_FRAME_CALLBACKS` from 8 to 32 with actionable exhaustion errors;
+     log a warning if `UMF_MAX_BATCH` (64) overflows instead of dropping
+     silently. Make the lock-free trace ring configurable between 4096 and 65536
+     entries (default 16384, static BSS backing, zero hot-path allocation) via
+     Settings / `traceStart` IPC and report `dropped` overflow counts in JSON
+     and the Trace UI.
+  3. **Scanner cap:** Expose the unknown-scan candidate cap in Settings (`0` =
+     Auto RAM-aware, or `1..96M` with RAM usage notice above `4M`).
+  4. **Safety invariants unchanged:** Certified patch admission (ADR-002/025),
+     leaf-only default, Expert acknowledgement gating, thread-stopped writes,
+     and bounded parser budgets remain strictly enforced.
+- **Consequences:** Expert users on large-RAM hosts can capture multi-GB
+  snapshots, register up to 128 simultaneous Lua hooks and 32 frame callbacks,
+  and tune trace/scan budgets in Settings while remaining protected against
+  host OOM. Covered by `tests/test_snapshot.cpp` and `tests/test_trace.cpp`.
+- **Alternatives:** Removing all bounds (rejected: allows accidental host OOM);
+  keeping static 2048 MB / 32-hook ceilings (rejected: blocks real multi-GB
+  targets and multi-hook RE sessions).

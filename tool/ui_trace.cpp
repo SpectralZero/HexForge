@@ -211,8 +211,8 @@ void draw_trace_tab(App& app) {
                 app.traceStatus = "invalid function address";
             } else {
                 char params[256];
-                snprintf(params, sizeof(params), "{\"address\":\"%llX\",\"maxCalls\":\"%d\"}",
-                         (unsigned long long)addr, app.traceMaxCalls);
+                snprintf(params, sizeof(params), "{\"address\":\"%llX\",\"maxCalls\":\"%d\",\"ringCap\":\"%d\"}",
+                         (unsigned long long)addr, app.traceMaxCalls, app.traceRingCap);
                 std::string err;
                 std::string res = app.rt.call("traceStart", params, err);
                 bool ok = !res.empty() && res.find("\"ok\":true") != std::string::npos;
@@ -323,9 +323,11 @@ void draw_trace_tab(App& app) {
     // ── analysis view parsed directly from the runtime JSON ───────────────
     const std::string& j = app.traceJson;
     ImGui::Separator();
-    std::string countStr, minNs, avgNs, maxNs, fnAddr, recordedStr;
+    std::string countStr, minNs, avgNs, maxNs, fnAddr, recordedStr, capStr, dropStr;
     json_find_string_after(j, "count", countStr);
     json_find_string_after(j, "recorded", recordedStr);
+    json_find_string_after(j, "capacity", capStr);
+    json_find_string_after(j, "dropped", dropStr);
     json_find_string_after(j, "function", fnAddr);
     json_find_string_after(j, "minNs", minNs);
     json_find_string_after(j, "avgNs", avgNs);
@@ -333,7 +335,20 @@ void draw_trace_tab(App& app) {
     if (!fnAddr.empty() && fnAddr != "0x0")
         ImGui::Text("Traced function: %s%s", fnAddr.c_str(),
                     app.traceLabel.empty() ? "" : ("  (" + app.traceLabel + ")").c_str());
+    const uint64_t dropped = dropStr.empty() ? 0 : strtoull(dropStr.c_str(), nullptr, 10);
     ImGui::Text("Calls recorded: %s", countStr.c_str());
+    if (!recordedStr.empty() && !capStr.empty()) {
+        ImGui::SameLine();
+        if (dropped > 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "(%s/%s - drops: %llu)",
+                               recordedStr.c_str(), capStr.c_str(), (unsigned long long)dropped);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Ring buffer wrapped; oldest %llu call(s) were overwritten. Raise Trace ring capacity in Settings (up to 65536).",
+                                  (unsigned long long)dropped);
+        } else {
+            ImGui::TextDisabled("(%s/%s)", recordedStr.c_str(), capStr.c_str());
+        }
+    }
     ImGui::SameLine();
     ImGui::TextDisabled("entry-to-entry timing min %s ns / avg %s ns / max %s ns",
                         minNs.empty() ? "0" : minNs.c_str(), avgNs.empty() ? "0" : avgNs.c_str(),

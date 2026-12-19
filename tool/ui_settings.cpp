@@ -56,18 +56,84 @@ void draw_settings_tab(App& app) {
     ImGui::TextDisabled("Writable-only is faster and finds values; untick to also scan read-only/code.");
 
     ImGui::Separator();
-    ImGui::TextUnformatted("Snapshots");
+    ImGui::TextUnformatted("Hardware-Aware Limits");
     {
+        const hx::HostMemoryInfo mem = hx::host_memory_info();
+        const size_t recMb = hx::recommended_snapshot_cap_bytes(mem.totalBytes) / (1024u * 1024u);
+        const int maxCapMb = (int)(hx::max_snapshot_cap_bytes(mem.totalBytes) / (1024u * 1024u));
+        const int minCapMb = (int)(hx::kSnapshotMinCap / (1024u * 1024u));
+        if (mem.ok) {
+            ImGui::TextDisabled("Available memory: %.1f GB \xC2\xB7 Recommended cap: %zu MB",
+                                (double)mem.availBytes / (1024.0 * 1024.0 * 1024.0), recMb);
+        }
         int capMb = (int)app.snapshotCapMb;
-        ImGui::SetNextItemWidth(160);
-        if (ImGui::SliderInt("snapshot size cap (MB)", &capMb,
-                             (int)(hx::kSnapshotMinCap / (1024u * 1024u)),
-                             (int)(hx::kSnapshotMaxCap / (1024u * 1024u)))) {
-            app.snapshotCapMb = (size_t)capMb;
+        if (capMb > maxCapMb) capMb = maxCapMb;
+        if (capMb < minCapMb) capMb = minCapMb;
+        ImGui::SetNextItemWidth(220);
+        if (ImGui::SliderInt("snapshot size cap (MB)", &capMb, minCapMb, maxCapMb)) {
+            if (capMb > 2048 && app.snapshotCapMb <= 2048) {
+                app.snapshotCapPendingMb = capMb;
+                app.snapshotCapConfirmOpen = true;
+            } else {
+                app.snapshotCapMb = (size_t)capMb;
+                save_settings(app);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Use recommended")) {
+            if (recMb > 2048 && app.snapshotCapMb <= 2048) {
+                app.snapshotCapPendingMb = (int)recMb;
+                app.snapshotCapConfirmOpen = true;
+            } else {
+                app.snapshotCapMb = recMb;
+                save_settings(app);
+            }
+        }
+        if (app.snapshotCapConfirmOpen) {
+            ImGui::OpenPopup("Confirm large snapshot cap");
+            app.snapshotCapConfirmOpen = false;
+        }
+        if (ImGui::BeginPopupModal("Confirm large snapshot cap", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            const int n = app.snapshotCapPendingMb;
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Large snapshot cap (%d MB)", n);
+            ImGui::TextWrapped("Capturing %d MB uses %d MB RAM. Two snapshots for a diff = %d MB of RAM. "
+                               "Disk: %d MB per snapshot in %%LOCALAPPDATA%%. Continue?",
+                               n, n, n * 2, n);
+            ImGui::Separator();
+            if (ImGui::Button("Continue", ImVec2(120, 0))) {
+                app.snapshotCapMb = (size_t)n;
+                save_settings(app);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        ImGui::TextDisabled("Whole-process snapshots above this size or >80%% of available RAM are refused.\n"
+                            "Snapshots are stored under %%LOCALAPPDATA%%\\HexForge\\snapshots.");
+
+        ImGui::SetNextItemWidth(220);
+        if (ImGui::SliderInt("trace ring capacity", &app.traceRingCap, 4096, 65536)) {
+            app.traceRingCap = (app.traceRingCap / 1024) * 1024;
+            if (app.traceRingCap < 4096) app.traceRingCap = 4096;
+            if (app.traceRingCap > 65536) app.traceRingCap = 65536;
             save_settings(app);
         }
-        ImGui::TextDisabled("Whole-process snapshots above this size are refused with a clear message.\n"
-                            "Snapshots are stored under %%LOCALAPPDATA%%\\HexForge\\snapshots.");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Number of recent call hits retained in the runtime lock-free trace ring (4096-65536).");
+
+        ImGui::SetNextItemWidth(220);
+        const char* scanCapFmt = app.scanCapMillions == 0 ? "Auto (RAM-aware)" : "%d M candidates";
+        if (ImGui::SliderInt("scan candidate cap", &app.scanCapMillions, 0, 96, scanCapFmt)) {
+            save_settings(app);
+        }
+        if (app.scanCapMillions > 4) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "(~%d MB RAM per unknown scan)",
+                               app.scanCapMillions * 16);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Maximum candidates stored by an unknown first scan (0 = Auto sized to 25%% of free RAM).");
     }
 
     ImGui::Separator();
