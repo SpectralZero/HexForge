@@ -30,24 +30,26 @@ writes happen while the target is thread-stopped, and every byte can be undone e
 |---|---|
 | **Scanner** | Typed value scans (i8–i64, float, double) with AVX2 fast paths, unknown-value scans, AOB and text scoping. |
 | **Find Writes** | Hardware breakpoints catch the exact instruction that reads/writes an address, with full register context, a four-word stack snapshot, and `[reg+offset]` inspection in Hex/Struct (opt-in; see [Known limitations](#known-limitations)). |
-| **Disassembly** | Zydis decode, jump/call following, module+RVA navigation, persistent annotations. |
-| **Auto Asm** | Auto-assembler scripts (`alloc`, labels, `registerSymbol`) assembled into a cave, with `Check`/`Enable`/`Disable` and exact undo. An explicit Expert path admits decoded multi-instruction bodies. |
-| **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites. |
-| **Lua engine** | Injected async sandbox: `read/write`, `aob`, `nop`/`restore`, pointer chains, typed cancellable `scan`, `hook`, per-frame `on_frame`, and an experimental monotonic speedhack. |
-| **Trainer** | Value, AOB-NOP, pointer-chain, raw-detour, and Kind 5 Lua cheats with optional `#VERSION` health validation and in-game overlay toggles; exports a standalone one-file `.exe` with static dependencies and an embedded runtime. |
-| **Snapshots** | Read-only full-process or scoped memory snapshots with chunked semantic diff, struct-layout labelling, and bounded `HXSNAP01` persistence. |
+| **Disassembly** | Zydis decode, jump/call following (`< Back` / `Fwd >`), module+RVA navigation, persistent annotations, `.asm`/`.map` export, and static rel32 caller discovery. |
+| **Auto Asm** | Syntax-highlighted x64 auto-assembler (`alloc`, labels, `registerSymbol`) with live byte preview, autocomplete, hover ISA docs, reference/template panel, `Check`/`Enable`/`Disable`, and exact undo. An explicit Expert path admits decoded multi-instruction bodies. |
+| **Hook engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with a register- and flag-preserving detour stub, safe at mid-function sites (up to 128 simultaneous Lua hooks). |
+| **Lua engine** | Shared syntax-highlighted Lua IDE, `umf.*` API browser, RE cookbook, snippet library, persisted REPL history, and injected async sandbox (`read/write`, `aob`, `nop`/`restore`, pointer chains, typed cancellable `scan`, `hook`, `on_frame`, and experimental speedhack). |
+| **Trainer** | Value, AOB-NOP, pointer-chain, raw-detour, and Kind 5 Lua cheats with multi-select, display sort, search/`[Category]` grouping, `Ctrl+Z` undo, hotkey map, `#VERSION` health validation, Export Preparation modal, and one-file standalone `.exe` export with static dependencies and an embedded runtime. |
+| **Snapshots** | Read-only full-process or scoped memory snapshots (hardware-aware RAM cap) with chunked semantic diff (`Auto`/`Hex`/`Int`/`Float`), `.txt`/`.json` diff export, struct-layout labelling, and bounded `HXSNAP01` persistence. |
 | **Cheat Health** | Optional `#VERSION` metadata (module build stamp, image hash, masked AOB, live bytes) with read-only Healthy/Changed/Broken validation and near-match AOB suggestions in both Studio and exported trainers. |
-| **Clustering** | Read-only weighted field matching from a seed object (`Cluster [rcx]` in Find Writes or Struct tab), capped at 200 matches, with explicit bulk actions. |
-| **Call Tracer** | Observation-only detour hook tracer with a lock-free 16,384-hit ring, per-register/return histograms, bucketed correlation (`r^2`), timing stats, and JSON export. |
+| **Clustering** | Read-only weighted field matching from a seed object (`Cluster [rcx]` in Find Writes or Struct tab), capped at 200 matches, with per-field weights, offset picker, and explicit bulk actions. |
+| **Call Tracer** | Observation-only detour hook tracer with a configurable lock-free ring (`4096..65536`), per-register/return histograms, bucketed correlation (`r^2`), entry-to-entry timing stats, and JSON export. |
 | **Structs** | Struct-dissector view with RTTI naming and C++ codegen (`offsetof`/`sizeof` assertions). |
 | **Overlay** | DirectX 11 in-game overlay that mirrors the trainer list and hotkeys. |
-| **Appearance** | Five curated dark themes (Dracula default) with a fixed brand violet, switchable live and persisted to `hexforge.ini`; Inter for UI and JetBrains Mono for code, hex and script surfaces. Exported trainers embed the selected theme. |
+| **Appearance** | Nine curated dark RE-tool themes (Dracula default, plus Catppuccin Mocha, One Dark Pro, Obsidian, Midnight Disasm, Phosphor Dark, Cobalt Navy, Nord, Monokai Pro) with a fixed brand violet `#7D5CFF`, per-theme code-editor syntax tokens, live switching, and `hexforge.ini` persistence; Inter for UI and JetBrains Mono for code, hex and script surfaces. Exported trainers embed the selected theme. |
 
 ## Appearance
 
-Settings offers five professional palettes — Dracula (default), Catppuccin Mocha,
-One Dark Pro, Tokyo Night and Gruvbox Dark. The brand violet `#7D5CFF` stays fixed
-in every theme; only the backgrounds, surfaces, text and semantic colours change.
+Settings offers nine dark reverse-engineering palettes — Dracula (default),
+Catppuccin Mocha, One Dark Pro, Obsidian, Midnight Disasm, Phosphor Dark,
+Cobalt Navy, Nord and Monokai Pro. The brand violet `#7D5CFF` stays fixed
+in every theme; backgrounds, surfaces, text, semantic colours and code-editor
+syntax tokens adapt per theme.
 The choice persists in `hexforge.ini` and is written into every exported trainer
 as a `#THEME=<slug>` block, so the standalone `.exe` opens with the same palette.
 An older trainer with no `#THEME` block falls back to Dracula.
