@@ -64,21 +64,20 @@ the runner's About section include expandable OFL licence text.
 
 ## Screenshots
 
-### Memory Scanner
-![HexForge Memory Scanner Interface](docs/images/scanner.png)
+(docs/images/1.png)
+(docs/images/2.png)
+(docs/images/3.png)
+(docs/images/4.png)
+(docs/images/5.png)
+(docs/images/6.png)
+(docs/images/7.png)
 
-### Trainer & Cheat Table
-![HexForge Trainer Interface](docs/images/trainer.png)
-
-### In-Game Overlay
 ![HexForge DX11 In-Game Overlay](docs/images/overlay.png)
 
-### Lua Engine
-![HexForge Lua REPL and Hook Inspector](docs/images/lua1.png)
-![HexForge Lua Scripting](docs/images/lua2.png)
 
 
-## Architecture
+
+
 
 HexForge is two programs over one core:
 
