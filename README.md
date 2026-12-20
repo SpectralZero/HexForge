@@ -64,20 +64,23 @@ the runner's About section include expandable OFL licence text.
 
 ## Screenshots
 
-(docs/images/1.png)
-(docs/images/2.png)
-(docs/images/3.png)
-(docs/images/4.png)
-(docs/images/5.png)
-(docs/images/6.png)
-(docs/images/7.png)
+![HexForge Screenshot 1](docs/images/1.png)
+
+![HexForge Screenshot 2](docs/images/2.png)
+
+![HexForge Screenshot 3](docs/images/3.png)
+
+![HexForge Screenshot 4](docs/images/4.png)
+
+![HexForge Screenshot 5](docs/images/5.png)
+
+![HexForge Screenshot 6](docs/images/6.png)
+
+![HexForge Screenshot 7](docs/images/7.png)
 
 ![HexForge DX11 In-Game Overlay](docs/images/overlay.png)
 
-
-
-
-
+## Architecture
 
 HexForge is two programs over one core:
 
