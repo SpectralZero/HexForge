@@ -65,8 +65,13 @@ void draw_targets(App& app) {
         } else if (life != hx::TargetLife::Exited &&
                    ((life == hx::TargetLife::Running && app.target.pid() == app.selectedPid) || ownedCode ||
                     app.watch.pending() || app.target.debugger_status().pending())) {
-            app.addlog(app.target.pid() == app.selectedPid ? "already attached to this process" :
-                       "disable active code patches and stop Find Writes before switching processes");
+            if (app.target.pid() == app.selectedPid) {
+                app.addlog("already attached to this process");
+                app.toast("already attached - no reattach needed");
+            } else {
+                app.addlog("disable active code patches and stop Find Writes before switching processes");
+                app.toast("disable active patches / Find Writes first");
+            }
         } else if (app.ptrRevalidating.load() || app.ptrScanning.load() || app.aaRunning.load()) {
             app.addlog("switch refused: a worker is still running a scan or script - cancel it first");
         } else if (app.target.attach_custom(hx::TargetOps::win32(), app.selectedPid, err)) {
@@ -100,7 +105,10 @@ void draw_targets(App& app) {
         std::string err;
         std::string loadedRuntime;
         const uint32_t pid = app.selectedPid;
-        if (hx::runtime_pipe_available(pid)) {
+        if (app.rt.connected() && app.target.pid() == pid) {
+            app.addlog("runtime already connected to pid " + std::to_string(pid) + " (no inject needed)");
+            app.toast("runtime already connected - inject not needed");
+        } else if (hx::runtime_pipe_available(pid)) {
             if (app.rt.connect(pid, err)) {
                 app.addlog("runtime already active in pid " + std::to_string(pid) +
                            " - connected to existing pipe (no second inject)");
@@ -585,7 +593,7 @@ void draw_hex_tab(App& app) {
                 app.toast("all PE patches undone");
             }
             ImGui::SameLine();
-            auto run_save_patched_pe = [&]() {
+            if (ImGui::SmallButton("Save Patched Copy As...")) {
                 std::wstring stem = app.staticPe->name;
                 size_t dot = stem.find_last_of(L'.');
                 std::wstring defName = dot != std::wstring::npos
@@ -597,51 +605,28 @@ void draw_hex_tab(App& app) {
                     bool signedWarn = false;
                     std::string serr;
                     if (hx::save_patched_pe_copy(*app.staticPe, widen(dest), &oldSum, &newSum, &signedWarn, &serr)) {
-                        char msg[320];
-                        snprintf(msg, sizeof(msg), "saved patched PE copy: %s (CheckSum 0x%08X -> 0x%08X)%s",
+                        char msg[448];
+                        snprintf(msg, sizeof(msg),
+                                 "saved patched PE copy %s (CheckSum 0x%08X -> 0x%08X)%s",
                                  dest.c_str(), oldSum, newSum,
-                                 signedWarn ? " [WARNING: Authenticode signature invalidated]" : "");
+                                 signedWarn ? " - note: source was Authenticode-signed; patched copy signature is invalid" : "");
                         app.addlog(msg);
-                        app.toast(signedWarn ? "saved patched PE (Authenticode invalidated)" : "saved patched PE copy");
+                        app.toast(signedWarn
+                                      ? "saved patched copy - the source is Authenticode-signed - signature invalidated"
+                                      : "saved patched PE copy");
                     } else {
                         app.addlog("save patched PE refused: " + serr);
                         app.toast(serr);
                     }
                 }
-            };
-            if (ImGui::SmallButton("Save Patched Copy As...")) {
-                if (app.staticPe->hasAuthenticode) {
-                    ImGui::OpenPopup("Authenticode Signature Warning##pe_auth_warn");
-                } else {
-                    run_save_patched_pe();
-                }
             }
             if (noStaged) ImGui::EndDisabled();
-            if (ImGui::BeginPopupModal("Authenticode Signature Warning##pe_auth_warn", nullptr,
-                                       ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Digital signature will be invalidated");
-                ImGui::Separator();
-                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 420.0f);
-                ImGui::TextUnformatted("This file is digitally signed (Authenticode / Windows catalog). "
-                                       "Saving a patched copy will invalidate its digital signature.");
-                ImGui::Spacing();
-                ImGui::TextDisabled("The original file on disk is never modified; only the new copy will be written.");
-                ImGui::PopTextWrapPos();
-                ImGui::Spacing();
-                ImGui::Separator();
-                if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::SameLine();
-                if (ui_primary_button("Save Patched Copy", ImVec2(160, 0))) {
-                    ImGui::CloseCurrentPopup();
-                    run_save_patched_pe();
-                }
-                ImGui::EndPopup();
-            }
             if (app.staticPe->hasAuthenticode) {
-                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
-                                   "Warning: binary carries an Authenticode signature - patching invalidates it.");
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "[signed]");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Source binary is Authenticode-signed (embedded or Windows catalog).\n"
+                                      "Saving a patched copy proceeds directly and invalidates the copy's signature.");
             }
         }
         // Inline search in current hex buffer (hex bytes or ASCII).
