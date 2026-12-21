@@ -174,16 +174,16 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
     roundtrip.cheats[0].script = "valid";
 
     // The exported palette travels in the document; an older document without
-    // #THEME (or with an unknown/removed slug) falls back to Dracula.
-    roundtrip.theme = hx::ThemeId::Obsidian;
+    // #THEME (or with an unknown/removed slug) falls back to Obsidian.
+    roundtrip.theme = hx::ThemeId::Dracula;
     text = hx::serialize_trainer(roundtrip);
-    check(!text.empty() && text.find("#THEME=obsidian\n") != std::string::npos &&
-          hx::parse_trainer(text, parsed) && parsed.theme == hx::ThemeId::Obsidian,
+    check(!text.empty() && text.find("#THEME=dracula\n") != std::string::npos &&
+          hx::parse_trainer(text, parsed) && parsed.theme == hx::ThemeId::Dracula,
           "data: the selected theme is embedded in the trainer document and reloads");
     {
         const hx::ThemeId allThemes[] = {
-            hx::ThemeId::Dracula, hx::ThemeId::CatppuccinMocha, hx::ThemeId::OneDarkPro,
-            hx::ThemeId::Obsidian, hx::ThemeId::MidnightDisasm, hx::ThemeId::PhosphorDark,
+            hx::ThemeId::Obsidian, hx::ThemeId::Dracula, hx::ThemeId::CatppuccinMocha,
+            hx::ThemeId::OneDarkPro, hx::ThemeId::MidnightDisasm, hx::ThemeId::PhosphorDark,
             hx::ThemeId::CobaltNavy, hx::ThemeId::Nord, hx::ThemeId::MonokaiPro,
         };
         bool allRoundTrip = true;
@@ -193,13 +193,13 @@ void test_trainer(hx::Target& target, const std::wstring& directory,
         check(allRoundTrip, "data: every curated RE theme slug round-trips cleanly");
 
         hx::TrainerDoc legacy;
-        check(hx::parse_trainer("HEXFORGE1\n", legacy) && legacy.theme == hx::ThemeId::Dracula,
-              "data: a trainer without #THEME defaults to Dracula");
-        check(hx::parse_trainer("HEXFORGE1\n#THEME=unknown\n", legacy) && legacy.theme == hx::ThemeId::Dracula,
-              "data: an unknown theme slug falls back to Dracula");
-        check(hx::parse_trainer("HEXFORGE1\n#THEME=gruvbox-dark\n", legacy) && legacy.theme == hx::ThemeId::Dracula &&
-              hx::parse_trainer("HEXFORGE1\n#THEME=tokyo-night\n", legacy) && legacy.theme == hx::ThemeId::Dracula,
-              "data: removed theme slugs fall back safely to Dracula");
+        check(hx::parse_trainer("HEXFORGE1\n", legacy) && legacy.theme == hx::ThemeId::Obsidian,
+              "data: a trainer without #THEME defaults to Obsidian");
+        check(hx::parse_trainer("HEXFORGE1\n#THEME=unknown\n", legacy) && legacy.theme == hx::ThemeId::Obsidian,
+              "data: an unknown theme slug falls back to Obsidian");
+        check(hx::parse_trainer("HEXFORGE1\n#THEME=gruvbox-dark\n", legacy) && legacy.theme == hx::ThemeId::Obsidian &&
+              hx::parse_trainer("HEXFORGE1\n#THEME=tokyo-night\n", legacy) && legacy.theme == hx::ThemeId::Obsidian,
+              "data: removed theme slugs fall back safely to Obsidian");
     }
 
     // Kind 4 (raw detour): code + location pattern + acknowledgement + module

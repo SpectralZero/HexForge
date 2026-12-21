@@ -254,7 +254,7 @@ static void export_trainer(App& app, const std::wstring* chosen = nullptr) {
             return;
         }
         d.cheats = std::move(filtered);
-        if (!app.trainerExportEmbedTheme) d.theme = hx::ThemeId::Dracula;
+        if (!app.trainerExportEmbedTheme) d.theme = hx::ThemeId::Obsidian;
         if (!app.trainerExportEmbedLayout || !hx::validate_layout(d.layout, d.cheats.size()).ok)
             d.layout = hx::default_layout(d.cheats.size());
     }
@@ -316,7 +316,7 @@ static void export_trainer(App& app, const std::wstring* chosen = nullptr) {
     trainer_feedback(app, app.exportStatus, false);
 }
 
-// ── Trainer Wizard: a guided front-end over the scanner ──────────────────────
+// ── Trainer tab ─────────────────────────────────────────────────────────────
 
 
 // Import value cheats from an external .CT table. Fixed-address entries become
@@ -580,6 +580,7 @@ static void draw_ct_tree(App& app) {
 
 void draw_trainer_tab(App& app) {
     bool attached = app.target.attached();
+    ui_section_header("Trainer Authoring & Export", "Value, pointer-chain, AOB NOP, code-cave, and Lua entries");
     ImGui::SetNextItemWidth(170);
     ImGui::InputText("title", app.trainerTitle, sizeof(app.trainerTitle));
     ImGui::SameLine();
@@ -753,12 +754,12 @@ void draw_trainer_tab(App& app) {
         ImGui::Checkbox("Embed window layout", &app.trainerExportEmbedLayout);
         ImGui::Checkbox("Embed health #VERSION records", &app.trainerExportEmbedVersion);
         ImGui::Separator();
-        if (ImGui::Button("Export now", ImVec2(120, 0))) {
+        if (ImGui::Button("Cancel", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ui_primary_button("Export now", ImVec2(120, 0))) {
             export_trainer(app, app.trainerExportChosenPath.empty() ? nullptr : &app.trainerExportChosenPath);
             ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 
@@ -789,14 +790,14 @@ void draw_trainer_tab(App& app) {
         ImGui::TextWrapped("This document was authored in %s. Switch Studio's active theme to match?",
                            hx::theme_of(app.trainerLoadedTheme).name);
         ImGui::Separator();
-        if (ImGui::Button("Switch theme", ImVec2(120, 0))) {
+        if (ImGui::Button("Keep current", ImVec2(120, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ui_primary_button("Switch theme", ImVec2(120, 0))) {
             app.theme = app.trainerLoadedTheme;
             hx::apply_theme(app.theme);
             save_settings(app);
             ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Keep current", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::SameLine();

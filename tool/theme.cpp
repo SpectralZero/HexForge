@@ -6,7 +6,7 @@
 namespace hx {
 namespace {
 
-ThemeId g_activeTheme = ThemeId::Dracula;
+ThemeId g_activeTheme = ThemeId::Obsidian;
 
 ImVec4 rgb(int r, int g, int b, float a = 1.0f) {
     return ImVec4((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, a);
@@ -26,8 +26,19 @@ ImVec4 lighten(ImVec4 c, float amount) {
 
 const Theme kThemes[] = {
     {
+        "Obsidian", "obsidian",
+        "Default near-black (#0A0E14) high-contrast RE canvas with steel-white hex and electric cyan accents.",
+        rgb(10, 14, 20), rgb(7, 11, 18), rgb(18, 26, 38),
+        rgb(27, 39, 56), rgb(36, 52, 74), rgb(29, 43, 61),
+        rgb(225, 235, 248), rgb(110, 128, 152),
+        rgb(52, 211, 153), rgb(251, 191, 36), rgb(248, 113, 113), rgb(56, 189, 248),
+        rgb(29, 48, 74),
+        rgb(102, 120, 144), rgb(167, 139, 250), rgb(34, 211, 238),
+        rgb(251, 191, 36), rgb(52, 211, 153), rgb(96, 165, 250),
+    },
+    {
         "Dracula", "dracula",
-        "Default dark violet-slate with high-contrast neon syntax; pairs with brand violet.",
+        "Dark violet-slate with high-contrast neon syntax; pairs with brand violet.",
         rgb(40, 42, 54), rgb(33, 34, 44), rgb(68, 71, 90),
         rgb(78, 81, 104), rgb(88, 92, 120), rgb(68, 71, 90),
         rgb(248, 248, 242), rgb(98, 114, 164),
@@ -57,17 +68,6 @@ const Theme kThemes[] = {
         rgb(62, 68, 81),
         rgb(104, 112, 128), rgb(198, 120, 221), rgb(86, 182, 194),
         rgb(209, 154, 102), rgb(152, 195, 121), rgb(97, 175, 239),
-    },
-    {
-        "Obsidian", "obsidian",
-        "Near-black (#0A0E14) high-contrast RE canvas with steel-white hex and electric cyan accents.",
-        rgb(10, 14, 20), rgb(7, 11, 18), rgb(18, 26, 38),
-        rgb(27, 39, 56), rgb(36, 52, 74), rgb(29, 43, 61),
-        rgb(225, 235, 248), rgb(110, 128, 152),
-        rgb(52, 211, 153), rgb(251, 191, 36), rgb(248, 113, 113), rgb(56, 189, 248),
-        rgb(29, 48, 74),
-        rgb(102, 120, 144), rgb(167, 139, 250), rgb(34, 211, 238),
-        rgb(251, 191, 36), rgb(52, 211, 153), rgb(96, 165, 250),
     },
     {
         "Midnight Disasm", "midnight-disasm",
@@ -170,10 +170,12 @@ void apply_theme(ThemeId id) {
     c[ImGuiCol_CheckMark] = accent;
     c[ImGuiCol_SliderGrab] = accent;
     c[ImGuiCol_SliderGrabActive] = lighten(accent, 0.2f);
-    c[ImGuiCol_Button] = with_alpha(accent, 0.9f);
-    c[ImGuiCol_ButtonHovered] = lighten(accent, 0.18f);
-    c[ImGuiCol_ButtonActive] = accent;
-    c[ImGuiCol_Header] = t.surface;
+    // Calm surface buttons by default; brand violet is reserved for primary actions
+    // (ui_primary_button) and active indicators so the canvas stays uncluttered.
+    c[ImGuiCol_Button] = t.surface;
+    c[ImGuiCol_ButtonHovered] = t.surfaceHover;
+    c[ImGuiCol_ButtonActive] = t.surfaceActive;
+    c[ImGuiCol_Header] = with_alpha(t.surface, 0.85f);
     c[ImGuiCol_HeaderHovered] = t.surfaceHover;
     c[ImGuiCol_HeaderActive] = t.surfaceActive;
     c[ImGuiCol_Separator] = t.border;
@@ -184,7 +186,7 @@ void apply_theme(ThemeId id) {
     c[ImGuiCol_ResizeGripActive] = accent;
     c[ImGuiCol_Tab] = t.bgAlt;
     c[ImGuiCol_TabHovered] = t.surfaceHover;
-    c[ImGuiCol_TabSelected] = with_alpha(accent, 0.85f);
+    c[ImGuiCol_TabSelected] = t.surfaceActive;
     c[ImGuiCol_TabSelectedOverline] = accent;
     c[ImGuiCol_TabDimmed] = t.bgAlt;
     c[ImGuiCol_TabDimmedSelected] = t.surface;
@@ -197,7 +199,7 @@ void apply_theme(ThemeId id) {
     c[ImGuiCol_TableBorderStrong] = t.border;
     c[ImGuiCol_TableBorderLight] = with_alpha(t.border, 0.6f);
     c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TableRowBgAlt] = with_alpha(t.surface, 0.22f);
+    c[ImGuiCol_TableRowBgAlt] = with_alpha(t.surface, 0.28f);
     c[ImGuiCol_TextSelectedBg] = with_alpha(t.selection, 0.9f);
     c[ImGuiCol_DragDropTarget] = accent;
     c[ImGuiCol_NavCursor] = accent;

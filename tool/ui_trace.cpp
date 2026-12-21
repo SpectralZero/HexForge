@@ -169,7 +169,7 @@ void draw_bar_row(const char* label, uint64_t value, uint64_t count, double frac
 
 void draw_trace_tab(App& app) {
     bool connected = app.rt.connected();
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Function call tracer");
+    ui_section_header("Function Call Tracer", "Observation-only C-speed detour with histograms, timing, and Trace Diff");
     ImGui::TextDisabled("Per-register argument histograms, return correlation and timing at C speed. "
                         "Observation-only: arguments are never modified and the original is never skipped.");
 
@@ -183,7 +183,7 @@ void draw_trace_tab(App& app) {
     ImGui::SameLine();
     if (!connected) ImGui::BeginDisabled();
     if (!app.traceRunning) {
-        if (ImGui::Button("Start trace")) {
+        if (ui_primary_button("Start trace")) {
             // Resolve "module+offset" against the attached modules or a hex address.
             uint64_t addr = 0;
             std::string label = app.traceAddr;

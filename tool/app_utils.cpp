@@ -419,13 +419,81 @@ void save_settings(App& app) {
 
 void StyleHexforge(hx::ThemeId theme) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 8;
-    s.FrameRounding = 6;
-    s.GrabRounding = 6;
-    s.TabRounding = 6;
-    s.ChildRounding = 8;
-    s.WindowPadding = ImVec2(12, 12);
-    s.FramePadding = ImVec2(8, 5);
-    s.ItemSpacing = ImVec2(8, 7);
+    s.WindowRounding = 8.0f;
+    s.FrameRounding = 5.0f;
+    s.GrabRounding = 4.0f;
+    s.TabRounding = 5.0f;
+    s.ChildRounding = 6.0f;
+    s.PopupRounding = 7.0f;
+    s.FrameBorderSize = 1.0f;
+    s.ChildBorderSize = 1.0f;
+    s.PopupBorderSize = 1.0f;
+    s.WindowPadding = ImVec2(14.0f, 12.0f);
+    s.FramePadding = ImVec2(10.0f, 5.0f);
+    s.ItemSpacing = ImVec2(8.0f, 6.0f);
+    s.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+    s.CellPadding = ImVec2(8.0f, 5.0f);
+    s.ScrollbarSize = 12.0f;
     hx::apply_theme(theme);
+}
+
+void ui_section_header(const char* title, const char* subtitle) {
+    ImGui::Spacing();
+    const hx::Theme& t = hx::active_theme();
+    ImGui::TextColored(t.text, "%s", title ? title : "");
+    if (subtitle && subtitle[0]) {
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::TextDisabled("%s", subtitle);
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x;
+    const ImVec4 ac = hx::brand_accent();
+    dl->AddLine(ImVec2(p.x, p.y), ImVec2(p.x + 28.0f, p.y),
+                ImGui::GetColorU32(ImVec4(ac.x, ac.y, ac.z, 0.85f)), 2.0f);
+    dl->AddLine(ImVec2(p.x + 30.0f, p.y), ImVec2(p.x + (w > 30.0f ? w : 30.0f), p.y),
+                ImGui::GetColorU32(t.border), 1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 5.0f));
+}
+
+bool ui_primary_button(const char* label, const ImVec2& size) {
+    const ImVec4 ac = hx::brand_accent();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ac.x, ac.y, ac.z, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(
+        ac.x + (1.0f - ac.x) * 0.16f, ac.y + (1.0f - ac.y) * 0.16f, ac.z + (1.0f - ac.z) * 0.16f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ac);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.98f, 1.0f, 1.0f));
+    const bool clicked = ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+    return clicked;
+}
+
+bool ui_danger_button(const char* label, const ImVec2& size) {
+    const hx::Theme& t = hx::active_theme();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(t.error.x * 0.45f, t.error.y * 0.28f, t.error.z * 0.28f, 0.90f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(t.error.x * 0.72f, t.error.y * 0.36f, t.error.z * 0.36f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, t.error);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.94f, 0.94f, 1.0f));
+    const bool clicked = ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+    return clicked;
+}
+
+void ui_empty_state(const char* headline, const char* hint) {
+    const hx::Theme& t = hx::active_theme();
+    ImGui::Dummy(ImVec2(0.0f, 14.0f));
+    ImGui::Indent(12.0f);
+    ImGui::TextColored(t.text, "%s", headline ? headline : "");
+    if (hint && hint[0]) {
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 560.0f);
+        ImGui::TextDisabled("%s", hint);
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::Unindent(12.0f);
+}
+
+void ui_disabled_tooltip(const char* reason) {
+    if (reason && reason[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", reason);
 }

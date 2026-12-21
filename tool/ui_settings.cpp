@@ -19,8 +19,7 @@ void draw_settings_tab(App& app) {
     ImGui::TextDisabled("Config file: %s", w2u(exe_dir() + L"hexforge.ini").c_str());
     ImGui::Separator();
 
-    ImGui::TextUnformatted("Appearance");
-    ImGui::TextDisabled("Theme");
+    ui_section_header("Appearance", "Nine curated dark RE-tool palettes (Obsidian default)");
     const float cardW = 172.0f, cardH = 62.0f;
     for (int i = 0; i < hx::theme_count(); ++i) {
         const hx::Theme& t = hx::theme_at(i);
@@ -65,8 +64,7 @@ void draw_settings_tab(App& app) {
     if (ImGui::Checkbox("Default scans to writable memory only", &app.writableOnly)) save_settings(app);
     ImGui::TextDisabled("Writable-only is faster and finds values; untick to also scan read-only/code.");
 
-    ImGui::Separator();
-    ImGui::TextUnformatted("Hardware-Aware Limits");
+    ui_section_header("Hardware-Aware Limits", "Scaled to host RAM at startup");
     {
         const hx::HostMemoryInfo mem = hx::host_memory_info();
         const size_t recMb = hx::recommended_snapshot_cap_bytes(mem.totalBytes) / (1024u * 1024u);
@@ -111,13 +109,14 @@ void draw_settings_tab(App& app) {
                                "under ~40 MB. Continue?",
                                n, n);
             ImGui::Separator();
-            if (ImGui::Button("Continue", ImVec2(120, 0))) {
+            if (ImGui::Button("Cancel", ImVec2(120, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                ImGui::CloseCurrentPopup();
+            ImGui::SameLine();
+            if (ui_primary_button("Continue", ImVec2(120, 0))) {
                 app.snapshotCapMb = (size_t)n;
                 save_settings(app);
                 ImGui::CloseCurrentPopup();
             }
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
         ImGui::TextDisabled("Whole-process snapshots above this size or >80%% of available RAM are refused.\n"
@@ -220,8 +219,7 @@ void draw_settings_tab(App& app) {
     ImGui::TextColored(hx::is_elevated() ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1, 0.71f, 0.33f, 1),
                        hx::is_elevated() ? "Running elevated (full access)" : "Not elevated - some targets need admin");
 
-    ImGui::Separator();
-    ImGui::TextUnformatted("About");
+    ui_section_header("About");
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s v%s", hx::kBrandName, hx::kVersion);
     ImGui::TextDisabled("For any Windows process you own or are authorized to analyze.");
     ImGui::TextDisabled("Native memory scanner, Zydis auto-assembler + trampoline hooks, hardware Find Writes,");

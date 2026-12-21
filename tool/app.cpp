@@ -1061,7 +1061,7 @@ static std::string make_signature_from_rip(App& app, uintptr_t rip, int* writerL
 
 static void drawFindWrites(App& app) {
     bool attached = app.target.attached();
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Find what writes/reads an address");
+    ui_section_header("Find Writes / Reads", "Hardware-breakpoint debugger with full register & stack context");
     ImGui::TextWrapped("Arms a CPU hardware breakpoint and records the exact instructions that touch this address. "
                        "This is how you discover shared code (e.g. the ammo-decrement that hits every weapon). "
                        "The tool becomes the target's debugger while running; click Stop to detach cleanly.");
@@ -1664,7 +1664,6 @@ static void drawUI(App& app) {
                 ImGui::EndTabItem();
             }
         };
-        page("Wizard", 0, draw_wizard_tab);
         page("Scanner", 0, draw_scanner_tab);
         {
             ImGuiTabItemFlags trFlags = app.gotoTrainer ? ImGuiTabItemFlags_SetSelected : tabFlags("Trainer");
@@ -2468,14 +2467,13 @@ static int run_selftest() {
         ui.scanCancel = true;
         ui.scanProgress = 0.375f;
         ui.hasScanned = true;
-        ui.wizStep = 1;
         ui.scanThread = std::thread([] {});
         const auto worker = ui.scanThread.get_id();
         auto unchanged_scan = [&] {
             return !ui.scanning.load() && ui.scanThread.joinable() && ui.scanThread.get_id() == worker &&
                    ui.scanType == 4 && ui.scanCompare == 3 && std::string(ui.scanValue) == "19" &&
                    ui.scanStatus == "kept scan status" && ui.scanPage == 7 && ui.scanCancel.load() &&
-                   ui.scanProgress.load() == 0.375f && ui.hasScanned && ui.wizStep == 1 &&
+                   ui.scanProgress.load() == 0.375f && ui.hasScanned &&
                    ui.target.scan_type() == hx::ScanType::I64 && ui.target.result_count() == 0;
         };
         for (const char* input : {"", "12junk", "1.5", "9007199254740993.0", "9223372036854775808",
@@ -2483,11 +2481,11 @@ static int run_selftest() {
             bool started = start_first_scan(ui, false, 3, input);
             if (started && ui.scanThread.joinable()) ui.scanThread.join();
             check(!started && unchanged_scan(),
-                  "Scanner/wizard invalid First Scan input leaves type, text, worker, page and cancel state unchanged");
+                  "Scanner invalid First Scan input leaves type, text, worker, page and cancel state unchanged");
             started = start_next_scan(ui, 0, input);
             if (started && ui.scanThread.joinable()) ui.scanThread.join();
             check(!started && unchanged_scan(),
-                  "Scanner/wizard invalid Exact Next Scan uses recorded int64 type, not the changed float selector");
+                  "Scanner invalid Exact Next Scan uses recorded int64 type, not the changed float selector");
         }
         const std::string oversized = std::string(80, '0') + "1";
         bool first = start_first_scan(ui, false, 3, oversized.c_str());

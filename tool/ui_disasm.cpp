@@ -21,6 +21,7 @@ void draw_disasm_tab(App& app) {
         app.xrefAutoLoad = false;
         xref_load(app);
     }
+    ui_section_header("Disassembler", "Zydis x64/x86 linear view, PDB symbols, and .pdata call graph");
     ImGui::SetNextItemWidth(220);
     const bool addrEnter = ImGui::InputTextWithHint("##daddr", "address | module+offset", app.disasmAddr,
                                                     sizeof(app.disasmAddr),
@@ -36,10 +37,11 @@ void draw_disasm_tab(App& app) {
         if (!a) { if (!perr.empty()) app.addlog("disasm: " + perr + ": " + std::string(text)); return; }
         disassemble_at(app, a);
     };
-    if (ImGui::Button("Disassemble") || addrEnter) {
+    if (ui_primary_button("Disassemble") || addrEnter) {
         app.disasmForward.clear();
         go_disasm(app.disasmAddr);
     }
+    if (!attached) ui_disabled_tooltip("Attach to a process or open a static PE first.");
     ImGui::SameLine();
     bool canBack = !app.disasmHistory.empty();
     if (!canBack) ImGui::BeginDisabled();

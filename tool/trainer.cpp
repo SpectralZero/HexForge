@@ -471,7 +471,7 @@ std::string serialize_trainer(const TrainerDoc& doc) {
     if (!doc.version.empty())   o += "#VERSION=" + sanitize(doc.version) + "\n";
     if (!doc.imageName.empty()) o += "#IMAGE=" + sanitize(doc.imageName) + "\n";
     // Always embed the palette so the exported runner matches the Studio. Older
-    // documents without this block fall back to Dracula when parsed.
+    // documents without this block fall back to Obsidian when parsed.
     o += "#THEME=";
     o += theme_slug(doc.theme);
     o += "\n";

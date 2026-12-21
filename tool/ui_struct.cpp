@@ -636,7 +636,10 @@ void draw_struct_tab(App& app) {
         const bool enterAdd = ImGui::InputTextWithHint("Name", "e.g. ammo", app.structNewFieldName,
                                                        sizeof(app.structNewFieldName),
                                                        ImGuiInputTextFlags_EnterReturnsTrue);
-        if (ImGui::Button("Add", ImVec2(90, 0)) || enterAdd) {
+        ImGui::Separator();
+        if (ImGui::Button("Cancel", ImVec2(90, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ui_primary_button("Add", ImVec2(90, 0)) || enterAdd) {
             uint64_t offBits = 0;
             if (parse_hex_uint(app.structNewFieldOffBuf, offBits) && offBits <= (uint64_t)INT_MAX &&
                 app.structFields.size() < kMaxStructFields && valid_field_type(app.structNewFieldType)) {
@@ -653,8 +656,6 @@ void draw_struct_tab(App& app) {
                 app.toast("invalid offset or field budget full");
             }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::SameLine();

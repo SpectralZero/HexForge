@@ -55,7 +55,7 @@ void draw_targets(App& app) {
     bool has = app.selectedPid != 0;
     if (!has) ImGui::BeginDisabled();
     ImGui::BeginDisabled(app.scanning.load() || app.ptrScanning.load());
-    if (ImGui::Button("Attach", ImVec2(110, 0))) {
+    if (ui_primary_button("Attach", ImVec2(110, 0))) {
         std::string err;
         bool ownedCode = !app.aaActive.empty() || !app.patches.empty();
         for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) ownedCode = true;
@@ -93,6 +93,7 @@ void draw_targets(App& app) {
         }
     }
     ImGui::EndDisabled();
+    if (!has) ui_disabled_tooltip("Select a process from the list above first.");
     ImGui::SameLine();
     if (app.staticPe) ImGui::BeginDisabled();
     if (ImGui::Button("Inject runtime", ImVec2(150, 0))) {
@@ -125,6 +126,7 @@ void draw_targets(App& app) {
         }
     }
     if (app.staticPe) ImGui::EndDisabled();
+    if (app.staticPe) ui_disabled_tooltip("Static PE mode is read-only; live runtime injection is not available.");
     if (!has) ImGui::EndDisabled();
 
     // Static PE file mode (ADR-039): open an EXE/DLL/SYS from disk read-only.
@@ -223,8 +225,9 @@ void draw_scanner_tab(App& app) {
             "were never recorded. Narrowing it can miss the real value. Reset and use a typed "
             "(exact) First Scan, or attach to a smaller target.");
 
+    ui_section_header("Memory Scanner", "Typed values, AOB byte signatures, and UTF-8/UTF-16 strings");
     ImGui::TextDisabled("1) type + number -> First Scan.  2) change it in the target -> pick increased/decreased -> Next Scan.  3) repeat. Right-click a result for options.");
-    ImGui::Separator();
+    ImGui::Spacing();
 
     const char* kinds[] = { "Value", "AOB pattern", "Text string" };
     ImGui::SetNextItemWidth(130);
@@ -241,10 +244,11 @@ void draw_scanner_tab(App& app) {
         ImGui::InputText("value", app.scanValue, sizeof(app.scanValue));
 
         if (!attached || scanning) ImGui::BeginDisabled();
-        if (ImGui::Button("First Scan", ImVec2(110, 0))) {
+        if (ui_primary_button("First Scan", ImVec2(110, 0))) {
             if (start_first_scan(app, false))
                 app.addlog("first scan started (" + std::string(types[app.scanType]) + " = " + app.scanValue + ")");
         }
+        if (!attached) ui_disabled_tooltip("Attach to a process or open a static PE first.");
         ImGui::SameLine();
         if (ImGui::Button("First Scan (unknown)", ImVec2(160, 0))) {
             if (start_first_scan(app, true)) app.addlog("unknown-value first scan started");
@@ -257,7 +261,7 @@ void draw_scanner_tab(App& app) {
             if (start_next_scan(app)) app.addlog("next scan (" + std::string(cmps[app.scanCompare]) + ")");
         }
         ImGui::SameLine();
-        if (ImGui::Button("Reset")) {
+        if (ui_danger_button("Reset")) {
             app.target.clear_scan();
             app.scanStatus = "cleared";
             app.hasScanned = false;
@@ -302,9 +306,9 @@ void draw_scanner_tab(App& app) {
         ImGui::InputTextWithHint("pattern", "48 8B ?? C3 90  (hex bytes, ?? = wildcard)", app.aobText, sizeof(app.aobText));
         if (!attached || scanning) ImGui::BeginDisabled();
         ImGui::SameLine();
-        if (ImGui::Button("Scan AOB", ImVec2(100, 0))) start_aob_scan(app);
+        if (ui_primary_button("Scan AOB", ImVec2(100, 0))) start_aob_scan(app);
         ImGui::SameLine();
-        if (ImGui::Button("Reset##aob")) { app.target.clear_scan(); app.scanStatus = "cleared"; }
+        if (ui_danger_button("Reset##aob")) { app.target.clear_scan(); app.scanStatus = "cleared"; }
         if (!attached || scanning) ImGui::EndDisabled();
         ImGui::TextDisabled("Finds a byte signature. Survives target restarts/updates better than a raw address; great for Lua AOB cheats.");
     } else {
@@ -629,12 +633,10 @@ void draw_hex_tab(App& app) {
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.49f, 0.36f, 1.0f, 1.0f));
-                if (ImGui::Button("Save Patched Copy", ImVec2(160, 0))) {
+                if (ui_primary_button("Save Patched Copy", ImVec2(160, 0))) {
                     ImGui::CloseCurrentPopup();
                     run_save_patched_pe();
                 }
-                ImGui::PopStyleColor();
                 ImGui::EndPopup();
             }
             if (app.staticPe->hasAuthenticode) {
@@ -787,7 +789,9 @@ void draw_hex_tab(App& app) {
             ImGui::TextColored(dim, "%s", ascii);
         }
     } else {
-        ImGui::TextDisabled("Enter an address and press Go (attach a target first). Tip: click a Scanner result to fill this. Find bytes/strings on the Scanner tab (AOB / Text).");
+        ui_empty_state("No memory region loaded",
+                       "Enter an address or module+offset above and press Go (attach a target first). "
+                       "Tip: click a Scanner result to fill this. Find bytes/strings on the Scanner tab (AOB / Text).");
     }
     hx::pop_code_font();
     ImGui::EndChild();

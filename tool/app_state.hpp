@@ -301,7 +301,7 @@ struct App {
     std::vector<hx::Cheat> watches;
 
     // settings
-    hx::ThemeId theme = hx::ThemeId::Dracula;   // curated palette, persisted by slug
+    hx::ThemeId theme = hx::ThemeId::Obsidian;  // curated palette, persisted by slug
     int accent = 0;              // legacy accent index; the brand violet is now fixed
     bool settingsLoaded = false;
     // Expert mode: the operator accepted the one-time risk acknowledgement, so
@@ -402,8 +402,8 @@ struct App {
     bool ctSummaryModalOpen = false;
     std::string ctSummaryText;
     bool trainerThemePromptOpen = false;
-    hx::ThemeId trainerLoadedTheme = hx::ThemeId::Dracula;
-    bool gotoTrainer = false;   // wizard asks the UI to open the Trainer tab
+    hx::ThemeId trainerLoadedTheme = hx::ThemeId::Obsidian;
+    bool gotoTrainer = false;   // ask the UI to switch to the Trainer tab
     const char* pendingTab = nullptr;   // request the tab bar to switch tabs
 
     // ── Function call tracer (ADR-034) ─────────────────────────────────────
@@ -490,12 +490,6 @@ struct App {
     bool snapshotRefreshList = true;
     bool snapshotHasLastOptions = false;
     hx::SnapshotCaptureOptions snapshotLastOptions;
-
-    // trainer wizard (guided scanner)
-    int wizStep = 0;            // 0 pick, 1 first value, 2 narrow/finish
-    int wizType = 2;
-    char wizName[48] = "Value";
-    char wizValue[64] = "";
 
     std::vector<std::string> log;
     char logFilter[96] = "";

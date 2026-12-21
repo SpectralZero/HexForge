@@ -134,8 +134,8 @@ struct TrainerDoc {
     std::vector<Cheat> cheats;
     TrainerLayout layout;            // optional window layout (Phase F)
     // Palette embedded at export time so the standalone trainer starts themed.
-    // Missing #THEME in an older document keeps this Dracula default.
-    ThemeId theme = ThemeId::Dracula;
+    // Missing #THEME in an older document keeps this Obsidian default.
+    ThemeId theme = ThemeId::Obsidian;
 };
 
 inline ScanType scan_type_of(int i) {

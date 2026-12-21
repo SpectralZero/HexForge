@@ -305,7 +305,6 @@ HexForge/
     ui_trainer.cpp
     ui_trainer.hpp
     ui_watch.cpp
-    ui_wizard.cpp
     xref_index.cpp
     xref_index.hpp
   tests/

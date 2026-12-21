@@ -102,7 +102,7 @@ void draw_cluster_tab(App& app) {
     bool attached = app.target.attached();
     bool busy = app.clusterBusy.load();
 
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Entity clustering from a seed");
+    ui_section_header("Entity Clustering", "Read-only weighted peer discovery from a seed instance");
     ImGui::TextDisabled("From one known object, find all same-type objects in writable memory and score the matches. "
                         "Read-only: nothing is written to the seed or candidates.");
 

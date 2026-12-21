@@ -46,7 +46,7 @@ Every mutation path is **fail-closed**: patch sites are decoded and certified be
 | **Struct Dissector** | Live field type inference, RTTI class detection, editable struct/field names, `+ field` modal, **Baseline Diff (`Changed only`)** & side-by-side **Compare B** instance view (ADR-045), pointer `Follow` / `< Back`, `.hxs` layouts, and C++ header export with `static_assert(sizeof)` & `offsetof`. |
 | **Cheat Health** | Optional `#VERSION` metadata (PE `TimeDateStamp`, image hash, masked AOB, live bytes) with read-only `OK` / `Changed` / `Broken` / `Paused` / `Unknown` validation and near-match AOB suggestions in both Studio and exported trainers. |
 | **Trainer & Export** | Value, pointer-chain, AOB-NOP, code-cave, and Kind 5 Lua entries with multi-select, display sort, search/`[Category]` grouping, `Ctrl+Z` undo, hotkey map, Export Preparation modal, and **one-file static `.exe` export** carrying the embedded runtime, fonts, `#THEME`, and `#LAYOUT`. |
-| **Appearance** | Nine curated dark RE-tool themes (`Dracula` default) with fixed brand violet `#7D5CFF`, per-theme syntax tokens, live switching, `hexforge.ini` persistence, and bundled **Inter** + **JetBrains Mono** fonts. |
+| **Appearance** | Nine curated dark RE-tool themes (`Obsidian` default) with fixed brand violet `#7D5CFF`, per-theme syntax tokens, live switching, `hexforge.ini` persistence, and bundled **Inter** + **JetBrains Mono** fonts. |
 
 ---
 
@@ -133,10 +133,10 @@ flowchart LR
 
 ## Appearance & RE Themes
 
-Settings provides **nine dark reverse-engineering palettes** — **Dracula** *(default)*, **Catppuccin Mocha**, **One Dark Pro**, **Obsidian**, **Midnight Disasm**, **Phosphor Dark**, **Cobalt Navy**, **Nord**, and **Monokai Pro** — displayed as a 3×3 swatch grid with live syntax-token preview dots and descriptions.
+Settings provides **nine dark reverse-engineering palettes** — **Obsidian** *(default)*, **Dracula**, **Catppuccin Mocha**, **One Dark Pro**, **Midnight Disasm**, **Phosphor Dark**, **Cobalt Navy**, **Nord**, and **Monokai Pro** — displayed as a 3×3 swatch grid with live syntax-token preview dots and descriptions.
 
 - Brand violet **`#7D5CFF`** stays fixed across every theme; backgrounds, surfaces, text, semantic states, and Auto Asm / Lua syntax tokens adapt per theme.
-- Selection persists in `hexforge.ini` and embeds as `#THEME=<slug>` inside exported trainers (loading a document authored in a different theme prompts before switching Studio's palette; unknown slugs default to Dracula).
+- Selection persists in `hexforge.ini` and embeds as `#THEME=<slug>` inside exported trainers (loading a document authored in a different theme prompts before switching Studio's palette; unknown slugs default to Obsidian).
 - **Inter** (UI) and **JetBrains Mono** (code, hex, disassembly) are bundled under the SIL Open Font License 1.1 and embedded directly into exported trainers.
 
 ---

@@ -11,7 +11,8 @@
 
 void draw_log_tab(App& app) {
     static bool autoscroll = true;
-    if (ImGui::Button("Clear")) app.log.clear();
+    ui_section_header("Action Log", "Mirrored to hexforge.log next to the executable");
+    if (ui_danger_button("Clear")) app.log.clear();
     ImGui::SameLine();
     if (ImGui::Button("Copy all")) {
         std::string all;

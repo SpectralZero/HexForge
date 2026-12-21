@@ -1,13 +1,13 @@
 // ui_help.cpp — Help tab renderer (Expert RE reference, workflows, shortcuts, and message catalog).
 #include "app_state.hpp"
+#include "app_utils.hpp"
 #include "ui_tabs.hpp"
 #include "imgui.h"
 
 void draw_help_tab(App& app) {
     (void)app;
-    ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "HexForge Reference & Expert RE Guide");
-    ImGui::TextDisabled("For any Windows process or static PE32/PE32+ binary you own or are authorized to analyze.");
-    ImGui::Separator();
+    ui_section_header("HexForge Reference & Expert RE Guide",
+                      "For any Windows process or static PE32/PE32+ binary you own or are authorized to analyze.");
 
     auto item = [](const char* name, const char* desc) {
         ImGui::Bullet();
@@ -25,9 +25,6 @@ void draw_help_tab(App& app) {
              "PE32/PE32+ binary (.exe/.dll/.sys) read-only without launching it (ADR-039). Attach opens a process "
              "handle without injecting any DLL. Inject runtime loads umf_runtime.dll only when you need in-process "
              "Lua, trampoline hooks, call tracing, speedhack, or the DX11 overlay.");
-        item("Wizard",
-             "Guided 4-step workflow for quickly isolating a changing numeric value (e.g. a counter, health, or balance) "
-             "and promoting it into the Trainer without configuring scanner options manually.");
         item("Scanner",
              "Typed value scanner (int8/16/32/64, float, double), AOB byte-signature scanner, and UTF-8/UTF-16 string "
              "scanner. int32 and float scans use an AVX2 fast path when available. Unknown first-scan candidate cap is "
@@ -88,7 +85,7 @@ void draw_help_tab(App& app) {
         item("Modules",
              "Loaded images with base, size, path, and filterable exported functions (Disasm/Hex buttons per export).");
         item("Settings",
-             "Nine curated dark RE-tool themes (Dracula default, Catppuccin Mocha, One Dark Pro, Obsidian, Midnight "
+             "Nine curated dark RE-tool themes (Obsidian default, Dracula, Catppuccin Mocha, One Dark Pro, Midnight "
              "Disasm, Phosphor Dark, Cobalt Navy, Nord, Monokai Pro; fixed brand violet #7D5CFF; per-theme syntax "
              "tokens), hardware-aware limits (snapshot cap, trace ring, scan candidate cap), Expert mode "
              "acknowledgement, experimental speedhack, elevation status, and OFL licenses.");

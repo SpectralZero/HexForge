@@ -14,13 +14,14 @@ void draw_watch_tab(App& app) {
     const char* types[] = { "int8", "int16", "int32", "int64", "float", "double" };
     static char waddr[32] = "";
     static int wtype = 2;
+    ui_section_header("Live Watchlist", "Pin addresses for live monitoring and optional freezing");
     ImGui::SetNextItemWidth(200);
     ImGui::InputTextWithHint("##wa", "address (hex)", waddr, sizeof(waddr));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(110);
     ImGui::Combo("##wt", &wtype, types, 6);
     ImGui::SameLine();
-    if (ImGui::Button("Add watch") && waddr[0]) {
+    if (ui_primary_button("Add watch") && waddr[0]) {
         Cheat w;
         w.addr = (uintptr_t)strtoull(waddr, nullptr, 16);
         w.type = wtype;

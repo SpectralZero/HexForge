@@ -300,7 +300,6 @@ add_executable(hexforge_tool WIN32
     tool/ui_watch.cpp
     tool/ui_log.cpp
     tool/ui_settings.cpp
-    tool/ui_wizard.cpp
     tool/ui_struct.cpp
     tool/ui_snapshot.cpp
     tool/ui_health.cpp

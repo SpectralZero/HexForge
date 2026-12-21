@@ -95,7 +95,14 @@ void         add_cheat_from(App& app, uintptr_t addr, int type);
 
 // ── theme / patch / disasm / xref / settings ─────────────────────────────────
 ImVec4       accent_color(int a);   // legacy index; the brand violet is fixed
-void         StyleHexforge(hx::ThemeId theme = hx::ThemeId::Dracula);
+void         StyleHexforge(hx::ThemeId theme = hx::ThemeId::Obsidian);
+
+// Shared design-system helpers (consistent hierarchy, button semantics, empty states).
+void         ui_section_header(const char* title, const char* subtitle = nullptr);
+bool         ui_primary_button(const char* label, const ImVec2& size = ImVec2(0, 0));
+bool         ui_danger_button(const char* label, const ImVec2& size = ImVec2(0, 0));
+void         ui_empty_state(const char* headline, const char* hint);
+void         ui_disabled_tooltip(const char* reason);
 std::vector<hx::ActiveScript> code_patch_owners(const App& app);
 void         disassemble_at(App& app, uintptr_t a);
 hx::XrefBuildStamp module_stamp(const hx::Target& target, const hx::ModuleEntry& m);

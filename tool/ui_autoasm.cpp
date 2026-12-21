@@ -122,6 +122,7 @@ void draw_autoasm_tab(App& app) {
     const bool attached = app.target.attached();
     const ImVec4 accent = accent_color(app.accent);
 
+    ui_section_header("Auto Assembler", "x64 code-cave editor with certified admission and exact byte undo");
     ImGui::TextDisabled("Allocate a near code cave, redirect target code into it, run x64 instructions, "
                         "then jump back. Disable restores exact original bytes; caves stay retained until target exit.");
     if (!attached)
@@ -361,10 +362,9 @@ void draw_autoasm_tab(App& app) {
     if (scriptBusy) ImGui::BeginDisabled();
     const bool staticPe = app.target.is_static_pe();
     if (staticPe) ImGui::BeginDisabled();
-    if (ImGui::Button("Enable (apply)")) run_script(false);
+    if (ui_primary_button("Enable (apply)")) run_script(false);
     if (staticPe) ImGui::EndDisabled();
-    if (staticPe && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Static PE - live patching not available");
+    if (staticPe) ui_disabled_tooltip("Static PE - live patching not available");
     ImGui::SameLine();
     if (ImGui::Button("Check (no writes)")) run_script(true);
     if (scriptBusy) ImGui::EndDisabled();

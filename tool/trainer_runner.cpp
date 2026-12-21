@@ -28,6 +28,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <wincodec.h>
 
 #include <string>
@@ -831,13 +832,17 @@ static void DrawLinkButton(const char* id, const char* label, const std::string&
 
 static void StyleTrainer(hx::ThemeId theme) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 0;
-    s.FrameRounding = 6;
-    s.GrabRounding = 6;
-    s.ChildRounding = 4;
-    s.WindowPadding = ImVec2(16, 14);
-    s.FramePadding = ImVec2(8, 5);
-    s.ItemSpacing = ImVec2(8, 8);
+    s.WindowRounding = 0.0f;
+    s.FrameRounding = 5.0f;
+    s.GrabRounding = 4.0f;
+    s.ChildRounding = 6.0f;
+    s.PopupRounding = 7.0f;
+    s.FrameBorderSize = 1.0f;
+    s.ChildBorderSize = 1.0f;
+    s.WindowPadding = ImVec2(16.0f, 14.0f);
+    s.FramePadding = ImVec2(10.0f, 5.0f);
+    s.ItemSpacing = ImVec2(8.0f, 7.0f);
+    s.CellPadding = ImVec2(8.0f, 5.0f);
     hx::apply_theme(theme);
 }
 
@@ -944,16 +949,6 @@ static void draw(Runner& r) {
                            "%s%s", ok ? "> " : "... ", r.status.c_str());
     }
     ImGui::EndGroup();
-    ImGui::SameLine(ImGui::GetWindowWidth() - 210);
-    ImGui::SetNextItemWidth(170);
-    int themeIndex = (int)r.doc.theme;
-    const char* themeNames[16] = {};
-    const int themeN = hx::theme_count() < 16 ? hx::theme_count() : 16;
-    for (int i = 0; i < themeN; ++i) themeNames[i] = hx::theme_at(i).name;
-    if (ImGui::Combo("##runner-theme", &themeIndex, themeNames, themeN)) {
-        r.doc.theme = (hx::ThemeId)themeIndex;
-        hx::apply_theme(r.doc.theme);
-    }
     for (const auto& activity : activities) {
         ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Remote execution recovery %llu (pid %u)",
                            (unsigned long long)activity.recoveryID, activity.pid);
@@ -1300,6 +1295,25 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    // Relocate trainer imgui.ini to %LOCALAPPDATA%\HexForge\trainer-ui.ini so
+    // running a standalone trainer from Desktop/Downloads never drops an .ini
+    // file in the working directory.
+    static std::string g_trainerIniPath;
+    {
+        PWSTR localApp = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+            std::wstring dir = std::wstring(localApp) + L"\\HexForge";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            std::wstring iniW = dir + L"\\trainer-ui.ini";
+            int n = WideCharToMultiByte(CP_UTF8, 0, iniW.c_str(), (int)iniW.size(), nullptr, 0, nullptr, nullptr);
+            if (n > 0) {
+                g_trainerIniPath.resize((size_t)n);
+                WideCharToMultiByte(CP_UTF8, 0, iniW.c_str(), (int)iniW.size(), g_trainerIniPath.data(), n, nullptr, nullptr);
+            }
+            CoTaskMemFree(localApp);
+        }
+    }
+    ImGui::GetIO().IniFilename = g_trainerIniPath.empty() ? nullptr : g_trainerIniPath.c_str();
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     StyleTrainer(run.doc.theme);
     hx::load_ui_fonts();
