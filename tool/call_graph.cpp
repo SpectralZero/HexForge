@@ -516,4 +516,152 @@ std::vector<StringXref> find_string_xrefs(const Target& target, uintptr_t module
     return out;
 }
 
+bool enumerate_module_imports(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                              std::vector<ImportEntry>& out, size_t maxImports,
+                              std::string* error) {
+    out.clear();
+    if (error) error->clear();
+    if (!moduleBase || moduleSize < 0x1000) {
+        if (error) *error = "invalid module base or size";
+        return false;
+    }
+
+    auto read_rva = [&](uint32_t rva, void* dst, size_t len) -> bool {
+        if (rva >= moduleSize || len > moduleSize - rva) return false;
+        return target.read(moduleBase + rva, dst, len);
+    };
+    auto read_cstr_rva = [&](uint32_t rva, size_t maxLen, std::string& dst) -> bool {
+        dst.clear();
+        if (!rva || rva >= moduleSize) return false;
+        const size_t avail = (std::min)(maxLen, moduleSize - rva);
+        std::vector<char> buf(avail + 1, 0);
+        if (!target.read(moduleBase + rva, buf.data(), avail)) return false;
+        size_t len = 0;
+        while (len < avail && buf[len] != '\0') ++len;
+        if (len == 0) return false;
+        dst.assign(buf.data(), len);
+        return true;
+    };
+
+    uint8_t hdr[4096] = {};
+    if (!target.read(moduleBase, hdr, sizeof(hdr))) {
+        if (error) *error = "could not read module PE header";
+        return false;
+    }
+    IMAGE_DOS_HEADER dos{};
+    memcpy(&dos, hdr, sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        (size_t)dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER) + 2 > sizeof(hdr)) {
+        if (error) *error = "invalid PE DOS/NT header";
+        return false;
+    }
+    const size_t ntOff = (size_t)dos.e_lfanew;
+    DWORD sig = 0;
+    memcpy(&sig, hdr + ntOff, 4);
+    if (sig != IMAGE_NT_SIGNATURE) {
+        if (error) *error = "missing PE signature";
+        return false;
+    }
+    IMAGE_FILE_HEADER fh{};
+    memcpy(&fh, hdr + ntOff + 4, sizeof(fh));
+    const size_t optOff = ntOff + 4 + sizeof(fh);
+    WORD magic = 0;
+    memcpy(&magic, hdr + optOff, 2);
+
+    bool is64 = false;
+    IMAGE_DATA_DIRECTORY impDir{};
+    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+        optOff + sizeof(IMAGE_OPTIONAL_HEADER64) <= sizeof(hdr)) {
+        is64 = true;
+        IMAGE_OPTIONAL_HEADER64 opt{};
+        memcpy(&opt, hdr + optOff, sizeof(opt));
+        if (opt.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT)
+            impDir = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    } else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+               optOff + sizeof(IMAGE_OPTIONAL_HEADER32) <= sizeof(hdr)) {
+        is64 = false;
+        IMAGE_OPTIONAL_HEADER32 opt{};
+        memcpy(&opt, hdr + optOff, sizeof(opt));
+        if (opt.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT)
+            impDir = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    } else {
+        if (error) *error = "unsupported PE optional header magic";
+        return false;
+    }
+
+    if (!impDir.VirtualAddress || impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR))
+        return true; // module legitimately has no imports
+    if (impDir.VirtualAddress >= moduleSize) {
+        if (error) *error = "import directory RVA lies outside module bounds";
+        return false;
+    }
+
+    const size_t maxDesc = (std::min)((size_t)(impDir.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR)), (size_t)512);
+    const size_t ptrSize = is64 ? 8u : 4u;
+    const bool isStatic = target.is_static_pe();
+
+    for (size_t di = 0; di < maxDesc && out.size() < maxImports; ++di) {
+        IMAGE_IMPORT_DESCRIPTOR desc{};
+        if (!read_rva(impDir.VirtualAddress + (uint32_t)(di * sizeof(IMAGE_IMPORT_DESCRIPTOR)),
+                      &desc, sizeof(desc)))
+            break;
+        if (desc.Name == 0 && desc.FirstThunk == 0 && desc.OriginalFirstThunk == 0) break;
+        if (!desc.FirstThunk || desc.FirstThunk >= moduleSize) continue;
+
+        std::string dllName;
+        if (!read_cstr_rva(desc.Name, 260, dllName)) dllName = "<unnamed>";
+
+        const uint32_t iltRva = desc.OriginalFirstThunk ? desc.OriginalFirstThunk : desc.FirstThunk;
+        const uint32_t iatRva = desc.FirstThunk;
+
+        for (size_t ti = 0; ti < 8192 && out.size() < maxImports; ++ti) {
+            const uint32_t iltEntryRva = iltRva + (uint32_t)(ti * ptrSize);
+            const uint32_t iatEntryRva = iatRva + (uint32_t)(ti * ptrSize);
+            uint64_t thunk = 0;
+            if (is64) {
+                if (!read_rva(iltEntryRva, &thunk, 8)) break;
+            } else {
+                uint32_t t32 = 0;
+                if (!read_rva(iltEntryRva, &t32, 4)) break;
+                thunk = t32;
+            }
+            if (thunk == 0) break;
+
+            ImportEntry e;
+            e.dll = dllName;
+            e.iatSlotRva = iatEntryRva;
+            e.iatSlotAddr = moduleBase + iatEntryRva;
+
+            const bool byOrd = is64 ? ((thunk & IMAGE_ORDINAL_FLAG64) != 0)
+                                    : ((thunk & IMAGE_ORDINAL_FLAG32) != 0);
+            if (byOrd) {
+                e.byOrdinal = true;
+                e.ordinal = (uint16_t)(thunk & 0xFFFFu);
+                char ob[24];
+                snprintf(ob, sizeof(ob), "#%u", (unsigned)e.ordinal);
+                e.function = ob;
+            } else {
+                const uint32_t nameRva = (uint32_t)(thunk & 0x7FFFFFFFu);
+                uint16_t hint = 0;
+                read_rva(nameRva, &hint, sizeof(hint));
+                e.ordinal = hint;
+                if (!read_cstr_rva(nameRva + 2, 256, e.function))
+                    e.function = "<unresolved>";
+            }
+
+            if (!isStatic) {
+                uint64_t livePtr = 0;
+                if (is64) {
+                    if (read_rva(iatEntryRva, &livePtr, 8)) e.resolvedAddr = (uintptr_t)livePtr;
+                } else {
+                    uint32_t p32 = 0;
+                    if (read_rva(iatEntryRva, &p32, 4)) e.resolvedAddr = (uintptr_t)p32;
+                }
+            }
+            out.push_back(std::move(e));
+        }
+    }
+    return true;
+}
+
 } // namespace hx

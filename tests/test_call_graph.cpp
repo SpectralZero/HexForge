@@ -292,10 +292,27 @@ void test_call_graph(const std::wstring& exeDir, const std::function<void(bool, 
                 hx::Target t(hx::make_pe_target_ops(img));
                 if (t.attach(hx::kPeStaticPid, err)) {
                     std::vector<hx::ModuleStringEntry> strings;
-                    check(hx::enumerate_module_strings(t, img->imageBase, img->sizeOfImage, strings, 6, 4096, &err) &&
-                              !strings.empty(),
+                    const bool strOk = hx::enumerate_module_strings(t, img->imageBase, img->sizeOfImage, strings, 6, 4096, &err);
+                    check(strOk && !strings.empty(),
                           "string_xref: real notepad.exe enumerates module strings in Static PE mode (" +
                               std::to_string(strings.size()) + " strings)");
+
+                    // 5. PE Import Table (IAT) (ADR-048) on real notepad.exe in Static PE mode.
+                    std::vector<hx::ImportEntry> imports;
+                    const bool impOk = hx::enumerate_module_imports(t, img->imageBase, img->sizeOfImage, imports, 32768, &err);
+                    bool sawKernel = false;
+                    bool slotsInRange = !imports.empty();
+                    for (const auto& imp : imports) {
+                        if (_stricmp(imp.dll.c_str(), "KERNEL32.dll") == 0 ||
+                            imp.dll.find("api-ms-win-core") != std::string::npos)
+                            sawKernel = true;
+                        if (imp.iatSlotAddr < img->imageBase ||
+                            imp.iatSlotAddr >= img->imageBase + img->sizeOfImage || imp.function.empty())
+                            slotsInRange = false;
+                    }
+                    check(impOk && !imports.empty() && sawKernel && slotsInRange,
+                          "iat: notepad.exe enumerates PE import table with valid IAT slots (" +
+                              std::to_string(imports.size()) + " imports)");
                     t.detach();
                 }
             }

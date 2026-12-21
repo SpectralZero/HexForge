@@ -275,7 +275,9 @@ struct App {
     uintptr_t modSel = 0;
     std::string modSelName;
     std::vector<hx::Target::ExportEntry> modExports;
+    std::vector<hx::ImportEntry> modImports;
     char modFilter[64] = "";
+    char modImportFilter[64] = "";
 
     // Module strings & string XREFs (ADR-047)
     uintptr_t modStringsBase = 0;

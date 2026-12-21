@@ -103,4 +103,23 @@ std::vector<StringXref> find_string_xrefs(const Target& target, uintptr_t module
                                           uintptr_t stringAddr, const std::vector<FunctionEntry>* pdataFuncs = nullptr,
                                           size_t maxRefs = 128, const std::atomic<bool>* cancel = nullptr);
 
+// ── PE Import Table (IAT) (ADR-048) ─────────────────────────────────────────
+inline constexpr size_t kMaxModuleImports = 32768;
+
+struct ImportEntry {
+    std::string dll;
+    std::string function;
+    uint32_t iatSlotRva = 0;
+    uintptr_t iatSlotAddr = 0;
+    uintptr_t resolvedAddr = 0; // live IAT slot value (0 in Static PE mode)
+    uint16_t ordinal = 0;
+    bool byOrdinal = false;
+};
+
+// Enumerate IMAGE_DIRECTORY_ENTRY_IMPORT descriptors and IAT slot RVAs for a
+// PE32 or PE32+ module (works identically in live-target and Static PE modes).
+bool enumerate_module_imports(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                              std::vector<ImportEntry>& out, size_t maxImports = kMaxModuleImports,
+                              std::string* error = nullptr);
+
 } // namespace hx

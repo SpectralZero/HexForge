@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-048](#adr-048) | Read-only PE Import Table (IAT) enumeration | Accepted |
 | [ADR-047](#adr-047) | Module string discovery and RIP-relative string XREFs | Accepted |
 | [ADR-035](#adr-035) | Standalone full-parity trainer with static deps and embedded runtime | Accepted |
 | [ADR-034](#adr-034) | Function call tracer: observation-only detour, lock-free ring, bounded analysis | Accepted |
@@ -55,6 +56,29 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-048"></a>
+## ADR-048 — Read-only PE Import Table (IAT) enumeration
+
+- **Date:** 2026-12-22
+- **Status:** Accepted
+- **Context:** Modules previously listed only exports (`IMAGE_DIRECTORY_ENTRY_EXPORT`),
+  leaving operators unable to inspect which Win32/CRT DLLs and APIs a module
+  imports or locate their IAT slots without opening an external PE viewer.
+- **Decision:** Add `enumerate_module_imports` in `tool/call_graph.cpp` to parse
+  `IMAGE_DIRECTORY_ENTRY_IMPORT` (both PE32 and PE32+, ILT/IAT thunk walk,
+  named and ordinal imports, bounded to 512 DLL descriptors and 32,768 imports),
+  capturing each entry's DLL name, function/ordinal, IAT slot RVA/VA, and live
+  resolved pointer (when attached to a live process). Expose in the Modules
+  tab's `Imports` sub-tab.
+- **Consequences:** Works identically in live-target and Static PE modes with
+  zero writes and zero new dependencies. Delay-loaded imports and dynamically
+  hashed `GetProcAddress` imports are not enumerated by the standard IAT table.
+- **Alternatives:** Calling `dbghelp` or external PE libraries (rejected:
+  unnecessary dependency; direct bounded `Target::read` works uniformly across
+  live and Static PE targets).
 
 ---
 

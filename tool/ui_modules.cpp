@@ -39,7 +39,9 @@ void draw_modules_tab(App& app) {
                 app.modSel = m.base;
                 app.modSelName = nameU;
                 app.modExports = app.target.module_exports(m.base);
-                app.addlog("module " + app.modSelName + ": " + std::to_string(app.modExports.size()) + " exports");
+                hx::enumerate_module_imports(app.target, m.base, m.size, app.modImports);
+                app.addlog("module " + app.modSelName + ": " + std::to_string(app.modExports.size()) +
+                           " exports, " + std::to_string(app.modImports.size()) + " imports");
             }
             if (ImGui::BeginPopupContextItem("##modctx")) {
                 if (ImGui::MenuItem("Copy base")) {
@@ -166,6 +168,88 @@ void draw_modules_tab(App& app) {
                     if (ImGui::SmallButton("Disasm")) { snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)e.addr); app.pendingTab = "Disasm"; }
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)e.addr); app.pendingTab = "Hex"; }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        // ── PE Import Table (IAT) (ADR-048) ─────────────────────────────────
+        char impTitle[64];
+        snprintf(impTitle, sizeof(impTitle), "Imports (%zu)###mod_imports", app.modImports.size());
+        if (ImGui::BeginTabItem(impTitle)) {
+            ImGui::SetNextItemWidth(220);
+            ImGui::InputTextWithHint("##impf", "filter DLL or function...", app.modImportFilter, sizeof(app.modImportFilter));
+            ImGui::SameLine();
+            ImGui::TextDisabled("IMAGE_DIRECTORY_ENTRY_IMPORT (read-only; works in live and Static PE modes)");
+            ImGui::BeginChild("mod_imports_list", ImVec2(0, 0), true);
+            if (app.modImports.empty()) {
+                ui_empty_state("No imports found",
+                               "This module has an empty import directory (or its PE headers are unreadable).");
+            } else if (ImGui::BeginTable("mimp", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+                ImGui::TableSetupColumn("DLL", ImGuiTableColumnFlags_WidthFixed, 170);
+                ImGui::TableSetupColumn("Function", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("IAT Slot", ImGuiTableColumnFlags_WidthFixed, 145);
+                ImGui::TableSetupColumn("Resolved", ImGuiTableColumnFlags_WidthFixed, 145);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 130);
+                ImGui::TableHeadersRow();
+                std::string imf = lower(app.modImportFilter);
+                int shown = 0;
+                for (size_t i = 0; i < app.modImports.size() && shown < 2000; ++i) {
+                    const auto& imp = app.modImports[i];
+                    if (!imf.empty() && lower(imp.dll).find(imf) == std::string::npos &&
+                        lower(imp.function).find(imf) == std::string::npos)
+                        continue;
+                    ++shown;
+                    ImGui::TableNextRow();
+                    ImGui::PushID((int)i);
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextDisabled("%s", imp.dll.c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::Selectable(imp.function.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
+                    if (ImGui::BeginPopupContextItem("##impctx")) {
+                        if (ImGui::MenuItem("Copy DLL!Function")) {
+                            ImGui::SetClipboardText((imp.dll + "!" + imp.function).c_str());
+                            app.toast("import name copied");
+                        }
+                        if (ImGui::MenuItem("Copy IAT slot address")) {
+                            char ab[32];
+                            snprintf(ab, sizeof(ab), "%016llX", (unsigned long long)imp.iatSlotAddr);
+                            ImGui::SetClipboardText(ab);
+                            app.toast("IAT slot copied");
+                        }
+                        if (imp.resolvedAddr && ImGui::MenuItem("Disasm resolved target")) {
+                            snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)imp.resolvedAddr);
+                            app.pendingTab = "Disasm";
+                        }
+                        if (ImGui::MenuItem("Open IAT slot in Hex")) {
+                            snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)imp.iatSlotAddr);
+                            app.pendingTab = "Hex";
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::Text("%016llX", (unsigned long long)imp.iatSlotAddr);
+                    ImGui::TableSetColumnIndex(3);
+                    if (imp.resolvedAddr)
+                        ImGui::Text("%016llX", (unsigned long long)imp.resolvedAddr);
+                    else
+                        ImGui::TextDisabled("(static)");
+                    ImGui::TableSetColumnIndex(4);
+                    if (imp.resolvedAddr) {
+                        if (ImGui::SmallButton("Disasm")) {
+                            snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)imp.resolvedAddr);
+                            app.pendingTab = "Disasm";
+                        }
+                        ImGui::SameLine();
+                    }
+                    if (ImGui::SmallButton("Hex")) {
+                        snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)imp.iatSlotAddr);
+                        app.pendingTab = "Hex";
+                    }
                     ImGui::PopID();
                 }
                 ImGui::EndTable();
