@@ -2,7 +2,7 @@
 
 **A native, fail-closed Windows x64 reverse-engineering workbench and standalone trainer framework — AVX2 memory scanner, Zydis-powered Auto Asm & Lua IDEs, relocating trampoline hook engine, hardware Find Writes, struct dissector, snapshots/semantic diff, call tracer, DX11 overlay, and single-file static trainer export.**
 
-[![release](https://img.shields.io/badge/release-v2.3.0-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.3.0)
+[![release](https://img.shields.io/badge/release-v2.3.1-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.3.1)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)
 ![language](https://img.shields.io/badge/language-C17%20%2F%20C%2B%2B20-00599C?style=flat-square)
 ![build](https://img.shields.io/badge/build-CMake%20%2B%20vcpkg-064F8C?style=flat-square)
@@ -10,7 +10,7 @@
 ![license](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)
 
 > Built by **[SpectralZero](https://github.com/SpectralZero)** for any Windows process you own or are authorized to analyze.
-> See the **[v2.3.0 Release Notes](docs/releases/v2.3.0.md)** and **[Architecture Decisions (ADR-001..ADR-046)](docs/DECISIONS.md)**.
+> See the **[v2.3.1 Release Notes](docs/releases/v2.3.1.md)** and **[Architecture Decisions (ADR-001..ADR-050)](docs/DECISIONS.md)**.
 
 [Highlights](#highlights) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Themes](#appearance--re-themes) · [Build](#build) · [Quick Start](#quick-start) · [Lua API](#lua-api-injected-sandbox) · [Safety Model](#safety-model) · [Testing](#testing) · [Known Limitations](#known-limitations)
 

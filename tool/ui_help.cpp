@@ -83,7 +83,10 @@ void draw_help_tab(App& app) {
              "All virtual memory regions of the target (Base, Size, Protection, State, Type, Module). Click a region "
              "to open in Hex or copy the region table.");
         item("Modules",
-             "Loaded images with base, size, path, and filterable exported functions (Disasm/Hex buttons per export).");
+             "Loaded images (or Static PE) with Exports, PE Import Table (IAT, ADR-048) with one-click FF 15 / FF 25 "
+             "indirect-call XREFs (ADR-049), module Strings (UTF-8 / UTF-16LE) with RIP-relative String XREFs "
+             "(ADR-047), local PDB loading (ADR-040), and external .map / Ghidra JSON / Il2CppDumper script.json "
+             "symbol import (ADR-050).");
         item("Settings",
              "Nine curated dark RE-tool themes (Obsidian default, Dracula, Catppuccin Mocha, One Dark Pro, Midnight "
              "Disasm, Phosphor Dark, Cobalt Navy, Nord, Monokai Pro; fixed brand violet #7D5CFF; per-theme syntax "

@@ -413,6 +413,7 @@ HexForge/
       v2.1.0.md
       v2.2.0.md
       v2.3.0.md
+      v2.3.1.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md
