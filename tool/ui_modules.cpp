@@ -285,7 +285,8 @@ void draw_modules_tab(App& app) {
                     ImGui::TableSetColumnIndex(0);
                     ImGui::TextDisabled("%s", imp.dll.c_str());
                     ImGui::TableSetColumnIndex(1);
-                    ImGui::Selectable(imp.function.c_str(), imp.iatSlotAddr == impSlotSnap, ImGuiSelectableFlags_SpanAllColumns);
+                    ImGui::Selectable(imp.function.c_str(), imp.iatSlotAddr == impSlotSnap,
+                                      ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
                     if (ImGui::BeginPopupContextItem("##impctx")) {
                         if (ImGui::MenuItem("Show callers of this import")) trigger_import_callers();
                         ImGui::Separator();
@@ -480,7 +481,8 @@ void draw_modules_tab(App& app) {
                     ImGui::TextDisabled("%s", s.isUtf16 ? "UTF-16" : "ASCII");
                     ImGui::TableSetColumnIndex(2);
                     const bool isRefSel = (s.addr == refAddrSnap);
-                    if (ImGui::Selectable(s.text.c_str(), isRefSel, ImGuiSelectableFlags_SpanAllColumns)) {
+                    if (ImGui::Selectable(s.text.c_str(), isRefSel,
+                                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
                         // Selecting a row highlights it; right-click or Refs button triggers XREF scan.
                     }
                     auto trigger_string_xref = [&]() {
