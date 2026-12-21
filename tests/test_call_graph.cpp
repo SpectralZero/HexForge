@@ -167,4 +167,138 @@ void test_call_graph(const std::wstring& exeDir, const std::function<void(bool, 
             }
         }
     }
+
+    // 3. String XREFs (ADR-047): synthetic PE32+ with ASCII + UTF-16LE strings
+    //    in .rdata and a RIP-relative LEA in .text inside a .pdata function.
+    {
+        std::vector<uint8_t> raw(0x1800, 0);
+        IMAGE_DOS_HEADER dos{};
+        dos.e_magic = IMAGE_DOS_SIGNATURE;
+        dos.e_lfanew = 0x80;
+        memcpy(raw.data(), &dos, sizeof(dos));
+
+        const size_t ntOff = 0x80;
+        DWORD sig = IMAGE_NT_SIGNATURE;
+        memcpy(raw.data() + ntOff, &sig, 4);
+
+        IMAGE_FILE_HEADER fh{};
+        fh.Machine = IMAGE_FILE_MACHINE_AMD64;
+        fh.NumberOfSections = 3;
+        fh.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+        fh.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+        memcpy(raw.data() + ntOff + 4, &fh, sizeof(fh));
+
+        IMAGE_OPTIONAL_HEADER64 opt{};
+        opt.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        opt.AddressOfEntryPoint = 0x1000;
+        opt.ImageBase = 0x140000000ULL;
+        opt.SectionAlignment = 0x1000;
+        opt.FileAlignment = 0x200;
+        opt.SizeOfImage = 0x4000;
+        opt.SizeOfHeaders = 0x400;
+        opt.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+        opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = 0x3000;
+        opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = sizeof(RUNTIME_FUNCTION);
+        memcpy(raw.data() + ntOff + 4 + sizeof(fh), &opt, sizeof(opt));
+
+        const size_t secOff = ntOff + 4 + sizeof(fh) + sizeof(opt);
+        IMAGE_SECTION_HEADER secs[3]{};
+        memcpy(secs[0].Name, ".text", 5);
+        secs[0].Misc.VirtualSize = 0x200;
+        secs[0].VirtualAddress = 0x1000;
+        secs[0].SizeOfRawData = 0x200;
+        secs[0].PointerToRawData = 0x400;
+        secs[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+        memcpy(secs[1].Name, ".rdata", 6);
+        secs[1].Misc.VirtualSize = 0x200;
+        secs[1].VirtualAddress = 0x2000;
+        secs[1].SizeOfRawData = 0x200;
+        secs[1].PointerToRawData = 0x600;
+        secs[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+        memcpy(secs[2].Name, ".pdata", 6);
+        secs[2].Misc.VirtualSize = 0x200;
+        secs[2].VirtualAddress = 0x3000;
+        secs[2].SizeOfRawData = 0x200;
+        secs[2].PointerToRawData = 0x800;
+        secs[2].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        memcpy(raw.data() + secOff, secs, sizeof(secs));
+
+        // .rdata strings:
+        //   RVA 0x2010: ASCII "HexForgeSecret"
+        //   RVA 0x2040: UTF-16LE L"AmmoCount"
+        //   RVA 0x2080: ASCII "UnreferencedStr"
+        const char* s1 = "HexForgeSecret";
+        memcpy(raw.data() + 0x610, s1, strlen(s1) + 1);
+        const wchar_t* s2 = L"AmmoCount";
+        memcpy(raw.data() + 0x640, s2, (wcslen(s2) + 1) * sizeof(wchar_t));
+        const char* s3 = "UnreferencedStr";
+        memcpy(raw.data() + 0x680, s3, strlen(s3) + 1);
+
+        // .text function at RVA 0x1000:
+        //   0x1000: 48 8D 0D <disp32>   lea rcx, [rip + (0x2010 - 0x1007)]
+        //   0x1007: 48 8D 15 <disp32>   lea rdx, [rip + (0x2040 - 0x100E)]
+        //   0x100E: C3                  ret
+        const int32_t d1 = 0x2010 - 0x1007;
+        const int32_t d2 = 0x2040 - 0x100E;
+        uint8_t* code = raw.data() + 0x400;
+        code[0] = 0x48; code[1] = 0x8D; code[2] = 0x0D; memcpy(code + 3, &d1, 4);
+        code[7] = 0x48; code[8] = 0x8D; code[9] = 0x15; memcpy(code + 10, &d2, 4);
+        code[14] = 0xC3;
+
+        RUNTIME_FUNCTION rf{0x1000, 0x1010, 0};
+        memcpy(raw.data() + 0x800, &rf, sizeof(rf));
+
+        auto img = std::make_shared<hx::PeImageInfo>();
+        std::string err;
+        check(hx::load_pe_image_bytes(raw, L"strxref.exe", *img, &err),
+              "string_xref: synthetic PE32+ image loads cleanly");
+        hx::Target t(hx::make_pe_target_ops(img));
+        check(t.attach(hx::kPeStaticPid, err), "string_xref: Target attaches to synthetic PE");
+
+        std::vector<hx::ModuleStringEntry> strings;
+        check(hx::enumerate_module_strings(t, img->imageBase, img->sizeOfImage, strings, 4, 1024, &err),
+              "string_xref: enumerate_module_strings succeeds (" + err + ")");
+        bool sawAscii = false, sawUtf16 = false;
+        for (const auto& s : strings) {
+            if (!s.isUtf16 && s.rva == 0x2010 && s.text == "HexForgeSecret") sawAscii = true;
+            if (s.isUtf16 && s.rva == 0x2040 && s.text == "AmmoCount") sawUtf16 = true;
+        }
+        check(sawAscii && sawUtf16, "string_xref: discovers both ASCII and UTF-16LE strings at exact RVAs");
+
+        auto refs1 = hx::find_string_xrefs(t, img->imageBase, img->sizeOfImage, img->imageBase + 0x2010);
+        check(refs1.size() == 1 && refs1[0].site == img->imageBase + 0x1000 &&
+                  refs1[0].funcBegin == img->imageBase + 0x1000,
+              "string_xref: finds exact RIP-relative LEA reference to ASCII string");
+
+        auto refs2 = hx::find_string_xrefs(t, img->imageBase, img->sizeOfImage, img->imageBase + 0x2040);
+        check(refs2.size() == 1 && refs2[0].site == img->imageBase + 0x1007 &&
+                  refs2[0].funcBegin == img->imageBase + 0x1000,
+              "string_xref: finds exact RIP-relative LEA reference to UTF-16LE string");
+
+        auto refsNone = hx::find_string_xrefs(t, img->imageBase, img->sizeOfImage, img->imageBase + 0x2080);
+        check(refsNone.empty(), "string_xref: unreferenced string returns zero references");
+        t.detach();
+    }
+
+    // 4. Real Windows PE (notepad.exe) enumerates strings cleanly in Static PE mode.
+    {
+        const std::wstring notepad = L"C:\\Windows\\System32\\notepad.exe";
+        if (GetFileAttributesW(notepad.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            auto img = std::make_shared<hx::PeImageInfo>();
+            std::string err;
+            if (hx::load_pe_image(notepad, *img, &err)) {
+                hx::Target t(hx::make_pe_target_ops(img));
+                if (t.attach(hx::kPeStaticPid, err)) {
+                    std::vector<hx::ModuleStringEntry> strings;
+                    check(hx::enumerate_module_strings(t, img->imageBase, img->sizeOfImage, strings, 6, 4096, &err) &&
+                              !strings.empty(),
+                          "string_xref: real notepad.exe enumerates module strings in Static PE mode (" +
+                              std::to_string(strings.size()) + " strings)");
+                    t.detach();
+                }
+            }
+        }
+    }
 }

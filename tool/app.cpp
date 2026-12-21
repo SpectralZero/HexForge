@@ -299,6 +299,8 @@ static bool prepare_app_close() noexcept {
     app.snapshotCancel = true;
     if (app.snapshotThread.joinable()) app.snapshotThread.join();
     if (app.symThread.joinable()) app.symThread.join();
+    app.modStringCancel = true;
+    if (app.modStringThread.joinable()) app.modStringThread.join();
     app.clusterCancel = true;
     if (app.clusterThread.joinable()) app.clusterThread.join();
     std::string error;

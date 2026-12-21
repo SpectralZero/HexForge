@@ -246,4 +246,274 @@ CallTreeNode build_call_tree(const Target& target, const std::vector<FunctionEnt
     return root;
 }
 
+namespace {
+
+struct PeSectionSpan {
+    uint32_t rva = 0;
+    uint32_t size = 0;
+    uint32_t characteristics = 0;
+};
+
+bool read_pe_sections(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                      std::vector<PeSectionSpan>& out, bool& is64Out, std::string* error) {
+    out.clear();
+    is64Out = true;
+    uint8_t hdr[4096] = {};
+    if (!target.read(moduleBase, hdr, sizeof(hdr))) {
+        if (error) *error = "could not read module PE header";
+        return false;
+    }
+    IMAGE_DOS_HEADER dos{};
+    memcpy(&dos, hdr, sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        (size_t)dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER) + 2 > sizeof(hdr)) {
+        if (error) *error = "invalid PE DOS/NT header";
+        return false;
+    }
+    const size_t ntOff = (size_t)dos.e_lfanew;
+    DWORD sig = 0;
+    memcpy(&sig, hdr + ntOff, 4);
+    if (sig != IMAGE_NT_SIGNATURE) {
+        if (error) *error = "missing PE signature";
+        return false;
+    }
+    IMAGE_FILE_HEADER fh{};
+    memcpy(&fh, hdr + ntOff + 4, sizeof(fh));
+    WORD magic = 0;
+    memcpy(&magic, hdr + ntOff + 4 + sizeof(fh), 2);
+    is64Out = (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+    const size_t secOff = ntOff + 4 + sizeof(fh) + fh.SizeOfOptionalHeader;
+    const size_t numSec = (std::min)((size_t)fh.NumberOfSections, (size_t)96);
+    if (secOff + numSec * sizeof(IMAGE_SECTION_HEADER) > sizeof(hdr)) {
+        if (error) *error = "PE section table exceeds header page";
+        return false;
+    }
+    for (size_t i = 0; i < numSec; ++i) {
+        IMAGE_SECTION_HEADER sh{};
+        memcpy(&sh, hdr + secOff + i * sizeof(sh), sizeof(sh));
+        uint32_t span = (std::max)(sh.Misc.VirtualSize, sh.SizeOfRawData);
+        if (!span || sh.VirtualAddress >= moduleSize) continue;
+        if ((uint64_t)sh.VirtualAddress + span > moduleSize)
+            span = (uint32_t)(moduleSize - sh.VirtualAddress);
+        out.push_back({sh.VirtualAddress, span, sh.Characteristics});
+    }
+    return !out.empty();
+}
+
+bool is_printable_ascii(uint8_t b) noexcept {
+    return (b >= 0x20 && b <= 0x7E) || b == '\t';
+}
+
+void scan_code_block_for_string_refs(const uint8_t* code, size_t codeLen, uintptr_t blockBase,
+                                     uintptr_t funcBegin, uintptr_t stringAddr, bool is64,
+                                     std::vector<StringXref>& out, size_t maxRefs) {
+    if (codeLen < 4 || out.size() >= maxRefs) return;
+
+    // Fast prefilter before invoking Zydis: for x64 RIP-relative memory operands,
+    // the 4-byte disp32 sits within [0, 8] bytes before the instruction's next RIP.
+    if (is64) {
+        bool candidate = false;
+        for (size_t off = 0; off + 4 <= codeLen; ++off) {
+            int32_t disp = 0;
+            memcpy(&disp, code + off, 4);
+            const uintptr_t baseNext = blockBase + off + 4;
+            const uintptr_t resolved = (uintptr_t)((int64_t)baseNext + (int64_t)disp);
+            if (resolved <= stringAddr && stringAddr - resolved <= 8) {
+                candidate = true;
+                break;
+            }
+        }
+        if (!candidate) return;
+    }
+
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, is64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
+                     is64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisFormatter fmt;
+    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    size_t off = 0;
+    while (off < codeLen && out.size() < maxRefs) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + off, codeLen - off, &ins, ops))) {
+            ++off;
+            continue;
+        }
+        const uintptr_t site = blockBase + off;
+        bool matched = false;
+        for (ZyanU8 k = 0; k < ins.operand_count_visible; ++k) {
+            if (is64 && ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                ops[k].mem.base == ZYDIS_REGISTER_RIP) {
+                ZyanU64 targetAddr = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &ops[k], site, &targetAddr)) &&
+                    (uintptr_t)targetAddr == stringAddr) {
+                    matched = true;
+                    break;
+                }
+            } else if (!is64 && ops[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                       !ops[k].imm.is_relative && (uintptr_t)ops[k].imm.value.u == stringAddr) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            char text[128] = {};
+            ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible,
+                                            text, sizeof(text), site, ZYAN_NULL);
+            out.push_back({site, funcBegin, text});
+        }
+        off += ins.length ? ins.length : 1;
+    }
+}
+
+} // namespace
+
+bool enumerate_module_strings(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                              std::vector<ModuleStringEntry>& out, size_t minLen,
+                              size_t maxStrings, std::string* error,
+                              const std::atomic<bool>* cancel) {
+    out.clear();
+    if (error) error->clear();
+    if (minLen < 3) minLen = 3;
+    if (minLen > 64) minLen = 64;
+    if (!moduleBase || moduleSize < 0x1000) {
+        if (error) *error = "invalid module base or size";
+        return false;
+    }
+
+    std::vector<PeSectionSpan> sections;
+    bool is64 = true;
+    if (!read_pe_sections(target, moduleBase, moduleSize, sections, is64, error)) return false;
+
+    size_t totalRead = 0;
+    std::vector<uint8_t> chunk;
+    constexpr size_t kChunk = 256u << 10;
+    constexpr size_t kMaxPreview = 160;
+
+    for (const auto& sec : sections) {
+        if (cancel && cancel->load()) break;
+        if (out.size() >= maxStrings || totalRead >= kMaxModuleStringScanBytes) break;
+        // Scan readable non-executable data sections (.rdata, .data, etc.).
+        if (!(sec.characteristics & IMAGE_SCN_MEM_READ) || (sec.characteristics & IMAGE_SCN_MEM_EXECUTE))
+            continue;
+
+        uint32_t off = 0;
+        while (off < sec.size && out.size() < maxStrings && totalRead < kMaxModuleStringScanBytes) {
+            if (cancel && cancel->load()) break;
+            const size_t want = (std::min)({(size_t)(sec.size - off), kChunk, kMaxModuleStringScanBytes - totalRead});
+            chunk.resize(want);
+            if (!target.read(moduleBase + sec.rva + off, chunk.data(), want)) {
+                off += (uint32_t)want;
+                continue;
+            }
+            totalRead += want;
+
+            // 1. Printable ASCII / UTF-8 runs.
+            size_t i = 0;
+            while (i < want && out.size() < maxStrings) {
+                if (!is_printable_ascii(chunk[i])) { ++i; continue; }
+                size_t start = i;
+                while (i < want && is_printable_ascii(chunk[i]) && (i - start) < kMaxPreview) ++i;
+                size_t len = i - start;
+                // Require NUL terminator or hitting preview cap to avoid random binary noise.
+                const bool terminated = (i < want && chunk[i] == 0) || len == kMaxPreview;
+                if (len >= minLen && terminated) {
+                    const uint32_t rva = sec.rva + off + (uint32_t)start;
+                    out.push_back({moduleBase + rva, rva, false,
+                                   std::string(reinterpret_cast<const char*>(chunk.data() + start), len)});
+                }
+                while (i < want && is_printable_ascii(chunk[i])) ++i;
+            }
+
+            // 2. Printable UTF-16LE runs (2-byte aligned within the chunk).
+            size_t j = 0;
+            while (j + 1 < want && out.size() < maxStrings) {
+                if (!(is_printable_ascii(chunk[j]) && chunk[j + 1] == 0)) { j += 2; continue; }
+                size_t start = j;
+                std::string decoded;
+                decoded.reserve(32);
+                while (j + 1 < want && is_printable_ascii(chunk[j]) && chunk[j + 1] == 0 &&
+                       decoded.size() < kMaxPreview) {
+                    decoded.push_back((char)chunk[j]);
+                    j += 2;
+                }
+                const bool terminated = (j + 1 < want && chunk[j] == 0 && chunk[j + 1] == 0) ||
+                                        decoded.size() == kMaxPreview;
+                if (decoded.size() >= minLen && terminated) {
+                    const uint32_t rva = sec.rva + off + (uint32_t)start;
+                    out.push_back({moduleBase + rva, rva, true, std::move(decoded)});
+                }
+                while (j + 1 < want && is_printable_ascii(chunk[j]) && chunk[j + 1] == 0) j += 2;
+            }
+
+            off += (uint32_t)want;
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const ModuleStringEntry& a, const ModuleStringEntry& b) {
+        return a.rva < b.rva;
+    });
+    out.erase(std::unique(out.begin(), out.end(), [](const ModuleStringEntry& a, const ModuleStringEntry& b) {
+        return a.rva == b.rva && a.isUtf16 == b.isUtf16;
+    }), out.end());
+    return true;
+}
+
+std::vector<StringXref> find_string_xrefs(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                                          uintptr_t stringAddr, const std::vector<FunctionEntry>* pdataFuncs,
+                                          size_t maxRefs, const std::atomic<bool>* cancel) {
+    std::vector<StringXref> out;
+    if (!moduleBase || moduleSize < 0x1000 || !stringAddr) return out;
+
+    std::vector<PeSectionSpan> sections;
+    bool is64 = true;
+    if (!read_pe_sections(target, moduleBase, moduleSize, sections, is64, nullptr)) return out;
+
+    // Prefer .pdata function boundaries on x64 for exact instruction alignment.
+    std::vector<FunctionEntry> localFuncs;
+    const std::vector<FunctionEntry>* funcs = pdataFuncs;
+    if (is64 && (!funcs || funcs->empty())) {
+        if (enumerate_pdata_functions(target, moduleBase, moduleSize, localFuncs))
+            funcs = &localFuncs;
+    }
+
+    std::vector<uint8_t> buf;
+    if (is64 && funcs && !funcs->empty()) {
+        for (size_t i = 0; i < funcs->size() && out.size() < maxRefs; ++i) {
+            if (cancel && cancel->load()) break;
+            const auto& fn = (*funcs)[i];
+            if (fn.end <= fn.begin) continue;
+            const size_t len = (std::min)((size_t)(fn.end - fn.begin), kMaxFunctionScanBytes);
+            if (len < 7) continue;
+            buf.resize(len);
+            if (!target.read(fn.begin, buf.data(), len)) continue;
+            scan_code_block_for_string_refs(buf.data(), len, fn.begin, fn.begin, stringAddr, true, out, maxRefs);
+        }
+        return out;
+    }
+
+    // Fallback for PE32 or stripped modules without .pdata: scan executable sections.
+    constexpr size_t kChunk = 256u << 10;
+    size_t totalRead = 0;
+    for (const auto& sec : sections) {
+        if (cancel && cancel->load()) break;
+        if (out.size() >= maxRefs || totalRead >= kMaxModuleStringScanBytes) break;
+        if (!(sec.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uint32_t off = 0;
+        while (off < sec.size && out.size() < maxRefs && totalRead < kMaxModuleStringScanBytes) {
+            if (cancel && cancel->load()) break;
+            const size_t want = (std::min)({(size_t)(sec.size - off), kChunk, kMaxModuleStringScanBytes - totalRead});
+            buf.resize(want);
+            if (target.read(moduleBase + sec.rva + off, buf.data(), want)) {
+                totalRead += want;
+                scan_code_block_for_string_refs(buf.data(), want, moduleBase + sec.rva + off, 0,
+                                                stringAddr, is64, out, maxRefs);
+            }
+            off += (uint32_t)want;
+        }
+    }
+    return out;
+}
+
 } // namespace hx

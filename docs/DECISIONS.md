@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-047](#adr-047) | Module string discovery and RIP-relative string XREFs | Accepted |
 | [ADR-035](#adr-035) | Standalone full-parity trainer with static deps and embedded runtime | Accepted |
 | [ADR-034](#adr-034) | Function call tracer: observation-only detour, lock-free ring, bounded analysis | Accepted |
 | [ADR-033](#adr-033) | Entity clustering from a seed is a read-only weighted field match | Accepted |
@@ -54,6 +55,34 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-047"></a>
+## ADR-047 — Module string discovery and RIP-relative string XREFs
+
+- **Date:** 2026-12-22
+- **Status:** Accepted
+- **Context:** Searching for a string literal and jumping to the code that
+  references it is the primary entry point for both game and Windows binary
+  analysis. Scanner could find strings, and `.pdata` call graph could find
+  code-to-code callers, but there was no way to list a module's strings and
+  resolve RIP-relative `LEA` references from code into `.rdata`/`.data`.
+- **Decision:** Add read-only `enumerate_module_strings` (UTF-8/ASCII and
+  UTF-16LE across readable non-executable PE sections, bounded to 64 MiB and
+  65,536 strings, cancellable) and `find_string_xrefs` (fast `disp32` prefilter
+  followed by Zydis instruction-boundary decode checking `ZYDIS_REGISTER_RIP`
+  memory operands against `stringAddr` over `.pdata` functions, with an
+  executable-section fallback for PE32/stripped modules). Expose under the
+  Modules tab's `Strings` sub-tab with right-click `Show references` and
+  one-click jump to Disasm.
+- **Consequences:** Works identically in live-target and Static PE modes with
+  zero target writes, zero new dependencies, and zero impact on fail-closed
+  patch invariants. Indirect/computed string tables (jump tables, encrypted
+  strings) are not resolved statically.
+- **Alternatives:** Raw byte scan for `48 8D` without Zydis (rejected: false
+  positives from immediates and missed non-`LEA` RIP-relative memory operands);
+  building a full static analysis database (rejected: out of scope).
 
 ---
 

@@ -76,15 +76,13 @@ void draw_modules_tab(App& app) {
     ImGui::EndChild();
 
     if (!app.modSel) { ImGui::TextDisabled("No module selected."); return; }
-    // Find selected module entry for PDB loading (ADR-040).
+    // Find selected module entry for PDB loading (ADR-040) and String XREFs (ADR-047).
     const hx::ModuleEntry* selMod = nullptr;
     for (const auto& m : app.modules) if (m.base == app.modSel) { selMod = &m; break; }
-    ImGui::Text("Exports of %s (%zu)", app.modSelName.c_str(), app.modExports.size());
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(180);
-    ImGui::InputTextWithHint("##expf", "filter functions", app.modFilter, sizeof(app.modFilter));
+
     if (selMod) {
         const bool symBusy = app.symLoading.load();
+        ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s", app.modSelName.c_str());
         ImGui::SameLine();
         if (symBusy) ImGui::BeginDisabled();
         if (ImGui::SmallButton("Load PDB...")) {
@@ -131,38 +129,252 @@ void draw_modules_tab(App& app) {
         {
             std::lock_guard<std::mutex> lk(app.symMtx);
             if (!app.symStatus.empty()) {
+                ImGui::SameLine();
                 ImGui::TextDisabled("%s", app.symStatus.c_str());
             }
         }
     }
-    if (app.modExports.empty())
-        ImGui::TextDisabled("No name exports (or headers unreadable).");
-    ImGui::BeginChild("exports", ImVec2(0, 0), true);
-    if (ImGui::BeginTable("exp", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
-                                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
-        ImGui::TableSetupColumn("Function");
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 130);
-        ImGui::TableHeadersRow();
-        std::string f = lower(app.modFilter);
-        int shown = 0;
-        for (size_t i = 0; i < app.modExports.size() && shown < 2000; ++i) {
-            const auto& e = app.modExports[i];
-            if (!f.empty() && lower(e.name).find(f) == std::string::npos) continue;
-            ++shown;
-            ImGui::TableNextRow();
-            ImGui::PushID((int)i);
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(e.name.c_str());
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%016llX", (unsigned long long)e.addr);
-            ImGui::TableSetColumnIndex(2);
-            if (ImGui::SmallButton("Disasm")) { snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)e.addr); app.pendingTab = "Disasm"; }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)e.addr); app.pendingTab = "Hex"; }
-            ImGui::PopID();
+
+    if (ImGui::BeginTabBar("##mod_subtabs")) {
+        char expTitle[64];
+        snprintf(expTitle, sizeof(expTitle), "Exports (%zu)###mod_exports", app.modExports.size());
+        if (ImGui::BeginTabItem(expTitle)) {
+            ImGui::SetNextItemWidth(200);
+            ImGui::InputTextWithHint("##expf", "filter exports", app.modFilter, sizeof(app.modFilter));
+            if (app.modExports.empty())
+                ImGui::TextDisabled("No name exports (or headers unreadable).");
+            ImGui::BeginChild("exports", ImVec2(0, 0), true);
+            if (ImGui::BeginTable("exp", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                                ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+                ImGui::TableSetupColumn("Function");
+                ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 130);
+                ImGui::TableHeadersRow();
+                std::string f = lower(app.modFilter);
+                int shown = 0;
+                for (size_t i = 0; i < app.modExports.size() && shown < 2000; ++i) {
+                    const auto& e = app.modExports[i];
+                    if (!f.empty() && lower(e.name).find(f) == std::string::npos) continue;
+                    ++shown;
+                    ImGui::TableNextRow();
+                    ImGui::PushID((int)i);
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextUnformatted(e.name.c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::Text("%016llX", (unsigned long long)e.addr);
+                    ImGui::TableSetColumnIndex(2);
+                    if (ImGui::SmallButton("Disasm")) { snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)e.addr); app.pendingTab = "Disasm"; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)e.addr); app.pendingTab = "Hex"; }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
         }
-        ImGui::EndTable();
+
+        // ── Strings + String XREFs (ADR-047) ────────────────────────────────
+        size_t strCount = 0;
+        {
+            std::lock_guard<std::mutex> lk(app.modStringMtx);
+            if (app.modStringsBase == app.modSel) strCount = app.modStrings.size();
+        }
+        char strTitle[64];
+        snprintf(strTitle, sizeof(strTitle), "Strings (%zu)###mod_strings", strCount);
+        if (ImGui::BeginTabItem(strTitle)) {
+            const bool strBusy = app.modStringBusy.load();
+            ImGui::SetNextItemWidth(90);
+            ImGui::InputInt("min len", &app.modStringMinLen);
+            if (app.modStringMinLen < 3) app.modStringMinLen = 3;
+            if (app.modStringMinLen > 64) app.modStringMinLen = 64;
+            ImGui::SameLine();
+            if (strBusy || !selMod) ImGui::BeginDisabled();
+            if (ui_primary_button("Scan strings")) {
+                if (app.modStringThread.joinable()) app.modStringThread.join();
+                app.modStringCancel = false;
+                app.modStringBusy = true;
+                uintptr_t base = selMod->base;
+                size_t sz = selMod->size;
+                int minL = app.modStringMinLen;
+                std::string mname = app.modSelName;
+                app.modStringThread = std::thread([&app, base, sz, minL, mname]() {
+                    std::vector<hx::ModuleStringEntry> found;
+                    std::string err;
+                    bool ok = hx::enumerate_module_strings(app.target, base, sz, found, (size_t)minL,
+                                                           hx::kMaxModuleStrings, &err, &app.modStringCancel);
+                    std::lock_guard<std::mutex> lk(app.modStringMtx);
+                    app.modStringsBase = base;
+                    app.modStrings = std::move(found);
+                    app.modStringRefs.clear();
+                    app.modStringRefAddr = 0;
+                    app.modStringRefText.clear();
+                    app.modStringStatus = ok
+                        ? ("scanned " + std::to_string(app.modStrings.size()) + " strings in " + mname)
+                        : ("string scan failed: " + err);
+                    app.modStringBusy = false;
+                });
+            }
+            if (strBusy || !selMod) ImGui::EndDisabled();
+            if (strBusy) {
+                ImGui::SameLine();
+                if (ui_danger_button("Cancel")) app.modStringCancel = true;
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(220);
+            ImGui::InputTextWithHint("##strf", "filter strings...", app.modStringFilter, sizeof(app.modStringFilter));
+            {
+                std::lock_guard<std::mutex> lk(app.modStringMtx);
+                if (!app.modStringStatus.empty()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", app.modStringStatus.c_str());
+                }
+            }
+
+            std::vector<hx::ModuleStringEntry> stringsSnap;
+            std::vector<hx::StringXref> refsSnap;
+            uintptr_t refAddrSnap = 0;
+            std::string refTextSnap;
+            {
+                std::lock_guard<std::mutex> lk(app.modStringMtx);
+                if (app.modStringsBase == app.modSel) {
+                    stringsSnap = app.modStrings;
+                    refsSnap = app.modStringRefs;
+                    refAddrSnap = app.modStringRefAddr;
+                    refTextSnap = app.modStringRefText;
+                }
+            }
+
+            const float refPaneH = refAddrSnap ? 165.0f : 0.0f;
+            ImGui::BeginChild("mod_strings_list", ImVec2(0, refPaneH ? -(refPaneH + 8.0f) : 0.0f), true);
+            if (stringsSnap.empty()) {
+                ui_empty_state("No strings scanned yet",
+                               "Click 'Scan strings' to enumerate UTF-8 and UTF-16LE strings in readable data sections. "
+                               "Right-click any string -> Show references to find the code referencing it.");
+            } else if (ImGui::BeginTable("mstrs", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                                         ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+                ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 145);
+                ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 68);
+                ImGui::TableSetupColumn("String", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 100);
+                ImGui::TableHeadersRow();
+                std::string sf = lower(app.modStringFilter);
+                int shown = 0;
+                for (size_t i = 0; i < stringsSnap.size() && shown < 2000; ++i) {
+                    const auto& s = stringsSnap[i];
+                    if (!sf.empty() && lower(s.text).find(sf) == std::string::npos) continue;
+                    ++shown;
+                    ImGui::TableNextRow();
+                    ImGui::PushID((int)i);
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("%016llX", (unsigned long long)s.addr);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextDisabled("%s", s.isUtf16 ? "UTF-16" : "ASCII");
+                    ImGui::TableSetColumnIndex(2);
+                    const bool isRefSel = (s.addr == refAddrSnap);
+                    if (ImGui::Selectable(s.text.c_str(), isRefSel, ImGuiSelectableFlags_SpanAllColumns)) {
+                        // Selecting a row highlights it; right-click or Refs button triggers XREF scan.
+                    }
+                    auto trigger_string_xref = [&]() {
+                        if (app.modStringBusy.load() || !selMod) return;
+                        if (app.modStringThread.joinable()) app.modStringThread.join();
+                        app.modStringCancel = false;
+                        app.modStringBusy = true;
+                        uintptr_t base = selMod->base;
+                        size_t sz = selMod->size;
+                        uintptr_t saddr = s.addr;
+                        std::string stext = s.text;
+                        std::vector<hx::FunctionEntry> cachedFuncs =
+                            (app.disasmFuncsModBase == base) ? app.disasmFuncs : std::vector<hx::FunctionEntry>{};
+                        app.modStringThread = std::thread([&app, base, sz, saddr, stext, cachedFuncs = std::move(cachedFuncs)]() {
+                            auto refs = hx::find_string_xrefs(app.target, base, sz, saddr,
+                                                              cachedFuncs.empty() ? nullptr : &cachedFuncs,
+                                                              128, &app.modStringCancel);
+                            std::lock_guard<std::mutex> lk(app.modStringMtx);
+                            app.modStringRefAddr = saddr;
+                            app.modStringRefText = stext;
+                            app.modStringRefs = std::move(refs);
+                            app.modStringStatus = "found " + std::to_string(app.modStringRefs.size()) +
+                                                  " code reference(s) to string";
+                            app.modStringBusy = false;
+                        });
+                    };
+                    if (ImGui::BeginPopupContextItem("##strctx")) {
+                        if (ImGui::MenuItem("Show references")) trigger_string_xref();
+                        if (ImGui::MenuItem("Open in Hex")) {
+                            snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)s.addr);
+                            app.pendingTab = "Hex";
+                        }
+                        if (ImGui::MenuItem("Copy string")) {
+                            ImGui::SetClipboardText(s.text.c_str());
+                            app.toast("string copied");
+                        }
+                        if (ImGui::MenuItem("Copy address")) {
+                            char ab[32];
+                            snprintf(ab, sizeof(ab), "%016llX", (unsigned long long)s.addr);
+                            ImGui::SetClipboardText(ab);
+                            app.toast("address copied");
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::TableSetColumnIndex(3);
+                    if (ImGui::SmallButton("Refs")) trigger_string_xref();
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Hex")) {
+                        snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)s.addr);
+                        app.pendingTab = "Hex";
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndChild();
+
+            if (refAddrSnap) {
+                ImGui::BeginChild("mod_string_refs", ImVec2(0, 0), true);
+                ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f),
+                                   "References to \"%s\" (0x%llX): %zu",
+                                   refTextSnap.c_str(), (unsigned long long)refAddrSnap, refsSnap.size());
+                if (refsSnap.empty()) {
+                    ImGui::TextDisabled("No direct RIP-relative code references found in this module.");
+                } else if (ImGui::BeginTable("msrefs", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+                    ImGui::TableSetupColumn("Code Site", ImGuiTableColumnFlags_WidthFixed, 145);
+                    ImGui::TableSetupColumn("Function / Symbol", ImGuiTableColumnFlags_WidthFixed, 220);
+                    ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 72);
+                    ImGui::TableHeadersRow();
+                    for (size_t ri = 0; ri < refsSnap.size(); ++ri) {
+                        const auto& r = refsSnap[ri];
+                        ImGui::TableNextRow();
+                        ImGui::PushID((int)ri);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::Text("%016llX", (unsigned long long)r.site);
+                        ImGui::TableSetColumnIndex(1);
+                        std::string sym = app.symbols.format(r.site);
+                        if (sym.empty() && r.funcBegin) sym = app.symbols.format(r.funcBegin);
+                        if (sym.empty() && selMod && r.site >= selMod->base) {
+                            char fb[96];
+                            snprintf(fb, sizeof(fb), "%s+0x%llX", app.modSelName.c_str(),
+                                     (unsigned long long)(r.site - selMod->base));
+                            sym = fb;
+                        }
+                        ImGui::TextUnformatted(sym.c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::TextDisabled("%s", r.disasm.c_str());
+                        ImGui::TableSetColumnIndex(3);
+                        if (ImGui::SmallButton("Disasm")) {
+                            snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)r.site);
+                            app.pendingTab = "Disasm";
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
-    ImGui::EndChild();
 }

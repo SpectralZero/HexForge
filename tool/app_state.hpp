@@ -277,6 +277,20 @@ struct App {
     std::vector<hx::Target::ExportEntry> modExports;
     char modFilter[64] = "";
 
+    // Module strings & string XREFs (ADR-047)
+    uintptr_t modStringsBase = 0;
+    int modStringMinLen = 4;
+    char modStringFilter[96] = "";
+    std::vector<hx::ModuleStringEntry> modStrings;
+    std::vector<hx::StringXref> modStringRefs;
+    uintptr_t modStringRefAddr = 0;
+    std::string modStringRefText;
+    std::string modStringStatus;
+    std::atomic<bool> modStringBusy{false};
+    std::atomic<bool> modStringCancel{false};
+    std::mutex modStringMtx;
+    std::thread modStringThread;
+
     // find-what-writes
     hx::DebugWatch watch;
     char watchAddr[32] = "";

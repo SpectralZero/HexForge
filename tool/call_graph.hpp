@@ -13,6 +13,7 @@
 
 #include "backend.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -70,5 +71,36 @@ std::vector<CallEdge> find_callers(const Target& target, const std::vector<Funct
 CallTreeNode build_call_tree(const Target& target, const std::vector<FunctionEntry>& funcs,
                              uintptr_t rootFuncBegin, int maxDepth = 2,
                              size_t maxChildrenPerNode = 24);
+
+// ── String XREFs (ADR-047) ──────────────────────────────────────────────────
+inline constexpr size_t kMaxModuleStrings = 65536;
+inline constexpr size_t kMaxModuleStringScanBytes = 64u << 20; // 64 MiB read cap
+
+struct ModuleStringEntry {
+    uintptr_t addr = 0;
+    uint32_t rva = 0;
+    bool isUtf16 = false;
+    std::string text;
+};
+
+struct StringXref {
+    uintptr_t site = 0;
+    uintptr_t funcBegin = 0; // containing .pdata function, or 0 if outside .pdata
+    std::string disasm;
+};
+
+// Enumerate printable ASCII/UTF-8 and UTF-16LE strings from readable non-code
+// PE sections of a module (works in both live-target and Static PE modes).
+bool enumerate_module_strings(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                              std::vector<ModuleStringEntry>& out, size_t minLen = 4,
+                              size_t maxStrings = kMaxModuleStrings, std::string* error = nullptr,
+                              const std::atomic<bool>* cancel = nullptr);
+
+// Find x64 RIP-relative code references (e.g. LEA reg, [rip+disp32]) landing
+// on `stringAddr` by walking module .pdata functions (or executable sections
+// if .pdata is absent) at verified Zydis instruction boundaries.
+std::vector<StringXref> find_string_xrefs(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                                          uintptr_t stringAddr, const std::vector<FunctionEntry>* pdataFuncs = nullptr,
+                                          size_t maxRefs = 128, const std::atomic<bool>* cancel = nullptr);
 
 } // namespace hx
