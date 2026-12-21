@@ -249,6 +249,8 @@ bool load_pe_image_bytes(const std::vector<uint8_t>& fileBytes, const std::wstri
 
     IMAGE_FILE_HEADER fh{};
     memcpy(&fh, fileBytes.data() + ntOff + sizeof(DWORD), sizeof(fh));
+    if (fh.Machine != IMAGE_FILE_MACHINE_AMD64 && fh.Machine != IMAGE_FILE_MACHINE_I386)
+        return fail("unsupported PE machine architecture (only x64 and x86 are supported)");
     const size_t optOff = ntOff + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
     if (fh.SizeOfOptionalHeader < sizeof(WORD) || optOff + fh.SizeOfOptionalHeader > fileBytes.size())
         return fail("truncated PE optional header");

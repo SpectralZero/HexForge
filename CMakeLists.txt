@@ -331,6 +331,7 @@ add_executable(hexforge_tool WIN32
     tool/cheat_health.cpp
     tool/cluster.cpp
     tool/pe_target.cpp
+    tool/symbol_store.cpp
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
@@ -408,7 +409,6 @@ add_executable(hexforge_trainer WIN32
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
-    tool/pe_target.cpp
     tool/embedded_runtime.cpp
     tool/ipc.cpp
     src/mem/umf_asm.c
@@ -462,6 +462,7 @@ add_executable(hexforge_data_test
     tests/test_cheat_health.cpp
     tests/test_cluster.cpp
     tests/test_pe_target.cpp
+    tests/test_symbols.cpp
     tests/test_embedded_runtime.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
@@ -480,6 +481,7 @@ add_executable(hexforge_data_test
     tool/cheat_health.cpp
     tool/cluster.cpp
     tool/pe_target.cpp
+    tool/symbol_store.cpp
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp
@@ -490,7 +492,7 @@ add_executable(hexforge_data_test
 )
 target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN HX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(hexforge_data_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32)
+target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32 dbghelp)
 add_dependencies(hexforge_data_test hexforge_patch_fixture)
 
 # B4: measured scan baseline plus the AVX2-vs-scalar equivalence proof.

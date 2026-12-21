@@ -252,22 +252,25 @@ void draw_disasm_tab(App& app) {
         // Context menu must immediately follow Selectable so inline label/note/target
         // text does not replace the last-submitted item ID and break right-click.
         if (attached && ImGui::BeginPopupContextItem("insn")) {
+            const bool isStatic = app.target.is_static_pe();
             if (tgt && ImGui::MenuItem("Follow target")) follow = tgt;
-            if (ImGui::MenuItem("NOP this instruction")) {
+            if (ImGui::MenuItem("NOP this instruction", nullptr, false, !isStatic)) {
                 std::vector<uint8_t> nops(ilen, 0x90);
                 char d[64];
                 snprintf(d, sizeof(d), "NOP %016llX (%d)", (unsigned long long)ia, ilen);
                 apply_patch(app, ia, nops, d);
             }
-            if (ImGui::MenuItem("Install detour (patch this code)")) {
+            if (isStatic && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Static PE - live patching not available");
+            if (ImGui::MenuItem("Install detour (patch this code)", nullptr, false, !isStatic)) {
                 install_auto_detour(app, ia);
             }
-            if (ImGui::MenuItem("Replace with code...")) {
+            if (ImGui::MenuItem("Replace with code...", nullptr, false, !isStatic)) {
                 // Prefill the replace editor below with this instruction's address.
                 snprintf(app.replaceAddr, sizeof(app.replaceAddr), "%llX", (unsigned long long)ia);
                 app.addlog("edit the 'Replace instruction with code' box under the address bar");
             }
-            if (ImGui::MenuItem("Create code cave here")) {
+            if (ImGui::MenuItem("Create code cave here", nullptr, false, !isStatic)) {
                 // The script publisher only admits one exact leaf body, so this is
                 // offered as an editable template, not a one-click apply.
                 int total = ilen;
@@ -354,6 +357,14 @@ void draw_disasm_tab(App& app) {
                 app.pendingTab = "Find Writes";
             }
             ImGui::EndPopup();
+        }
+        // Inline PDB symbol (ADR-040) when loaded for this module.
+        if (app.symbols.has_loaded()) {
+            const std::string sym = app.symbols.format(ia);
+            if (!sym.empty()) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.96f, 1.0f), "[%s]", sym.c_str());
+            }
         }
         // Inline annotation for this instruction, if one is recorded for its
         // module+RVA. Cheap: a single map lookup per visible row.

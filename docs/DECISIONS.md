@@ -1116,3 +1116,34 @@ valid unwind, mapping identity, exact byte state, and session identity.
   `Auto Asm Enable`, `write_data`, `write_code`) refuse fail-closed. Switching
   back to a live process via `Attach` restores `TargetOps::win32()`. Covered
   by `tests/test_pe_target.cpp`.
+
+
+---
+
+<a id="adr-040"></a>
+## ADR-040 — Local PDB symbol loading via dbghelp
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Context:** Resolving virtual addresses to human-readable function names in
+  Disasm, Modules, Find Writes, and Trace dramatically accelerates analysis of
+  native binaries built with debug symbols, in both live processes and Static
+  PE mode.
+- **Decision:** Add `tool/symbol_store.hpp` / `tool/symbol_store.cpp` wrapping
+  Windows `dbghelp.dll` (`SymInitializeW`, `SymLoadModuleExW`, `SymFromAddrW`,
+  `SymCleanup`) behind a process-wide `std::mutex` (all `dbghelp` APIs are
+  single-threaded; Microsoft Learn) and an internal address-lookup cache so
+  60 FPS UI rendering never contends on `dbghelp`.
+  - Every `load_pdb()` call validates the on-disk MSF header (`Microsoft C/C++
+    MSF 7.00` / `2.00`) upfront so missing or corrupt files fail closed with a
+    clear error, and passes explicit `BaseOfDll` + `DllSize` to
+    `SymLoadModuleExW` so PDBs resolve identically in both live processes and
+    Static PE mode.
+  - `load_module_auto()` checks `<module_stem>.pdb` next to the binary and the
+    embedded PE CodeView `RSDS` PDB path on disk. Remote HTTP symbol server
+    downloads (`symsrv.dll`) are not bundled (roadmap).
+  - Studio runs PDB loading on a background worker thread (`App::symThread`)
+    and renders resolved `Symbol+0xDisp` inline in Disasm and Trace.
+- **Consequences:** Local PDBs load non-blocking and resolve symbols across
+  live targets and Static PE images with zero target mutation. Covered by
+  `tests/test_symbols.cpp`.

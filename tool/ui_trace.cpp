@@ -332,9 +332,15 @@ void draw_trace_tab(App& app) {
     json_find_string_after(j, "minNs", minNs);
     json_find_string_after(j, "avgNs", avgNs);
     json_find_string_after(j, "maxNs", maxNs);
-    if (!fnAddr.empty() && fnAddr != "0x0")
-        ImGui::Text("Traced function: %s%s", fnAddr.c_str(),
-                    app.traceLabel.empty() ? "" : ("  (" + app.traceLabel + ")").c_str());
+    if (!fnAddr.empty() && fnAddr != "0x0") {
+        uintptr_t fnVal = 0;
+        if (fnAddr.size() > 2 && fnAddr[0] == '0' && (fnAddr[1] == 'x' || fnAddr[1] == 'X'))
+            fnVal = (uintptr_t)strtoull(fnAddr.c_str() + 2, nullptr, 16);
+        const std::string sym = fnVal ? app.symbols.format(fnVal) : std::string();
+        ImGui::Text("Traced function: %s%s%s", fnAddr.c_str(),
+                    app.traceLabel.empty() ? "" : ("  (" + app.traceLabel + ")").c_str(),
+                    sym.empty() ? "" : ("  [" + sym + "]").c_str());
+    }
     const uint64_t dropped = dropStr.empty() ? 0 : strtoull(dropStr.c_str(), nullptr, 10);
     ImGui::Text("Calls recorded: %s", countStr.c_str());
     if (!recordedStr.empty() && !capStr.empty()) {

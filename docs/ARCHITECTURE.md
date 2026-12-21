@@ -270,6 +270,8 @@ HexForge/
     string_replace.hpp
     struct_codegen.cpp
     struct_codegen.hpp
+    symbol_store.cpp
+    symbol_store.hpp
     theme.cpp
     theme.hpp
     theme_id.hpp
@@ -375,6 +377,7 @@ HexForge/
     test_struct_codegen.cpp
     test_struct_codegen.hpp
     test_suite_selection.ps1
+    test_symbols.cpp
     test_timer_scale.cpp
     test_trace.cpp
     test_trainer.cpp

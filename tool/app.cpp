@@ -298,6 +298,7 @@ static bool prepare_app_close() noexcept {
     if (app.aaThread.joinable()) app.aaThread.join();
     app.snapshotCancel = true;
     if (app.snapshotThread.joinable()) app.snapshotThread.join();
+    if (app.symThread.joinable()) app.symThread.join();
     app.clusterCancel = true;
     if (app.clusterThread.joinable()) app.clusterThread.join();
     std::string error;
@@ -1098,9 +1099,13 @@ static void drawFindWrites(App& app) {
 
     bool pending = app.watch.pending();
     if (!pending) {
-        if (!app.watchRiskAck) ImGui::BeginDisabled();
+        const bool staticPe = app.target.is_static_pe();
+        const bool blockStart = !app.watchRiskAck || staticPe;
+        if (blockStart) ImGui::BeginDisabled();
         const bool clicked = ImGui::Button("Start watching", ImVec2(140, 0));
-        if (!app.watchRiskAck) ImGui::EndDisabled();
+        if (blockStart) ImGui::EndDisabled();
+        if (staticPe && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Static PE - live hardware breakpoints not available");
         if (clicked && !app.watchRiskAck)
             app.addlog("watch start refused: acknowledge the documented hardware-breakpoint risk first");
         else if (clicked && app.watchAddr[0]) {

@@ -169,12 +169,49 @@ void test_pe_target(const std::wstring& exeDir, const std::function<void(bool, c
         t.detach();
     }
 
-    // 3. Corrupt / non-PE file is refused cleanly.
+    // 3. Corrupt / non-PE file and ARM64 PE are refused cleanly.
     {
         std::vector<uint8_t> junk = { 'N', 'O', 'T', 'A', 'P', 'E', 0, 0 };
         hx::PeImageInfo bad;
         std::string err;
         check(!hx::load_pe_image_bytes(junk, L"junk.bin", bad, &err) && !err.empty(),
               "pe_target: non-PE / truncated input is refused with a clear reason");
+
+        auto arm64 = build_synthetic_pe64(false, false);
+        WORD armMachine = IMAGE_FILE_MACHINE_ARM64;
+        memcpy(arm64.data() + 0x80 + 4, &armMachine, sizeof(armMachine));
+        check(!hx::load_pe_image_bytes(arm64, L"arm64.exe", bad, &err) &&
+                  err.find("unsupported PE machine architecture") != std::string::npos,
+              "pe_target: ARM64 PE is refused upfront with unsupported architecture message");
+    }
+
+    // 4. Real 32-bit PE (SysWOW64\attrib.exe) reports X86 (is_wow64=TRUE), and real DLL
+    //    (System32\kernel32.dll) exposes its export table in Static PE mode.
+    {
+        const std::wstring wow = L"C:\\Windows\\SysWOW64\\attrib.exe";
+        if (GetFileAttributesW(wow.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            auto img32 = std::make_shared<hx::PeImageInfo>();
+            std::string err;
+            check(hx::load_pe_image(wow, *img32, &err) && !img32->is64,
+                  "pe_target: 32-bit PE (SysWOW64\\attrib.exe) loads with is64=false");
+            hx::Target t32(hx::make_pe_target_ops(img32));
+            check(t32.attach(hx::kPeStaticPid, err) && t32.architecture() == hx::TargetArchitecture::X86,
+                  "pe_target: 32-bit static PE reports TargetArchitecture::X86 (is_wow64=TRUE)");
+            t32.detach();
+        }
+        const std::wstring k32 = L"C:\\Windows\\System32\\kernel32.dll";
+        if (GetFileAttributesW(k32.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            auto dll = std::make_shared<hx::PeImageInfo>();
+            std::string err;
+            check(hx::load_pe_image(k32, *dll, &err) && dll->is64,
+                  "pe_target: real system DLL (kernel32.dll) loads in Static PE mode");
+            hx::Target td(hx::make_pe_target_ops(dll));
+            if (td.attach(hx::kPeStaticPid, err)) {
+                auto exps = td.module_exports(dll->imageBase);
+                check(!exps.empty(), "pe_target: real DLL exposes parsed export table (" +
+                                         std::to_string(exps.size()) + " exports)");
+                td.detach();
+            }
+        }
     }
 }

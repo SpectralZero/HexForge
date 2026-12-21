@@ -54,3 +54,6 @@ void test_cluster(const std::function<void(bool, const std::string&)>& check);
 
 // v2.3.0: read-only static PE file Target mode (tests/test_pe_target.cpp).
 void test_pe_target(const std::wstring& exeDir, const std::function<void(bool, const std::string&)>& check);
+
+// v2.3.0: local PDB symbol loading via dbghelp (tests/test_symbols.cpp).
+void test_symbols(const std::wstring& exeDir, const std::function<void(bool, const std::string&)>& check);

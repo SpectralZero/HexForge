@@ -76,10 +76,64 @@ void draw_modules_tab(App& app) {
     ImGui::EndChild();
 
     if (!app.modSel) { ImGui::TextDisabled("No module selected."); return; }
+    // Find selected module entry for PDB loading (ADR-040).
+    const hx::ModuleEntry* selMod = nullptr;
+    for (const auto& m : app.modules) if (m.base == app.modSel) { selMod = &m; break; }
     ImGui::Text("Exports of %s (%zu)", app.modSelName.c_str(), app.modExports.size());
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(200);
+    ImGui::SetNextItemWidth(180);
     ImGui::InputTextWithHint("##expf", "filter functions", app.modFilter, sizeof(app.modFilter));
+    if (selMod) {
+        const bool symBusy = app.symLoading.load();
+        ImGui::SameLine();
+        if (symBusy) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("Load PDB...")) {
+            std::string chosen = pick_file(false, L"Program Database (*.pdb)\0*.pdb\0All\0*.*\0", L"pdb");
+            if (!chosen.empty()) {
+                if (app.symThread.joinable()) app.symThread.join();
+                app.symLoading = true;
+                uintptr_t base = selMod->base;
+                uint32_t sz = (uint32_t)selMod->size;
+                std::wstring pdbW = widen(chosen);
+                std::string mname = app.modSelName;
+                app.symThread = std::thread([&app, pdbW, base, sz, mname]() {
+                    std::string err;
+                    bool ok = app.symbols.load_pdb(pdbW, base, sz, &err);
+                    std::lock_guard<std::mutex> lk(app.symMtx);
+                    app.symStatus = ok ? ("PDB loaded for " + mname + ": " + w2u(pdbW))
+                                       : ("PDB load failed for " + mname + ": " + err);
+                    app.symLoading = false;
+                });
+            }
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Load a local .pdb file for %s (works in live and Static PE modes).", app.modSelName.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Auto-load PDB")) {
+            if (app.symThread.joinable()) app.symThread.join();
+            app.symLoading = true;
+            uintptr_t base = selMod->base;
+            uint32_t sz = (uint32_t)selMod->size;
+            std::wstring mpath = selMod->path;
+            std::string mname = app.modSelName;
+            app.symThread = std::thread([&app, mpath, base, sz, mname]() {
+                std::wstring resolved;
+                std::string err;
+                bool ok = app.symbols.load_module_auto(mpath, base, sz, &resolved, &err);
+                std::lock_guard<std::mutex> lk(app.symMtx);
+                app.symStatus = ok ? ("PDB auto-loaded for " + mname + ": " + w2u(resolved))
+                                   : ("PDB auto-load failed for " + mname + ": " + err);
+                app.symLoading = false;
+            });
+        }
+        if (symBusy) ImGui::EndDisabled();
+        {
+            std::lock_guard<std::mutex> lk(app.symMtx);
+            if (!app.symStatus.empty()) {
+                ImGui::TextDisabled("%s", app.symStatus.c_str());
+            }
+        }
+    }
     if (app.modExports.empty())
         ImGui::TextDisabled("No name exports (or headers unreadable).");
     ImGui::BeginChild("exports", ImVec2(0, 0), true);

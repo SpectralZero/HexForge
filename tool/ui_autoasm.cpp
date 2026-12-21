@@ -359,7 +359,12 @@ void draw_autoasm_tab(App& app) {
 
     const bool scriptBusy = !canRun || app.aaRunning.load();
     if (scriptBusy) ImGui::BeginDisabled();
+    const bool staticPe = app.target.is_static_pe();
+    if (staticPe) ImGui::BeginDisabled();
     if (ImGui::Button("Enable (apply)")) run_script(false);
+    if (staticPe) ImGui::EndDisabled();
+    if (staticPe && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Static PE - live patching not available");
     ImGui::SameLine();
     if (ImGui::Button("Check (no writes)")) run_script(true);
     if (scriptBusy) ImGui::EndDisabled();
