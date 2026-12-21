@@ -361,7 +361,7 @@ target_link_libraries(hexforge_tool PRIVATE
     imgui::imgui
     Zydis::Zydis
     d3d11 dxgi d3dcompiler
-    user32 gdi32 advapi32 dbghelp comdlg32
+    user32 gdi32 advapi32 dbghelp imagehlp comdlg32
 )
 if(MSVC)
     target_link_options(hexforge_tool PRIVATE
@@ -495,7 +495,7 @@ add_executable(hexforge_data_test
 )
 target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN HX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(hexforge_data_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32 dbghelp)
+target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32 dbghelp imagehlp)
 add_dependencies(hexforge_data_test hexforge_patch_fixture)
 
 # B4: measured scan baseline plus the AVX2-vs-scalar equivalence proof.

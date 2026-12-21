@@ -214,4 +214,59 @@ void test_pe_target(const std::wstring& exeDir, const std::function<void(bool, c
             }
         }
     }
+
+    // 5. ADR-042: non-destructive static PE byte patching, undo, refusal to overwrite
+    //    source in place, Save Patched Copy As with CheckSumMappedFile, and signed warning.
+    {
+        auto raw = build_synthetic_pe64(false, true);
+        auto img = std::make_shared<hx::PeImageInfo>();
+        std::string err;
+        check(hx::load_pe_image_bytes(raw, L"C:\\Temp\\orig_sample.exe", *img, &err),
+              "pe_patch: synthetic signed PE loads");
+
+        const uintptr_t codeVa = img->imageBase + 0x1000;
+        // Stage a 1-byte patch (0xB8 -> 0x90) and verify rawFile is untouched.
+        check(hx::stage_pe_patch(*img, codeVa, {0x90}, "NOP first byte", &err) &&
+                  img->virtualImage[0x1000] == 0x90 && img->rawFile[0x400] == 0xB8 &&
+                  img->stagedPatches.size() == 1,
+              "pe_patch: stage_pe_patch mutates virtualImage only (rawFile untouched)");
+
+        // Unbacked BSS patch is refused fail-closed.
+        check(!hx::stage_pe_patch(*img, img->imageBase + 0x2300, {0x90}, "bad bss", &err) && !err.empty(),
+              "pe_patch: staging a patch in unbacked BSS is refused");
+
+        // Exact undo restores original byte.
+        check(hx::undo_last_pe_patch(*img, &err) && img->virtualImage[0x1000] == 0xB8 &&
+                  img->stagedPatches.empty(),
+              "pe_patch: undo_last_pe_patch restores exact original byte");
+
+        // Re-stage a patch and test Save Patched Copy As.
+        check(hx::stage_pe_patch(*img, codeVa, {0x90, 0x90}, "2-byte NOP", &err),
+              "pe_patch: re-stage 2-byte NOP succeeds");
+
+        // Refusal to overwrite source file in place.
+        check(!hx::save_patched_pe_copy(*img, img->path, nullptr, nullptr, nullptr, &err) &&
+                  err.find("overwrite") != std::string::npos,
+              "pe_patch: save_patched_pe_copy refuses to overwrite source PE in place");
+
+        // Save to a new .patched.exe copy and verify checksum + bytes + Authenticode warning.
+        wchar_t tempDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        std::wstring outPath = std::wstring(tempDir) + L"hexforge-test-" +
+                               std::to_wstring(GetCurrentProcessId()) + L".patched.exe";
+        DeleteFileW(outPath.c_str());
+        uint32_t oldSum = 0, newSum = 0;
+        bool signedWarn = false;
+        check(hx::save_patched_pe_copy(*img, outPath, &oldSum, &newSum, &signedWarn, &err) &&
+                  newSum != 0 && signedWarn,
+              "pe_patch: Save Patched Copy writes atomically, updates checksum, and flags Authenticode warning");
+
+        // Reload saved copy and verify patched bytes + stored header checksum match.
+        hx::PeImageInfo reloaded;
+        check(hx::load_pe_image(outPath, reloaded, &err) &&
+                  reloaded.virtualImage[0x1000] == 0x90 && reloaded.virtualImage[0x1001] == 0x90 &&
+                  reloaded.checkSum == newSum,
+              "pe_patch: reloaded patched copy carries exact patched bytes and updated CheckSum");
+        DeleteFileW(outPath.c_str());
+    }
 }

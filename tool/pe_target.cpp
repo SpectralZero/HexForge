@@ -1,8 +1,11 @@
-// pe_target.cpp — Read-only static PE file Target mode (ADR-039).
+// pe_target.cpp — Read-only static PE file Target mode (ADR-039) + non-destructive byte patching (ADR-042).
 #include "pe_target.hpp"
+
+#include <imagehlp.h>
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 
 namespace hx {
 
@@ -411,6 +414,147 @@ TargetOps make_pe_target_ops(std::shared_ptr<PeImageInfo> image) {
     ops.enumerate_modules_checked = &pe_enum_modules_checked;
     ops.debugger = nullptr;
     return ops;
+}
+
+namespace {
+std::mutex g_imagehlpMtx;
+
+std::wstring canonical_full_path(const std::wstring& p) {
+    if (p.empty()) return {};
+    wchar_t buf[MAX_PATH * 4] = {};
+    DWORD n = GetFullPathNameW(p.c_str(), (DWORD)(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
+    if (!n || n >= sizeof(buf) / sizeof(buf[0])) return p;
+    std::wstring out(buf, n);
+    for (wchar_t& ch : out) ch = (wchar_t)towlower(ch);
+    return out;
+}
+} // namespace
+
+bool stage_pe_patch(PeImageInfo& img, uintptr_t va, const std::vector<uint8_t>& newBytes,
+                    const std::string& note, std::string* error) {
+    if (error) error->clear();
+    if (newBytes.empty()) { if (error) *error = "patch bytes cannot be empty"; return false; }
+    if (va < img.imageBase || va - img.imageBase > img.virtualImage.size() ||
+        newBytes.size() > img.virtualImage.size() - (size_t)(va - img.imageBase)) {
+        if (error) *error = "patch range lies outside PE virtual image";
+        return false;
+    }
+    uint32_t startFileOff = 0;
+    if (!img.va_to_file_offset(va, startFileOff)) {
+        if (error) *error = "address is in unbacked BSS or outside file-backed PE sections";
+        return false;
+    }
+    // Verify every byte in the patch maps contiguously in rawFile.
+    for (size_t i = 0; i < newBytes.size(); ++i) {
+        uint32_t foff = 0;
+        if (!img.va_to_file_offset(va + i, foff) || foff != startFileOff + i || foff >= img.rawFile.size()) {
+            if (error) *error = "patch spans non-contiguous or unbacked PE section bytes";
+            return false;
+        }
+    }
+    const size_t imgOff = (size_t)(va - img.imageBase);
+    PeStagedPatch rec;
+    rec.va = va;
+    rec.fileOffset = startFileOff;
+    rec.original.assign(img.virtualImage.begin() + imgOff,
+                        img.virtualImage.begin() + imgOff + newBytes.size());
+    rec.patched = newBytes;
+    rec.note = note;
+    memcpy(img.virtualImage.data() + imgOff, newBytes.data(), newBytes.size());
+    img.stagedPatches.push_back(std::move(rec));
+    return true;
+}
+
+bool undo_last_pe_patch(PeImageInfo& img, std::string* error) {
+    if (error) error->clear();
+    if (img.stagedPatches.empty()) {
+        if (error) *error = "no staged PE patches to undo";
+        return false;
+    }
+    const PeStagedPatch rec = std::move(img.stagedPatches.back());
+    img.stagedPatches.pop_back();
+    const size_t imgOff = (size_t)(rec.va - img.imageBase);
+    if (imgOff + rec.original.size() <= img.virtualImage.size())
+        memcpy(img.virtualImage.data() + imgOff, rec.original.data(), rec.original.size());
+    return true;
+}
+
+void undo_all_pe_patches(PeImageInfo& img) {
+    while (!img.stagedPatches.empty()) {
+        undo_last_pe_patch(img, nullptr);
+    }
+}
+
+bool save_patched_pe_copy(const PeImageInfo& img, const std::wstring& destPath,
+                          uint32_t* outOldChecksum, uint32_t* outNewChecksum,
+                          bool* outSignedWarning, std::string* error) {
+    if (error) error->clear();
+    if (outOldChecksum) *outOldChecksum = img.checkSum;
+    if (outNewChecksum) *outNewChecksum = img.checkSum;
+    if (outSignedWarning) *outSignedWarning = img.hasAuthenticode;
+
+    if (destPath.empty()) { if (error) *error = "destination path is empty"; return false; }
+    if (img.rawFile.empty()) { if (error) *error = "no source PE bytes loaded"; return false; }
+    if (!img.path.empty() && canonical_full_path(destPath) == canonical_full_path(img.path)) {
+        if (error) *error = "refused: cannot overwrite the source PE file in place - choose a new filename";
+        return false;
+    }
+
+    std::vector<uint8_t> out = img.rawFile;
+    for (const auto& p : img.stagedPatches) {
+        if ((uint64_t)p.fileOffset + p.patched.size() > out.size()) {
+            if (error) *error = "staged patch offset exceeds file bounds";
+            return false;
+        }
+        memcpy(out.data() + p.fileOffset, p.patched.data(), p.patched.size());
+    }
+
+    // Recompute OptionalHeader.CheckSum via imagehlp CheckSumMappedFile (single-threaded).
+    DWORD headerSum = 0, computedSum = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_imagehlpMtx);
+        PIMAGE_NT_HEADERS nt = CheckSumMappedFile(out.data(), (DWORD)out.size(), &headerSum, &computedSum);
+        if (!nt) {
+            if (error) *error = "CheckSumMappedFile failed (Windows error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+            reinterpret_cast<PIMAGE_NT_HEADERS64>(nt)->OptionalHeader.CheckSum = computedSum;
+        else if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+            reinterpret_cast<PIMAGE_NT_HEADERS32>(nt)->OptionalHeader.CheckSum = computedSum;
+    }
+    if (outOldChecksum) *outOldChecksum = headerSum;
+    if (outNewChecksum) *outNewChecksum = computedSum;
+
+    // Atomic write: <destPath>.tmp -> FlushFileBuffers -> MoveFileExW.
+    const std::wstring tempPath = destPath + L".tmp";
+    HANDLE h = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (error) *error = "could not create output file (Windows error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    size_t done = 0;
+    bool ok = true;
+    while (done < out.size()) {
+        DWORD chunk = (DWORD)(std::min)((size_t)(4u << 20), out.size() - done), put = 0;
+        if (!WriteFile(h, out.data() + done, chunk, &put, nullptr) || put != chunk) { ok = false; break; }
+        done += put;
+    }
+    if (ok) FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(tempPath.c_str());
+        if (error) *error = "write failed while saving patched PE copy";
+        return false;
+    }
+    if (!MoveFileExW(tempPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD code = GetLastError();
+        DeleteFileW(tempPath.c_str());
+        if (error) *error = "atomic rename failed (Windows error " + std::to_string(code) + ")";
+        return false;
+    }
+    return true;
 }
 
 } // namespace hx

@@ -1173,7 +1173,39 @@ valid unwind, mapping identity, exact byte state, and session identity.
      and self-recursion (`C -> C`) terminate cleanly with `recursive = true`.
   - **Known limitation:** Static rel32 analysis discovers direct `E8 CALL` and
     `E9` tail-call edges only; indirect calls (`call rax`, `call [rbx+0x10]`,
-    `FF 15` IAT thunks) are not resolved statically.
+    `FF 15` IAT thunks) are not resolved statically. Leaf functions without
+    `RUNTIME_FUNCTION` entries are not enumerated — calls to them are not shown
+    in caller/callee lists.
 - **Consequences:** Disasm gains a filterable `Functions (.pdata)` browser,
   `Go to function start`, and a clickable 2-hop `Call Tree` modal (paired with
   ADR-040 PDB symbols when loaded). Covered by `tests/test_call_graph.cpp`.
+
+---
+
+<a id="adr-042"></a>
+## ADR-042 — Non-destructive static PE byte patching and Save Patched Copy
+
+- **Date:** 2026-12-21
+- **Status:** Accepted (extends ADR-039)
+- **Context:** In Static PE file mode, analysts frequently want to test small
+  in-place byte/NOP patches and export a patched executable copy without
+  risking corruption of the original binary or invalidating its PE header
+  checksum.
+- **Decision:** Add an in-memory patch journal (`PeImageInfo::stagedPatches`)
+  and three pure operations in `tool/pe_target.hpp` / `tool/pe_target.cpp`:
+  1. `stage_pe_patch()` validates that every byte maps contiguously to
+     file-backed bytes (refusing unbacked BSS / OOB ranges), snapshots exact
+     original bytes, updates `virtualImage` for immediate Hex/Disasm feedback,
+     and leaves `rawFile` and disk untouched.
+  2. `undo_last_pe_patch()` / `undo_all_pe_patches()` restore exact original
+     bytes before save.
+  3. `save_patched_pe_copy()` refuses to overwrite `img.path` in place
+     (canonical full-path check via `GetFullPathNameW`), applies staged patches
+     to a copy of `rawFile`, recomputes `OptionalHeader.CheckSum` via
+     `imagehlp.dll::CheckSumMappedFile` (serialized behind a mutex; Microsoft
+     Learn), writes atomically via `<dest>.tmp` + `FlushFileBuffers` +
+     `MoveFileExW`, and surfaces a clear warning when `IMAGE_DIRECTORY_ENTRY_SECURITY`
+     is present (Authenticode signature invalidated).
+- **Consequences:** Static PE editing is 100% non-destructive, reversible, and
+  produces valid checksummed copies. Section resizing and import-table
+  rebuilding remain out of scope (roadmap). Covered by `tests/test_pe_target.cpp`.

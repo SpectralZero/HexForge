@@ -35,6 +35,14 @@ struct PeSectionInfo {
     DWORD protect = PAGE_READONLY;
 };
 
+struct PeStagedPatch {
+    uintptr_t va = 0;
+    uint32_t fileOffset = 0;
+    std::vector<uint8_t> original;
+    std::vector<uint8_t> patched;
+    std::string note;
+};
+
 struct PeImageInfo {
     std::wstring path;
     std::wstring name;
@@ -52,11 +60,30 @@ struct PeImageInfo {
     std::vector<PeSectionInfo> sections;
     std::vector<uint8_t> rawFile;       // original on-disk bytes (immutable)
     std::vector<uint8_t> virtualImage;  // mapped [imageBase, imageBase + sizeOfImage)
+    std::vector<PeStagedPatch> stagedPatches; // non-destructive in-memory patch journal (ADR-042)
 
     // Convert a virtual address inside [imageBase, imageBase + sizeOfImage) to a
     // raw file offset, or false if the address lies in unbacked BSS / outside sections.
     bool va_to_file_offset(uintptr_t va, uint32_t& outRawOffset) const noexcept;
 };
+
+// Non-destructive static PE byte patching (ADR-042).
+// Stages an in-place byte patch in `img.virtualImage` + `img.stagedPatches`
+// without touching `img.rawFile` or disk. Refuses unbacked BSS or OOB ranges.
+bool stage_pe_patch(PeImageInfo& img, uintptr_t va, const std::vector<uint8_t>& newBytes,
+                    const std::string& note, std::string* error = nullptr);
+bool undo_last_pe_patch(PeImageInfo& img, std::string* error = nullptr);
+void undo_all_pe_patches(PeImageInfo& img);
+
+// Write a patched copy to a NEW path atomically (.tmp + MoveFileExW) and
+// recompute OptionalHeader.CheckSum via CheckSumMappedFile (imagehlp.dll).
+// Refuses to overwrite `img.path` in place; sets `outSignedWarning` when the
+// image carries an Authenticode security directory.
+bool save_patched_pe_copy(const PeImageInfo& img, const std::wstring& destPath,
+                          uint32_t* outOldChecksum = nullptr,
+                          uint32_t* outNewChecksum = nullptr,
+                          bool* outSignedWarning = nullptr,
+                          std::string* error = nullptr);
 
 // Parse and map a PE file from disk into a read-only virtual image.
 // Refuses non-PE, truncated, or oversized files cleanly.

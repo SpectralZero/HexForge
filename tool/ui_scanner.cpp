@@ -526,14 +526,70 @@ void draw_hex_tab(App& app) {
             ImGui::SetNextItemWidth(60);
             ImGui::InputText("##edb", app.hexEditByte, sizeof(app.hexEditByte), ImGuiInputTextFlags_CharsHexadecimal);
             ImGui::SameLine();
-            if (ImGui::Button("Write byte")) {
+            if (ImGui::Button(app.staticPe ? "Stage PE byte" : "Write byte")) {
                 uint8_t v = (uint8_t)strtoul(app.hexEditByte, nullptr, 16);
-                if (app.target.write(base + app.hexSel, &v, 1)) { app.hexBuf[app.hexSel] = v; app.toast("byte written"); }
+                if (app.staticPe) {
+                    std::string perr;
+                    if (hx::stage_pe_patch(*app.staticPe, base + app.hexSel, {v}, "Hex byte edit", &perr)) {
+                        app.hexBuf[app.hexSel] = v;
+                        app.toast("PE byte staged (source file untouched)");
+                    } else {
+                        app.hexStatus = perr;
+                    }
+                } else if (app.target.write(base + app.hexSel, &v, 1)) {
+                    app.hexBuf[app.hexSel] = v;
+                    app.toast("byte written");
+                }
             }
             ImGui::SameLine();
             ImGui::TextDisabled("editing +%X (%016llX)", app.hexSel, (unsigned long long)(base + app.hexSel));
         } else {
             ImGui::TextDisabled("Click any byte below to edit it; right-click to copy as hex or C array.");
+        }
+        if (app.staticPe) {
+            ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f), "Static PE staged patches: %zu",
+                               app.staticPe->stagedPatches.size());
+            ImGui::SameLine();
+            if (app.staticPe->stagedPatches.empty()) ImGui::BeginDisabled();
+            if (ImGui::SmallButton("Undo last")) {
+                hx::undo_last_pe_patch(*app.staticPe);
+                app.toast("last PE patch undone");
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Undo all")) {
+                hx::undo_all_pe_patches(*app.staticPe);
+                app.toast("all PE patches undone");
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Save Patched Copy As...")) {
+                std::wstring stem = app.staticPe->name;
+                size_t dot = stem.find_last_of(L'.');
+                std::wstring defName = dot != std::wstring::npos
+                    ? stem.substr(0, dot) + L".patched" + stem.substr(dot)
+                    : stem + L".patched.exe";
+                std::string dest = pick_file(true, L"PE Binaries (*.exe;*.dll)\0*.exe;*.dll\0All\0*.*\0", L"exe", defName.c_str());
+                if (!dest.empty()) {
+                    uint32_t oldSum = 0, newSum = 0;
+                    bool signedWarn = false;
+                    std::string serr;
+                    if (hx::save_patched_pe_copy(*app.staticPe, widen(dest), &oldSum, &newSum, &signedWarn, &serr)) {
+                        char msg[320];
+                        snprintf(msg, sizeof(msg), "saved patched PE copy: %s (CheckSum 0x%08X -> 0x%08X)%s",
+                                 dest.c_str(), oldSum, newSum,
+                                 signedWarn ? " [WARNING: Authenticode signature invalidated]" : "");
+                        app.addlog(msg);
+                        app.toast(signedWarn ? "saved patched PE (Authenticode invalidated)" : "saved patched PE copy");
+                    } else {
+                        app.addlog("save patched PE refused: " + serr);
+                        app.toast(serr);
+                    }
+                }
+            }
+            if (app.staticPe->stagedPatches.empty()) ImGui::EndDisabled();
+            if (app.staticPe->hasAuthenticode) {
+                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
+                                   "Warning: binary carries an Authenticode signature - patching invalidates it.");
+            }
         }
         // Inline search in current hex buffer (hex bytes or ASCII).
         static char hexFind[128] = "";

@@ -282,7 +282,19 @@ void draw_disasm_tab(App& app) {
                 apply_patch(app, ia, nops, d);
             }
             if (isStatic && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Static PE - live patching not available");
+                ImGui::SetTooltip("Static PE - live patching not available (use Stage PE NOP below)");
+            if (isStatic && app.staticPe && ImGui::MenuItem("Stage PE NOP (non-destructive)")) {
+                std::vector<uint8_t> nops((size_t)ilen, 0x90);
+                std::string perr;
+                char d[64];
+                snprintf(d, sizeof(d), "NOP %016llX (%d)", (unsigned long long)ia, ilen);
+                if (hx::stage_pe_patch(*app.staticPe, ia, nops, d, &perr)) {
+                    disassemble_at(app, app.disasmLast);
+                    app.toast("staged PE NOP (save from Hex tab)");
+                } else {
+                    app.addlog("stage PE NOP refused: " + perr);
+                }
+            }
             if (ImGui::MenuItem("Install detour (patch this code)", nullptr, false, !isStatic)) {
                 install_auto_detour(app, ia);
             }
