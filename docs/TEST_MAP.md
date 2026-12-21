@@ -3,7 +3,7 @@
 Feature -> binary -> suite/test -> what it proves. Run one row with the command
 in the last column; run everything with `tests/run_heavy.ps1`.
 
-Counts below are the v2.2.0 release figures. Treat a count change as a signal to
+Counts below are the v2.3.0 release figures. Treat a count change as a signal to
 update this file, not as a failure by itself.
 
 ## Runtime (`umf_test.exe`)

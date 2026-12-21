@@ -2,7 +2,7 @@
 
 **A native, fail-closed Windows x64 reverse-engineering workbench and standalone trainer framework — AVX2 memory scanner, Zydis-powered Auto Asm & Lua IDEs, relocating trampoline hook engine, hardware Find Writes, struct dissector, snapshots/semantic diff, call tracer, DX11 overlay, and single-file static trainer export.**
 
-[![release](https://img.shields.io/badge/release-v2.2.0-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.2.0)
+[![release](https://img.shields.io/badge/release-v2.3.0-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.3.0)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)
 ![language](https://img.shields.io/badge/language-C17%20%2F%20C%2B%2B20-00599C?style=flat-square)
 ![build](https://img.shields.io/badge/build-CMake%20%2B%20vcpkg-064F8C?style=flat-square)
@@ -10,7 +10,7 @@
 ![license](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)
 
 > Built by **[SpectralZero](https://github.com/SpectralZero)** for any Windows process you own or are authorized to analyze.
-> See the **[v2.2.0 Release Notes](docs/releases/v2.2.0.md)** and **[Architecture Decisions (ADR-001..ADR-037)](docs/DECISIONS.md)**.
+> See the **[v2.3.0 Release Notes](docs/releases/v2.3.0.md)** and **[Architecture Decisions (ADR-001..ADR-046)](docs/DECISIONS.md)**.
 
 [Highlights](#highlights) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Themes](#appearance--re-themes) · [Build](#build) · [Quick Start](#quick-start) · [Lua API](#lua-api-injected-sandbox) · [Safety Model](#safety-model) · [Testing](#testing) · [Known Limitations](#known-limitations)
 
@@ -34,15 +34,16 @@ Every mutation path is **fail-closed**: patch sites are decoded and certified be
 | Subsystem | Capabilities |
 |---|---|
 | **Scanner & Hex** | Typed scans (`int8`–`int64`, `float`, `double`) with AVX2 fast paths, RAM-aware unknown scans, AOB byte signatures, UTF-8/UTF-16 strings; Hex viewer with `module+offset` navigation, Live change flash, inline hex/ASCII search, Data Inspector, and `Copy as hex / C array`. |
-| **Snapshots & Diff** | Read-only capture (`Module`, `Writable`, `All`, or `{base,size}` scope) with hardware-aware RAM caps (`GlobalMemoryStatusEx` default/max + 80% free-RAM guard), chunked semantic diff (`Auto` / `Hex` / `Int` / `Float`), `.txt`/`.json` export, and bounded `HXSNAP01` disk persistence. |
-| **Find Writes** | Hardware breakpoints capturing exact read/write instructions with full GP/XMM registers, 4-word stack snapshot, one-click copy, and direct `Struct[rcx]` / `Hex[rcx]` / `Cluster[rcx]` / `Make AOB` / `+NOP` routes *(opt-in; see [Known Limitations](#known-limitations))*. |
-| **Disassembly** | Zydis x64 decoder with `module+offset` navigation, `< Back` / `Fwd >` history, `Compact` row density, persistent module+RVA labels/notes, `.asm` & `.map` export, and **Show callers** (bounded read-only `E8`/`E9` rel32 scan). |
+| **Static PE & Patching** | Open PE32/PE32+ `.exe`/`.dll`/`.sys` files from disk via `TargetOps` (ADR-039) — Scanner, Disasm, Hex, Exports, Struct, and Call Graph work without launching the binary; stage non-destructive byte/NOP patches with exact undo and **Save Patched Copy As…** with `CheckSumMappedFile` recalculation and Authenticode warnings (ADR-042). |
+| **Snapshots & Diff** | Read-only memory-mapped streaming capture (`4 MiB` buffer) and 64 KiB-aligned sliding-window `MapViewOfFile` diff (`~40 MiB` peak RAM even on multi-GB captures, ADR-038), semantic diff (`Auto` / `Hex` / `Int` / `Float`), `.txt`/`.json` export, and bounded `HXSNAP01` persistence. |
+| **Find Writes** | Hardware breakpoints capturing exact read/write instructions with full GP/XMM registers, 4-word stack snapshot, one-click copy, `Generate Lua hook (this hit)` (ADR-046), and direct `Struct[rcx]` / `Hex[rcx]` / `Cluster[rcx]` / `Make AOB` / `+NOP` routes *(opt-in; see [Known Limitations](#known-limitations))*. |
+| **Disassembly & Call Graph** | Zydis x64 decoder with `module+offset` navigation, `< Back` / `Fwd >` history, `Compact` row density, inline local **PDB symbols** (`dbghelp`, ADR-040), persistent module+RVA labels/notes, `.pdata` **Functions browser** & cycle-safe 2-hop **Static Call Tree** (ADR-041), `.asm`/`.map` export, and Lua hook codegen (ADR-046). |
 | **Auto Asm IDE** | Syntax-highlighted x64 editor with line-number error jump, autocomplete, hover ISA docs (~80 mnemonics), cached per-line byte preview, `Ctrl+F`/`H`/`Z`/`Y`, reference & templates sidebar, `#error` fail-closed guards, and `Check` / `Enable` / `Disable`. |
 | **Hook Engine** | Relocating trampoline builder (RIP-relative rebasing, absolute branch lifting) with register- and flag-preserving stubs safe at mid-function sites, supporting up to **128 simultaneous Lua hooks** and **32 per-frame callbacks**. |
 | **Lua IDE & Sandbox** | Shared syntax-highlighted Lua 5.4 IDE, interactive `umf.*` API browser (43 APIs), Generic RE Cookbook, snippet library, persisted 500-line REPL history, and injected async sandbox (`64 MiB` heap / `100M` instruction budget). |
-| **Call Tracer** | Observation-only C-speed detour tracer (`~93 ns/call`, 64-frame TLS shadow stack for recursion) with configurable lock-free ring (`4096..65536`), per-register/return histograms, bucketed `r²` correlations, entry-to-entry timing, and JSON export. |
+| **Call Tracer & Trace Diff** | Observation-only C-speed detour tracer (`~93 ns/call`, 64-frame TLS shadow stack for recursion) with configurable lock-free ring (`4096..65536`), per-register/return histograms, bucketed `r²` correlations, entry-to-entry timing, JSON export, and **Trace Diff** (Baseline A vs Action B, ADR-044). |
 | **Entity Clustering** | Weighted read-only peer discovery from a seed object (`Cluster [rcx]` in Find Writes or Struct), capped at 200 matches, with per-field distinctiveness weights, offset picker, and explicit bulk actions. |
-| **Struct Dissector** | Live field type inference, RTTI class detection, editable struct/field names, `+ field` modal, pointer `Follow` / `< Back`, `.hxs` layout save/load, and C++ header export with `static_assert(sizeof)` & `offsetof`. |
+| **Struct Dissector** | Live field type inference, RTTI class detection, editable struct/field names, `+ field` modal, **Baseline Diff (`Changed only`)** & side-by-side **Compare B** instance view (ADR-045), pointer `Follow` / `< Back`, `.hxs` layouts, and C++ header export with `static_assert(sizeof)` & `offsetof`. |
 | **Cheat Health** | Optional `#VERSION` metadata (PE `TimeDateStamp`, image hash, masked AOB, live bytes) with read-only `OK` / `Changed` / `Broken` / `Paused` / `Unknown` validation and near-match AOB suggestions in both Studio and exported trainers. |
 | **Trainer & Export** | Value, pointer-chain, AOB-NOP, code-cave, and Kind 5 Lua entries with multi-select, display sort, search/`[Category]` grouping, `Ctrl+Z` undo, hotkey map, Export Preparation modal, and **one-file static `.exe` export** carrying the embedded runtime, fonts, `#THEME`, and `#LAYOUT`. |
 | **Appearance** | Nine curated dark RE-tool themes (`Dracula` default) with fixed brand violet `#7D5CFF`, per-theme syntax tokens, live switching, `hexforge.ini` persistence, and bundled **Inter** + **JetBrains Mono** fonts. |
@@ -269,11 +270,11 @@ Latest verified `v2.2.0` heavy gate result: **3 iterations, 10 suites each, 23,8
 
 ## Known Limitations
 
-- **Live-process only.** Opening a static PE file from disk without a running process is not supported yet (tracked in [docs/ROADMAP.md](docs/ROADMAP.md)).
+- **Static call graph scope.** `.pdata` call trees resolve direct `E8`/`E9` rel32 edges between `RUNTIME_FUNCTION` entries; indirect calls (`call rax`, `FF 15` IAT) and leaf functions without `.pdata` entries are not enumerated statically (ADR-041).
+- **Local PDBs only.** HTTP symbol servers require `symsrv.dll` (not bundled); local `.pdb` files and CodeView `RSDS` paths are supported (ADR-040).
 - **A3 debugger detach window.** Find Writes uses Windows hardware breakpoints. Under heavy thread churn during detach, Windows can deliver a queued `#DB` after detach and terminate the target (documented Windows debug-API limitation, LLVM PR #115712). Find Writes is opt-in with an explicit acknowledgement.
-- **Partial `.CT` import.** External table files import fixed-address and module-relative value cheats; pointer chains and external auto-assembler scripts are reported and never auto-executed.
+- **External `.CT` scripts.** External table files import fixed-address, module-relative, and multi-level pointer-chain entries (ADR-043); external auto-assembler scripts are reported and never auto-executed.
 - **Cave body policy.** Default admission permits proven leaf bodies only; the explicit Expert mode admits decoded, stack-balanced multi-instruction bodies ending on the exact continuation (RIP-relative operands and unbalanced stacks remain refused).
-- **RAM-buffered snapshots.** Multi-GB captures currently buffer in RAM before persisting to `HXSNAP01`; memory-mapped streaming is on [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Speedhack** perturbs the process clock; audio/physics can desync (Expert-gated, off by default).
 
 ---

@@ -1,38 +1,38 @@
-# HexForge Roadmap (v2.2.0 Candidates)
+# HexForge Roadmap (v2.3.1+ Candidates)
 
-Items below are larger feature candidates intentionally deferred out of the
-v2.1.0 audit and hardening pass. Each requires its own ADR, bounded test plan,
-and safety review before implementation.
+Items below are larger feature candidates intentionally deferred out of v2.3.0.
+Each requires its own ADR, bounded test plan, and safety review before
+implementation.
 
-## v2.2.0 Candidates
+## v2.3.1 Candidates
 
-- **Full external table (`.CT`) pointer-chain and script import** — extend the
-  current fixed-address and module-relative value import to parse and present
-  multi-level pointer chains and auto-assembler scripts with explicit review
-  and admission before execution (never auto-executed).
-- **Multi-function simultaneous call tracer** — allow tracing more than one
-  target function at once with per-target rings and cross-function correlation
-  while preserving observation-only semantics and `< 1 us` per-call overhead.
-- **Call-graph / caller discovery and stepping debugger (ADR-023/028)** —
-  revisit only if a concrete analysis workflow cannot be resolved from Find
-  Writes hit context, snapshot diffs, and the call tracer.
-- **Snapshot streaming to a memory-mapped file** — large captures (multi-GB
-  whole-process snapshots) currently buffer in RAM before persisting to
-  `%LOCALAPPDATA%\HexForge\snapshots\`. Streaming region chunks directly to a
-  memory-mapped `HXSNAP01` file would eliminate the 2x RAM footprint during
-  diffs.
-- **Snapshot diff export (CSV / JSON)** — structured export of filtered diff
-  blocks alongside the v2.1.0 clipboard copy action.
-- **Per-cheat runtime overlay pin / hide in standalone trainers** — let authors
-  choose which rows appear in the in-game DX11 overlay directly in the saved
-  `#LAYOUT` metadata.
-- **Static PE file mode (opening an EXE/DLL from disk without a running process)** —
-  not supported; HexForge is currently live-process only (Attach to a running
-  Windows process).
+- **In-process `VEH + DR0` Find Writes (P5)** — an opt-in, non-anti-cheat
+  Find Writes backend inside `umf_runtime.dll` (C11) using
+  `AddVectoredExceptionHandler` + in-process `DR0` arming without
+  `DebugActiveProcess` (eliminating the A3 Windows Debug-API detach window while
+  avoiding `PAGE_GUARD`'s 4 KiB fault storms). Requires dedicated thread-churn
+  stress testing.
+- **Zydis-Semantic Update Migrator (C3)** — one-click migration preview for
+  `Changed` / `Broken` cheats across target updates by decoding original bytes
+  with Zydis, wildcarding only volatile displacements/immediates, and requiring
+  unique match + explicit user review before updating `#VERSION`.
+- **Lightweight Session Workspace (`.hxproj`, C5)** — bounded plain-text
+  project manifest binding a target executable's PE `TimeDateStamp` to its xref
+  notes, struct layouts, trainer document, watches, and open editor buffers
+  (never auto-enabling live patches on load).
+
+## Long-Term / Future Candidates
+
+- **Remote symbol server (`symsrv.dll`) integration** — optional user-supplied
+  or redistributable `symsrv.dll` support for HTTP symbol stores.
+- **PE section resizing & import-table rebuilding** — beyond v2.3.0's
+  non-destructive in-place byte patching (`ADR-042`).
+- **Multi-function simultaneous call tracer** — trace multiple target functions
+  at once with per-target rings and cross-function correlation.
+- **Per-cheat runtime overlay pin / hide in standalone trainers** — choose
+  which rows appear in the in-game DX11 overlay directly in `#LAYOUT`.
 
 ## Deliberate Safety Boundaries (Not Scheduled for Removal)
-
-These constraints are architectural safety boundaries, not bugs:
 
 - **Cave body admission policy** (ADR-002 / ADR-025): leaf-only default,
   explicit Expert acknowledgement for decoded multi-instruction bodies;

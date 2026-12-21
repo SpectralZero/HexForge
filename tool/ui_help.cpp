@@ -6,8 +6,7 @@
 void draw_help_tab(App& app) {
     (void)app;
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "HexForge Reference & Expert RE Guide");
-    ImGui::TextDisabled("For any Windows process you own or are authorized to analyze. "
-                        "Live-process analysis only (static PE file mode without a running process is on the roadmap).");
+    ImGui::TextDisabled("For any Windows process or static PE32/PE32+ binary you own or are authorized to analyze.");
     ImGui::Separator();
 
     auto item = [](const char* name, const char* desc) {
@@ -22,10 +21,10 @@ void draw_help_tab(App& app) {
 
     if (ImGui::CollapsingHeader("What each tab does", ImGuiTreeNodeFlags_DefaultOpen)) {
         item("TARGETS (left)",
-             "Pick any running Windows process (search by name or PID). Attach opens a handle for memory reading, "
-             "scanning, disassembly, snapshots, and external patches without injecting any DLL. Inject runtime loads "
-             "umf_runtime.dll into the target only when you need in-process Lua, trampoline hooks, call tracing, "
-             "speedhack, or the DX11 overlay. Green [runtime] indicates the pipe is connected.");
+             "Pick any running Windows process (search by name or PID) or click Open PE file... to load a static "
+             "PE32/PE32+ binary (.exe/.dll/.sys) read-only without launching it (ADR-039). Attach opens a process "
+             "handle without injecting any DLL. Inject runtime loads umf_runtime.dll only when you need in-process "
+             "Lua, trampoline hooks, call tracing, speedhack, or the DX11 overlay.");
         item("Wizard",
              "Guided 4-step workflow for quickly isolating a changing numeric value (e.g. a counter, health, or balance) "
              "and promoting it into the Trainer without configuring scanner options manually.");
@@ -41,19 +40,19 @@ void draw_help_tab(App& app) {
              "carrying the embedded runtime, fonts, #THEME, and #LAYOUT — all five cheat kinds, overlay, and speedhack "
              "work standalone with no Studio installed.");
         item("Snapshots",
-             "Read-only capture of target memory and semantic diff of two snapshots (Module, Writable, All, or Range "
-             "{base,size} scope; hardware-aware size cap in Settings). Pick A (older) and B (newer), click Diff, switch "
-             "between Auto / Hex / Int / Float display modes, and Copy or Save diff (.txt / .json). Snapshots persist "
-             "as HXSNAP01 files under %LOCALAPPDATA%\\HexForge\\snapshots\\ with a Load button per on-disk row.");
+             "Read-only memory-mapped streaming capture (4 MiB buffer) and sliding-window diff (64 KiB-aligned "
+             "MapViewOfFile, peak RAM ~40 MiB even for multi-GB snapshots, ADR-038). Pick A and B, click Diff, switch "
+             "Auto / Hex / Int / Float, and Copy or Save diff (.txt / .json). Files persist as HXSNAP01 under "
+             "%LOCALAPPDATA%\\HexForge\\snapshots\\.");
         item("Cluster",
              "Weighted read-only peer discovery from a seed object (reachable from Find Writes or Struct). Samples "
              "structural fields around the seed, scans writable memory (cap 200; refuses non-writable seeds), shows "
              "per-field distinctiveness weights, and lets you pick a field offset for Set all / Freeze all / Add all.");
         item("Trace",
-             "Observation-only function call tracer running inside the injected runtime. Records per-register argument "
-             "histograms, return value histogram, strong arg->return correlations, and entry-to-entry timing (gap "
-             "between consecutive calls) in a configurable lock-free ring (4096-65536 in Settings). Recording is manual "
-             "Start / Stop; stopping saves JSON under %LOCALAPPDATA%\\HexForge\\traces\\ with Reveal in Explorer.");
+             "Observation-only function call tracer running at C speed inside the injected runtime. Records per-register "
+             "argument histograms, return histogram, arg->return correlations, and entry-to-entry timing. Use Save as "
+             "Baseline A + Diff vs Baseline A (Trace Diff, ADR-044) to isolate action-exclusive or spiked register values "
+             "with one-click Struct/Cluster/Lua-filter shortcuts.");
         item("Pointer Scan",
              "Searches for module+offset pointer chains to an address with progress and Cancel. Save map, restart the "
              "target, Load map, and Revalidate. Green means the chain currently reaches readable memory — verify the "
@@ -65,9 +64,10 @@ void draw_help_tab(App& app) {
              "churn, Windows can deliver a queued breakpoint exception after detach and terminate the target "
              "(STATUS_SINGLE_STEP — documented Windows debug-API limitation, LLVM PR #115712). Opt-in only.");
         item("Disasm",
-             "Zydis x64 disassembler with module+offset navigation, < Back / Fwd > history, Compact row density, "
-             "labels/notes (persisted per module+RVA), Export .asm / .map, and Show callers (static rel32 xrefs). "
-             "Right-click to Follow, NOP/patch (with Revert), Copy as AOB, Show in Hex, Watch writes, or Create code cave.");
+             "Zydis x64 disassembler with module+offset navigation, < Back / Fwd > history, Compact density, inline "
+             "local PDB symbols (ADR-040), persistent labels/notes, .pdata Functions browser & 2-hop Static Call Tree "
+             "(ADR-041), Export .asm / .map, Stage PE NOP (in Static PE mode, ADR-042), and Generate Lua observation / "
+             "{mutate=true} hooks (ADR-046).");
         item("Auto Asm",
              "Syntax-highlighted x64 auto-assembler with live per-line byte preview, autocomplete, hover ISA docs, "
              "reference/template sidebar, line-number error jump, and Ctrl+F/H/Z/Y. Check validates caves, labels, "
@@ -78,7 +78,8 @@ void draw_help_tab(App& app) {
              "module+offset Go, inline byte editing, search, and Copy as hex / C array.");
         item("Struct",
              "Live struct dissector with RTTI class detection, editable struct/field names and types, + field modal, "
-             "pointer Follow / < Back, save/load .hxs layouts, and C++ header export with static_assert sizeof/offsetof.");
+             "Capture Baseline + Changed only diff, side-by-side Compare B instance view (ADR-045), pointer Follow / "
+             "< Back, save/load .hxs layouts, and C++ header export with static_assert sizeof/offsetof.");
         item("Watch",
              "Pin arbitrary addresses for live monitoring and optional freezing without adding them to a trainer document.");
         item("Memory Map",
