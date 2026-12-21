@@ -449,5 +449,94 @@ void test_snapshot(const std::wstring& directory,
               "snapshot diff: identical 8 MB snapshots produce no changes quickly");
     }
 
+    // ADR-038: memory-mapped streaming capture + sliding-window file diff.
+    {
+        wchar_t tempDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        std::wstring pStream = std::wstring(tempDir) + L"hexforge-mmap-stream-" + std::to_wstring(GetCurrentProcessId()) + L".hxs";
+        std::wstring pA = std::wstring(tempDir) + L"hexforge-mmap-a-" + std::to_wstring(GetCurrentProcessId()) + L".hxs";
+        std::wstring pB = std::wstring(tempDir) + L"hexforge-mmap-b-" + std::to_wstring(GetCurrentProcessId()) + L".hxs";
+        DeleteFileW(pStream.c_str());
+        DeleteFileW(pA.c_str());
+        DeleteFileW(pB.c_str());
+
+        hx::SnapshotCaptureOptions opts;
+        opts.scope = hx::SnapshotScope::Process;
+        opts.capBytes = 2u * 1024u * 1024u;
+        opts.name = "mmap-stream";
+        auto capS = hx::capture_snapshot_to_file(target, opts, pStream);
+        hx::Snapshot loadedStream;
+        std::string err;
+        check(capS.ok && capS.snapshot.bytes.empty() && capS.snapshot.totalBytes > 0 &&
+              hx::load_snapshot(pStream, loadedStream, &err) &&
+              loadedStream.bytes.size() == capS.snapshot.totalBytes,
+              "snapshot(mmap): streaming capture writes directly to disk with empty RAM buffer and valid HXSNAP01");
+
+        // Build two 256 KiB snapshots so the payload crosses multiple 64 KiB
+        // dwAllocationGranularity boundaries and sliding windows.
+        hx::Snapshot memA, memB;
+        memA.name = "mmap-a"; memA.scopeLabel = "all"; memA.timestamp = 1700000000;
+        memB.name = "mmap-b"; memB.scopeLabel = "all"; memB.timestamp = 1700000010;
+        const size_t bigSize = 256u * 1024u;
+        memA.bytes.assign(bigSize, 0x11);
+        memA.totalBytes = bigSize;
+        memA.regions.push_back({kSnapBase, (uint32_t)bigSize, MEM_PRIVATE, PAGE_READWRITE, 0});
+        memB = memA;
+        memB.name = "mmap-b";
+        int32_t v1 = 42, v2 = 999, v3 = 1337;
+        memcpy(memB.bytes.data() + 0x100, &v1, 4);
+        memcpy(memB.bytes.data() + 65532, &v2, 4);   // touches 64 KiB boundary
+        memcpy(memB.bytes.data() + 131080, &v3, 4);  // past 128 KiB boundary
+
+        check(hx::save_snapshot(pA, memA, &err) && hx::save_snapshot(pB, memB, &err),
+              "snapshot(mmap): 256 KiB test snapshots saved cleanly");
+        auto expected = hx::diff_snapshots(memA, memB);
+        std::vector<hx::SnapshotChange> mapped;
+        check(hx::diff_snapshot_files(pA, pB, mapped, &err, hx::kSnapshotMaxChanges,
+                                      nullptr, nullptr, nullptr, 65536u),
+              "snapshot(mmap): sliding-window diff succeeds across 64 KiB granularity boundaries");
+        bool exact = mapped.size() == expected.size() && mapped.size() == 3;
+        for (size_t i = 0; exact && i < mapped.size(); ++i) {
+            if (mapped[i].addr != expected[i].addr || mapped[i].length != expected[i].length ||
+                mapped[i].oldBytes != expected[i].oldBytes || mapped[i].newBytes != expected[i].newBytes)
+                exact = false;
+        }
+        check(exact, "snapshot(mmap): sliding-window file diff matches in-memory diff byte-for-byte");
+
+        // Truncated file is refused cleanly without crashing.
+        std::wstring pTrunc = std::wstring(tempDir) + L"hexforge-mmap-trunc-" + std::to_wstring(GetCurrentProcessId()) + L".hxs";
+        CopyFileW(pB.c_str(), pTrunc.c_str(), FALSE);
+        {
+            HANDLE ht = CreateFileW(pTrunc.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (ht != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER cut{};
+                cut.QuadPart = 1000;
+                SetFilePointerEx(ht, cut, nullptr, FILE_BEGIN);
+                SetEndOfFile(ht);
+                CloseHandle(ht);
+            }
+        }
+        std::vector<hx::SnapshotChange> badOut;
+        std::string truncErr;
+        check(!hx::diff_snapshot_files(pA, pTrunc, badOut, &truncErr) && !truncErr.empty(),
+              "snapshot(mmap): truncated HXSNAP01 file is refused cleanly");
+
+        // Cancellation deletes .tmp and leaves no destination file.
+        std::wstring pCancel = std::wstring(tempDir) + L"hexforge-mmap-cancel-" + std::to_wstring(GetCurrentProcessId()) + L".hxs";
+        DeleteFileW(pCancel.c_str());
+        std::atomic<bool> cancelFlag{true};
+        auto capC = hx::capture_snapshot_to_file(target, opts, pCancel, &cancelFlag);
+        check(!capC.ok && capC.error == "cancelled" &&
+              GetFileAttributesW(pCancel.c_str()) == INVALID_FILE_ATTRIBUTES &&
+              GetFileAttributesW((pCancel + L".tmp").c_str()) == INVALID_FILE_ATTRIBUTES,
+              "snapshot(mmap): cancelled streaming capture cleans up .tmp and publishes nothing");
+
+        DeleteFileW(pStream.c_str());
+        DeleteFileW(pA.c_str());
+        DeleteFileW(pB.c_str());
+        DeleteFileW(pTrunc.c_str());
+        DeleteFileW(pCancel.c_str());
+    }
+
     target.detach();
 }

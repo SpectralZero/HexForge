@@ -84,24 +84,21 @@ void start_capture(App& app, const hx::SnapshotCaptureOptions& options) {
         std::wstring path = snapshot_path_for_stem(stem);
         hx::SnapshotCaptureOptions live = options;
         live.name = stem;
-        auto result = hx::capture_snapshot(app.target, live, &app.snapshotCancel, &app.snapshotProgress);
-        std::string error;
+        auto result = hx::capture_snapshot_to_file(app.target, live, path,
+                                                   &app.snapshotCancel, &app.snapshotProgress);
         if (!result.ok) {
             status = "capture failed: " + result.error;
-            isError = true;
-        } else if (!hx::save_snapshot(path, result.snapshot, &error)) {
-            status = "capture saved in memory only: " + error;
             isError = true;
         } else {
             char msg[256];
             if (result.snapshot.partial) {
-                snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s; partial: %s unreadable)",
+                snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s streamed; partial: %s unreadable)",
                          result.snapshot.name.c_str(), result.snapshot.scopeLabel.c_str(),
                          result.snapshot.regions.size(),
                          hx::format_snapshot_size(result.snapshot.totalBytes).c_str(),
                          hx::format_snapshot_size(result.snapshot.unreadableBytes).c_str());
             } else {
-                snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s)",
+                snprintf(msg, sizeof(msg), "captured '%s' (%s, %zu regions, %s streamed)",
                          result.snapshot.name.c_str(), result.snapshot.scopeLabel.c_str(),
                          result.snapshot.regions.size(),
                          hx::format_snapshot_size(result.snapshot.totalBytes).c_str());
@@ -185,29 +182,27 @@ void start_diff(App& app, const std::wstring& olderPath, const std::wstring& new
         if (parse_hex_uint(app.snapshotLabelBase, bits) && bits <= UINTPTR_MAX) labelBase = (uintptr_t)bits;
     }
     app.snapshotThread = std::thread([&app, olderPath, newerPath, olderName, newerName, labels, labelBase] {
-        hx::Snapshot older, newer;
         std::string error;
         std::string status;
         bool isError = false;
         std::vector<SnapshotChange> changes;
-        if (!hx::load_snapshot(olderPath, older, &error)) {
-            status = "could not load '" + olderName + "': " + error;
-            isError = true;
-        } else if (!hx::load_snapshot(newerPath, newer, &error)) {
-            status = "could not load '" + newerName + "': " + error;
+        std::vector<hx::ModuleEntry> newerModules;
+        if (!hx::diff_snapshot_files(olderPath, newerPath, changes, &error,
+                                     hx::kSnapshotMaxChanges, &app.snapshotCancel,
+                                     &app.snapshotProgress, &newerModules)) {
+            status = "diff failed ('" + olderName + "' -> '" + newerName + "'): " + error;
             isError = true;
         } else {
-            changes = hx::diff_snapshots(older, newer);
             if (!labels.empty()) {
                 if (labelBase) hx::apply_snapshot_layout_labels(changes, labelBase, labels);
                 // Module-labelled layout: apply against each change's module+offset.
-                for (const auto& m : newer.modules) {
+                for (const auto& m : newerModules) {
                     std::string name = w2u(m.name);
                     hx::apply_snapshot_labels(changes, name, labels);
                 }
             }
             char msg[256];
-            snprintf(msg, sizeof(msg), "diff of '%s' -> '%s': %zu changed block%s%s",
+            snprintf(msg, sizeof(msg), "diff of '%s' -> '%s': %zu changed block%s%s (mmap)",
                      olderName.c_str(), newerName.c_str(), changes.size(),
                      changes.size() == 1 ? "" : "s",
                      changes.size() >= hx::kSnapshotMaxChanges ? " (capped)" : "");

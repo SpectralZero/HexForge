@@ -202,6 +202,30 @@ struct SnapshotFilter {
 std::vector<const SnapshotChange*> filter_changes(const std::vector<SnapshotChange>& changes,
                                                   const SnapshotFilter& filter);
 
+// Streaming capture directly to an HXSNAP01 file on disk (ADR-038). Uses a
+// fixed 4 MiB read buffer instead of buffering the whole capture in RAM, checks
+// available disk space upfront, writes atomically via .tmp + MoveFileExW, and
+// leaves result.snapshot.bytes empty so multi-GB captures stay low-memory.
+SnapshotCaptureResult capture_snapshot_to_file(const Target& target,
+                                               const SnapshotCaptureOptions& options,
+                                               const std::wstring& path,
+                                               std::atomic<bool>* cancel = nullptr,
+                                               std::atomic<float>* progress = nullptr);
+
+// Memory-mapped sliding-window diff of two on-disk HXSNAP01 files (ADR-038).
+// Uses CreateFileMappingW + MapViewOfFile aligned to dwAllocationGranularity
+// (64 KiB) with SEH fault protection so multi-GB diffs keep peak RAM bounded
+// (~32-40 MiB). `windowBytes` defaults to 16 MiB (overridable for tests).
+bool diff_snapshot_files(const std::wstring& olderPath,
+                         const std::wstring& newerPath,
+                         std::vector<SnapshotChange>& outChanges,
+                         std::string* error = nullptr,
+                         size_t maxChanges = kSnapshotMaxChanges,
+                         std::atomic<bool>* cancel = nullptr,
+                         std::atomic<float>* progress = nullptr,
+                         std::vector<ModuleEntry>* outNewerModules = nullptr,
+                         size_t windowBytes = 16u * 1024u * 1024u);
+
 // ── persistence ────────────────────────────────────────────────────────────
 // Binary format: "HXSNAP01" header, scope/name/pid/target metadata, module
 // table, region table, raw bytes. Lengths are bounded; a malformed or

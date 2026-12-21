@@ -1021,3 +1021,37 @@ valid unwind, mapping identity, exact byte state, and session identity.
 - **Alternatives:** Removing all bounds (rejected: allows accidental host OOM);
   keeping static 2048 MB / 32-hook ceilings (rejected: blocks real multi-GB
   targets and multi-hook RE sessions).
+
+
+---
+
+<a id="adr-038"></a>
+## ADR-038 — Memory-mapped HXSNAP01 snapshot streaming
+
+- **Date:** 2026-12-21
+- **Status:** Accepted (extends ADR-031 and ADR-037)
+- **Context:** Buffering a whole-process snapshot in `Snapshot::bytes` required
+  `1x` RAM during capture and `2x` RAM during a diff, making multi-GB captures
+  impractical on 8–16 GB hosts despite the dynamic cap in ADR-037.
+- **Decision:** Keep the existing `HXSNAP01` binary format unchanged and add
+  two low-memory disk-backed paths in `tool/snapshot.hpp` / `tool/snapshot.cpp`:
+  1. `capture_snapshot_to_file()` checks free disk space (`GetDiskFreeSpaceExW`),
+     writes the `HXSNAP01` metadata + region table upfront to `<path>.tmp`,
+     streams region bytes directly from `TargetSessionPin::read` through a
+     fixed **4 MiB** buffer to disk, and atomically publishes via
+     `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+     `result.snapshot.bytes` remains empty.
+  2. `diff_snapshot_files()` parses and validates both `HXSNAP01` headers
+     (refusing truncation, trailing garbage, overlaps, and wrap-around),
+     opens read-only `CreateFileMappingW(PAGE_READONLY)` handles, and slides
+     paired `MapViewOfFile` windows aligned downward to
+     `SYSTEM_INFO::dwAllocationGranularity` (64 KiB on Windows x64, avoiding
+     `ERROR_MAPPED_ALIGNMENT` 1137; Microsoft Learn: `MapViewOfFile`). Every
+     mapped copy is guarded by `__try / __except(EXCEPTION_IN_PAGE_ERROR)` so
+     an externally truncated or I/O-faulting file refuses cleanly instead of
+     crashing. Peak RAM stays under ~40 MiB regardless of snapshot size.
+- **Consequences:** Multi-GB snapshots (e.g. 6 GB on an 8 GB host) capture and
+  diff cleanly without OOM. `tool/ui_snapshot.cpp` uses the streaming paths
+  directly; `tests/test_snapshot.cpp` verifies byte-for-byte equivalence with
+  in-memory `diff_snapshots()` across 64 KiB granularity boundaries, truncated
+  file refusal, and `.tmp` cleanup on cancel.

@@ -106,9 +106,10 @@ void draw_settings_tab(App& app) {
         if (ImGui::BeginPopupModal("Confirm large snapshot cap", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             const int n = app.snapshotCapPendingMb;
             ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Large snapshot cap (%d MB)", n);
-            ImGui::TextWrapped("Capturing %d MB uses %d MB RAM. Two snapshots for a diff = %d MB of RAM. "
-                               "Disk: %d MB per snapshot in %%LOCALAPPDATA%%. Continue?",
-                               n, n, n * 2, n);
+            ImGui::TextWrapped("Capturing %d MB writes %d MB to disk in %%LOCALAPPDATA%%\\HexForge\\snapshots "
+                               "(2x disk for two snapshots). Streaming capture and memory-mapped diff keep peak RAM "
+                               "under ~40 MB. Continue?",
+                               n, n);
             ImGui::Separator();
             if (ImGui::Button("Continue", ImVec2(120, 0))) {
                 app.snapshotCapMb = (size_t)n;

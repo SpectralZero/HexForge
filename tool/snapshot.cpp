@@ -712,6 +712,703 @@ std::vector<SnapshotChange> diff_snapshots(const Snapshot& older, const Snapshot
     return changes;
 }
 
+namespace {
+
+void ensure_snapshot_dirs(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    std::wstring dir = path.substr(0, slash + 1);
+    std::wstring nested = dir;
+    if (!nested.empty() && nested.back() == L'\\') nested.pop_back();
+    size_t hexforge = nested.rfind(L"\\HexForge");
+    if (hexforge != std::wstring::npos) {
+        std::wstring hf = nested.substr(0, hexforge + strlen("\\HexForge"));
+        CreateDirectoryW(hf.c_str(), nullptr);
+    }
+    CreateDirectoryW(nested.c_str(), nullptr);
+}
+
+std::string serialize_snapshot_header(const Snapshot& snapshot, uint64_t byteCount) {
+    std::string out;
+    out.append(kMagic, 8);
+    put_u32(out, kFormatVersion);
+    put_str(out, snapshot.name);
+    put_str(out, snapshot.scopeLabel);
+    put_str(out, snapshot.targetName);
+    put_u32(out, (uint32_t)snapshot.scope);
+    put_u32(out, snapshot.pid);
+    put_i64(out, snapshot.timestamp);
+    put_u64(out, byteCount);
+    put_u32(out, (uint32_t)snapshot.modules.size());
+    for (const auto& m : snapshot.modules) {
+        put_str(out, wide_to_utf8(m.name));
+        put_u64(out, m.base);
+        put_u64(out, m.size);
+        put_str(out, wide_to_utf8(m.path));
+    }
+    put_u32(out, (uint32_t)snapshot.stacks.size());
+    for (const auto& s : snapshot.stacks) {
+        put_u64(out, s.base);
+        put_u64(out, s.size);
+    }
+    put_u32(out, (uint32_t)snapshot.regions.size());
+    for (const auto& r : snapshot.regions) {
+        put_u64(out, r.base);
+        put_u32(out, r.size);
+        put_u32(out, r.type);
+        put_u32(out, r.protect);
+        put_u64(out, r.offset);
+    }
+    put_u64(out, byteCount);
+    return out;
+}
+
+bool write_all(HANDLE h, const void* data, size_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    size_t done = 0;
+    while (done < len) {
+        DWORD chunk = (DWORD)(std::min)((size_t)(4u << 20), len - done);
+        DWORD put = 0;
+        if (!WriteFile(h, p + done, chunk, &put, nullptr) || put != chunk) return false;
+        done += put;
+    }
+    return true;
+}
+
+// SEH-guarded copy from a memory-mapped file view so an externally truncated
+// or I/O-faulting file returns false instead of terminating the process with
+// EXCEPTION_IN_PAGE_ERROR.
+bool seh_copy_mapped(void* dst, const void* src, size_t n) noexcept {
+    __try {
+        memcpy(dst, src, n);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+struct MappedSnapshotFile {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE mapping = nullptr;
+    uint64_t fileSize = 0;
+    uint64_t dataOffset = 0;
+    uint64_t dataSize = 0;
+    DWORD granularity = 65536;
+    Snapshot meta;
+
+    // Active sliding view (aligned down to `granularity`).
+    const uint8_t* viewBase = nullptr;
+    uint64_t viewFileOffset = 0;
+    size_t viewLen = 0;
+
+    ~MappedSnapshotFile() { close(); }
+
+    void unmap_view() {
+        if (viewBase) {
+            UnmapViewOfFile(viewBase);
+            viewBase = nullptr;
+            viewFileOffset = 0;
+            viewLen = 0;
+        }
+    }
+
+    void close() {
+        unmap_view();
+        if (mapping) { CloseHandle(mapping); mapping = nullptr; }
+        if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); file = INVALID_HANDLE_VALUE; }
+    }
+
+    bool open(const std::wstring& path, std::string* error) {
+        auto fail = [&](const char* why) { close(); if (error) *error = why; return false; };
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        granularity = si.dwAllocationGranularity ? si.dwAllocationGranularity : 65536u;
+
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return fail("could not open snapshot file");
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(file, &sz) || sz.QuadPart < 16 ||
+            (uint64_t)sz.QuadPart > kSnapshotMaxFileBytes)
+            return fail("snapshot file size is invalid or exceeds budget");
+        fileSize = (uint64_t)sz.QuadPart;
+
+        // Read header + metadata tables without loading the payload bytes.
+        // Header cap: 16 MiB (more than enough for 4096 modules + 65536 regions).
+        const size_t hdrCap = (size_t)(std::min)(fileSize, (uint64_t)(16u << 20));
+        std::string hdr(hdrCap, '\0');
+        size_t gotTotal = 0;
+        while (gotTotal < hdrCap) {
+            DWORD chunk = (DWORD)(std::min)((size_t)(1u << 20), hdrCap - gotTotal), got = 0;
+            if (!ReadFile(file, hdr.data() + gotTotal, chunk, &got, nullptr) || got == 0)
+                return fail("incomplete snapshot header read");
+            gotTotal += got;
+        }
+
+        if (hdr.size() < 16 || memcmp(hdr.data(), kMagic, 8) != 0)
+            return fail("not a HexForge snapshot");
+        size_t at = 8;
+        uint32_t version = 0;
+        if (!read_u32(hdr, at, version) || version != kFormatVersion)
+            return fail("unsupported snapshot version");
+        if (!read_str(hdr, at, meta.name, kSnapshotMaxName)) return fail("invalid snapshot name");
+        if (!read_str(hdr, at, meta.scopeLabel, 256)) return fail("invalid snapshot scope");
+        if (!read_str(hdr, at, meta.targetName, 512)) return fail("invalid target name");
+        uint32_t scope = 0, pid = 0;
+        if (!read_u32(hdr, at, scope) || scope > (uint32_t)SnapshotScope::Range)
+            return fail("invalid scope");
+        meta.scope = (SnapshotScope)scope;
+        if (!read_u32(hdr, at, pid)) return fail("invalid pid");
+        meta.pid = pid;
+        if (!read_i64(hdr, at, meta.timestamp) || meta.timestamp < 0)
+            return fail("invalid timestamp");
+        uint64_t total = 0;
+        if (!read_u64(hdr, at, total)) return fail("invalid size");
+        uint32_t moduleCount = 0;
+        if (!read_u32(hdr, at, moduleCount) || moduleCount > 4096)
+            return fail("invalid module count");
+        meta.modules.reserve(moduleCount);
+        for (uint32_t i = 0; i < moduleCount; ++i) {
+            ModuleEntry m;
+            std::string name, mpath;
+            uint64_t base = 0, msize = 0;
+            if (!read_str(hdr, at, name, 512) || !read_u64(hdr, at, base) ||
+                !read_u64(hdr, at, msize) || !read_str(hdr, at, mpath, 4096))
+                return fail("truncated module table");
+            m.name = utf8_to_wide(name);
+            m.base = (uintptr_t)base;
+            m.size = (size_t)msize;
+            m.path = utf8_to_wide(mpath);
+            meta.modules.push_back(std::move(m));
+        }
+        uint32_t stackCount = 0;
+        if (!read_u32(hdr, at, stackCount) || stackCount > 1024)
+            return fail("invalid stack count");
+        meta.stacks.reserve(stackCount);
+        for (uint32_t i = 0; i < stackCount; ++i) {
+            uint64_t base = 0, ssize = 0;
+            if (!read_u64(hdr, at, base) || !read_u64(hdr, at, ssize))
+                return fail("truncated stack table");
+            meta.stacks.push_back({(uintptr_t)base, (size_t)ssize});
+        }
+        uint32_t regionCount = 0;
+        if (!read_u32(hdr, at, regionCount) || regionCount > kSnapshotMaxRegions)
+            return fail("invalid region count");
+        meta.regions.reserve(regionCount);
+        uintptr_t prevEnd = 0;
+        for (uint32_t i = 0; i < regionCount; ++i) {
+            uint64_t base = 0, offset = 0;
+            uint32_t rsize = 0, type = 0, protect = 0;
+            if (!read_u64(hdr, at, base) || !read_u32(hdr, at, rsize) || !read_u32(hdr, at, type) ||
+                !read_u32(hdr, at, protect) || !read_u64(hdr, at, offset))
+                return fail("truncated region table");
+            if (offset > total || (uint64_t)rsize > total - offset)
+                return fail("region outside snapshot bytes");
+            if ((uintptr_t)base > UINTPTR_MAX - (uintptr_t)rsize)
+                return fail("region address range overflows");
+            if (i > 0 && (uintptr_t)base < prevEnd)
+                return fail("regions must be address-sorted and non-overlapping");
+            prevEnd = (uintptr_t)base + (uintptr_t)rsize;
+            SnapshotRegion r;
+            r.base = (uintptr_t)base;
+            r.size = rsize;
+            r.type = type;
+            r.protect = protect;
+            r.offset = offset;
+            meta.regions.push_back(r);
+        }
+        uint64_t byteCount = 0;
+        if (!read_u64(hdr, at, byteCount) || byteCount > kSnapshotMaxFileBytes ||
+            byteCount != total || byteCount != fileSize - (uint64_t)at)
+            return fail("snapshot bytes are truncated, oversized, or have trailing garbage");
+
+        dataOffset = (uint64_t)at;
+        dataSize = byteCount;
+        meta.totalBytes = (size_t)(std::min)(byteCount, (uint64_t)SIZE_MAX);
+
+        if (dataSize > 0) {
+            mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (!mapping) return fail("could not create read-only file mapping for snapshot");
+        }
+        return true;
+    }
+
+    // Read `len` payload bytes starting at payload offset `payloadOff` into `dst`
+    // using a sliding MapViewOfFile window aligned to `dwAllocationGranularity`.
+    bool read_payload(uint64_t payloadOff, size_t len, uint8_t* dst, size_t windowBytes,
+                      std::string* error) {
+        if (len == 0) return true;
+        if (payloadOff > dataSize || len > dataSize - payloadOff) {
+            if (error) *error = "snapshot read out of bounds";
+            return false;
+        }
+        if (windowBytes < granularity) windowBytes = granularity;
+        size_t done = 0;
+        while (done < len) {
+            const uint64_t filePos = dataOffset + payloadOff + done;
+            // Reuse active view if [filePos, filePos + step) is already mapped.
+            if (!viewBase || filePos < viewFileOffset || filePos >= viewFileOffset + viewLen) {
+                unmap_view();
+                const uint64_t aligned = (filePos / granularity) * granularity;
+                const uint64_t delta = filePos - aligned;
+                const uint64_t remainingFile = fileSize - aligned;
+                uint64_t want = delta + (std::max)(windowBytes, len - done);
+                if (want > remainingFile) want = remainingFile;
+                // Keep individual mapped views bounded to 32 MiB + delta.
+                const uint64_t capView = delta + (std::max)(windowBytes, (size_t)(16u << 20));
+                if (want > capView) want = capView;
+                ULARGE_INTEGER uo{};
+                uo.QuadPart = aligned;
+                void* p = MapViewOfFile(mapping, FILE_MAP_READ, uo.HighPart, uo.LowPart, (SIZE_T)want);
+                if (!p) {
+                    if (error) *error = "MapViewOfFile failed (Windows error " + std::to_string(GetLastError()) + ")";
+                    return false;
+                }
+                viewBase = (const uint8_t*)p;
+                viewFileOffset = aligned;
+                viewLen = (size_t)want;
+            }
+            const size_t offInView = (size_t)(filePos - viewFileOffset);
+            const size_t avail = viewLen - offInView;
+            const size_t step = (std::min)(avail, len - done);
+            if (!seh_copy_mapped(dst + done, viewBase + offInView, step)) {
+                unmap_view();
+                if (error) *error = "I/O page error while reading mapped snapshot (file truncated or unreadable)";
+                return false;
+            }
+            done += step;
+        }
+        return true;
+    }
+};
+
+void merge_widened_changes(std::vector<SnapshotChange>& changes) {
+    if (changes.size() <= 1) return;
+    std::vector<SnapshotChange> merged;
+    merged.reserve(changes.size());
+    for (auto& c : changes) {
+        if (!merged.empty()) {
+            SnapshotChange& prev = merged.back();
+            const uintptr_t prevEnd = prev.addr + prev.length;
+            const uintptr_t cEnd = c.addr + c.length;
+            if (c.addr < prevEnd && c.addr >= prev.addr) {
+                const uintptr_t newEnd = cEnd > prevEnd ? cEnd : prevEnd;
+                const size_t total = (size_t)(newEnd - prev.addr);
+                const size_t shift = (size_t)(c.addr - prev.addr);
+                if (total <= kMaxStoredBytes && prev.oldBytes.size() >= shift) {
+                    prev.oldBytes.resize(total, 0);
+                    prev.newBytes.resize(total, 0);
+                    for (size_t k = 0; k < c.oldBytes.size() && shift + k < total; ++k) {
+                        prev.oldBytes[shift + k] = c.oldBytes[k];
+                        prev.newBytes[shift + k] = c.newBytes[k];
+                    }
+                }
+                prev.length = (uint32_t)total;
+                classify_value(prev);
+                continue;
+            }
+        }
+        merged.push_back(std::move(c));
+    }
+    changes.swap(merged);
+}
+
+} // namespace
+
+SnapshotCaptureResult capture_snapshot_to_file(const Target& target,
+                                               const SnapshotCaptureOptions& options,
+                                               const std::wstring& path,
+                                               std::atomic<bool>* cancel,
+                                               std::atomic<float>* progress) {
+    SnapshotCaptureResult result;
+    if (path.empty()) { result.error = "empty snapshot path"; return result; }
+    std::string unsupported;
+    if (!snapshot_target_supported(target, &unsupported)) {
+        result.error = unsupported;
+        return result;
+    }
+    TargetSessionPin session = target.pin_session();
+    if (!session) { result.error = "target session is no longer available"; return result; }
+    if (session.liveness() != TargetLife::Running) {
+        result.error = "target is not running";
+        return result;
+    }
+    std::vector<SnapshotBounds> stacks = probe_stacks(session.pid()).stacks;
+    std::vector<ModuleEntry> modules;
+    if (!session.modules(modules, nullptr, 4096) || modules.empty()) {
+        result.error = "could not enumerate target modules";
+        return result;
+    }
+
+    const uintptr_t rangeLo = options.scope == SnapshotScope::Range ? options.rangeBase : 0;
+    const uintptr_t rangeHi = options.scope == SnapshotScope::Range
+        ? (options.rangeSize && options.rangeSize <= UINTPTR_MAX - rangeLo ? rangeLo + options.rangeSize : 0)
+        : 0;
+    if (options.scope == SnapshotScope::Range && (!options.rangeBase || !options.rangeSize || !rangeHi)) {
+        result.error = "range scope needs a nonzero base and size";
+        return result;
+    }
+
+    std::vector<RegionEntry> selected;
+    std::vector<ModuleEntry> moduleScope;
+    if (options.scope == SnapshotScope::Module) {
+        std::wstring want = utf8_to_wide(options.moduleName);
+        for (auto& ch : want) ch = (wchar_t)towlower(ch);
+        for (const auto& m : modules) {
+            std::wstring name = m.name;
+            for (auto& ch : name) ch = (wchar_t)towlower(ch);
+            if (want.empty() || name == want) {
+                moduleScope.push_back(m);
+                selected.push_back({m.base, m.size, PAGE_READONLY, MEM_COMMIT, MEM_IMAGE});
+                break;
+            }
+        }
+        if (moduleScope.empty()) {
+            result.error = "module not found: " +
+                (options.moduleName.empty() ? std::string("(main module)") : options.moduleName);
+            return result;
+        }
+    } else {
+        std::vector<RegionEntry> all = target.regions();
+        for (const auto& r : all) {
+            if (!snapshot_page_readable(r.protect)) continue;
+            if (options.scope == SnapshotScope::Writable && !is_writable_protect(r.protect)) continue;
+            if (options.scope == SnapshotScope::Range) {
+                uintptr_t lo = r.base > rangeLo ? r.base : rangeLo;
+                uintptr_t hiReg = r.base + r.size;
+                uintptr_t hi = hiReg < rangeHi ? hiReg : rangeHi;
+                if (hi <= lo) continue;
+                selected.push_back({lo, (size_t)(hi - lo), r.protect, MEM_COMMIT, r.type});
+                continue;
+            }
+            selected.push_back(r);
+        }
+    }
+
+    // Ensure regions are sorted by base address for HXSNAP01 invariants.
+    std::sort(selected.begin(), selected.end(), [](const RegionEntry& a, const RegionEntry& b) {
+        return a.base < b.base;
+    });
+
+    uint64_t planned = 0;
+    for (const auto& r : selected) {
+        if (r.size > (uint64_t)UINT32_MAX || r.size > (uint64_t)SIZE_MAX - planned) {
+            result.error = "snapshot size overflow";
+            return result;
+        }
+        planned += r.size;
+    }
+    if (planned > options.capBytes) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "snapshot refused: %.1f MB exceeds the %zu MB cap (raise the cap in Settings)",
+                 (double)planned / (1024.0 * 1024.0), options.capBytes / (1024u * 1024u));
+        result.error = msg;
+        return result;
+    }
+    if (selected.size() > kSnapshotMaxRegions) {
+        result.error = "snapshot refused: too many memory regions";
+        return result;
+    }
+
+    ensure_snapshot_dirs(path);
+    // Check free disk space upfront so a multi-GB capture refuses cleanly before writing.
+    {
+        size_t slash = path.find_last_of(L"\\/");
+        std::wstring dir = slash == std::wstring::npos ? L"." : path.substr(0, slash + 1);
+        ULARGE_INTEGER availDisk{};
+        if (GetDiskFreeSpaceExW(dir.c_str(), &availDisk, nullptr, nullptr) &&
+            availDisk.QuadPart < planned + (16ull << 20)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "snapshot refused: %.1f MB exceeds available disk space (%.1f MB free)",
+                     (double)planned / (1024.0 * 1024.0),
+                     (double)availDisk.QuadPart / (1024.0 * 1024.0));
+            result.error = msg;
+            return result;
+        }
+    }
+
+    Snapshot snap;
+    snap.name = options.name.empty() ? "snapshot" : options.name;
+    snap.scope = options.scope;
+    switch (options.scope) {
+        case SnapshotScope::Process: snap.scopeLabel = "all"; break;
+        case SnapshotScope::Writable: snap.scopeLabel = "writable"; break;
+        case SnapshotScope::Module:
+            snap.scopeLabel = "module: " + (options.moduleName.empty()
+                ? wide_to_utf8(moduleScope.front().name) : options.moduleName);
+            break;
+        case SnapshotScope::Range: {
+            char b[96];
+            snprintf(b, sizeof(b), "range %llX+%zX", (unsigned long long)options.rangeBase, options.rangeSize);
+            snap.scopeLabel = b;
+            break;
+        }
+    }
+    snap.pid = options.pid ? options.pid : session.pid();
+    snap.targetName = options.targetName;
+    snap.timestamp = (int64_t)time(nullptr);
+    snap.modules = options.scope == SnapshotScope::Module ? moduleScope : std::move(modules);
+    snap.stacks = std::move(stacks);
+    snap.regions.reserve(selected.size());
+    uint64_t runningOff = 0;
+    for (const auto& r : selected) {
+        SnapshotRegion sr;
+        sr.base = r.base;
+        sr.size = (uint32_t)r.size;
+        sr.type = r.type;
+        sr.protect = r.protect;
+        sr.offset = runningOff;
+        runningOff += r.size;
+        snap.regions.push_back(sr);
+    }
+    snap.totalBytes = (size_t)planned;
+
+    std::string header = serialize_snapshot_header(snap, planned);
+    if (header.size() + planned > kSnapshotMaxFileBytes) {
+        result.error = "snapshot exceeds the on-disk budget";
+        return result;
+    }
+
+    std::wstring temp = path + L".tmp";
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        result.error = "could not create snapshot file";
+        return result;
+    }
+
+    bool ok = write_all(h, header.data(), header.size());
+    std::vector<uint8_t> buffer(4u << 20); // fixed 4 MiB streaming buffer
+    uint64_t doneBytes = 0;
+    for (const auto& r : selected) {
+        if (!ok) break;
+        if (cancel && cancel->load()) { ok = false; result.error = "cancelled"; break; }
+        size_t copied = 0;
+        while (copied < r.size) {
+            if (cancel && cancel->load()) { ok = false; result.error = "cancelled"; break; }
+            const size_t chunk = (std::min)(buffer.size(), r.size - copied);
+            if (!session.read(r.base + copied, buffer.data(), chunk)) {
+                memset(buffer.data(), 0, chunk);
+                size_t page = 0;
+                const size_t pageSize = 4096;
+                while (page < chunk) {
+                    const size_t step = (std::min)(pageSize, chunk - page);
+                    if (!session.read(r.base + copied + page, buffer.data() + page, step)) {
+                        snap.partial = true;
+                        snap.unreadableBytes += step;
+                    }
+                    page += step;
+                }
+            }
+            if (!write_all(h, buffer.data(), chunk)) {
+                ok = false;
+                result.error = "snapshot stream write failed (disk full or I/O error)";
+                break;
+            }
+            copied += chunk;
+            doneBytes += chunk;
+            if (progress && planned) progress->store((float)((double)doneBytes / (double)planned));
+        }
+    }
+
+    if (ok) FlushFileBuffers(h);
+    CloseHandle(h);
+
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+        if (result.error.empty()) result.error = "snapshot write failed";
+        return result;
+    }
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD code = GetLastError();
+        DeleteFileW(temp.c_str());
+        result.error = "snapshot rename failed (Windows error " + std::to_string(code) + ")";
+        return result;
+    }
+
+    if (progress) progress->store(1.0f);
+    result.ok = true;
+    result.snapshot = std::move(snap); // bytes stays empty — payload is on disk
+    return result;
+}
+
+bool diff_snapshot_files(const std::wstring& olderPath,
+                         const std::wstring& newerPath,
+                         std::vector<SnapshotChange>& outChanges,
+                         std::string* error,
+                         size_t maxChanges,
+                         std::atomic<bool>* cancel,
+                         std::atomic<float>* progress,
+                         std::vector<ModuleEntry>* outNewerModules,
+                         size_t windowBytes) {
+    outChanges.clear();
+    if (error) error->clear();
+
+    MappedSnapshotFile older, newer;
+    if (!older.open(olderPath, error)) return false;
+    if (!newer.open(newerPath, error)) return false;
+    if (outNewerModules) *outNewerModules = newer.meta.modules;
+
+    const auto& aRegs = older.meta.regions;
+    const auto& bRegs = newer.meta.regions;
+
+    // Pre-compute total overlapping bytes for accurate progress reporting.
+    uint64_t totalOverlap = 0;
+    {
+        size_t ia = 0, ib = 0;
+        while (ia < aRegs.size() && ib < bRegs.size()) {
+            const uintptr_t a0 = aRegs[ia].base, a1 = a0 + aRegs[ia].size;
+            const uintptr_t b0 = bRegs[ib].base, b1 = b0 + bRegs[ib].size;
+            if (a1 <= b0) { ++ia; continue; }
+            if (b1 <= a0) { ++ib; continue; }
+            const uintptr_t lo = a0 > b0 ? a0 : b0;
+            const uintptr_t hi = a1 < b1 ? a1 : b1;
+            if (hi > lo) totalOverlap += (uint64_t)(hi - lo);
+            if (a1 <= b1) ++ia; else ++ib;
+        }
+    }
+
+    // Stream each overlapping region span in fixed 1 MiB scratch chunks backed
+    // by the 64 KiB-aligned sliding MapViewOfFile windows.
+    const size_t chunkCap = (std::max)((size_t)kTile, (std::min)(windowBytes, (size_t)(1u << 20)));
+    std::vector<uint8_t> bufA(chunkCap);
+    std::vector<uint8_t> bufB(chunkCap);
+    uint64_t doneOverlap = 0;
+
+    size_t ia = 0, ib = 0;
+    while (ia < aRegs.size() && ib < bRegs.size()) {
+        if (cancel && cancel->load()) {
+            if (error) *error = "cancelled";
+            return false;
+        }
+        const SnapshotRegion& ra = aRegs[ia];
+        const SnapshotRegion& rb = bRegs[ib];
+        const uintptr_t a0 = ra.base, a1 = a0 + ra.size;
+        const uintptr_t b0 = rb.base, b1 = b0 + rb.size;
+        if (a1 <= b0) { ++ia; continue; }
+        if (b1 <= a0) { ++ib; continue; }
+        const uintptr_t lo = a0 > b0 ? a0 : b0;
+        const uintptr_t hi = a1 < b1 ? a1 : b1;
+
+        if (hi > lo) {
+            const uint64_t spanLen = (uint64_t)(hi - lo);
+            const uint64_t basePayA = ra.offset + (uint64_t)(lo - a0);
+            const uint64_t basePayB = rb.offset + (uint64_t)(lo - b0);
+
+            bool open = false;
+            uintptr_t pendingAddr = 0;
+            uint32_t pendingLen = 0;
+
+            auto flushPending = [&]() -> bool {
+                if (!open) return true;
+                if (pendingLen == 0) { open = false; return true; }
+                size_t width = pendingLen <= 4 ? 4 : (pendingLen <= 8 ? 8 : pendingLen);
+                uintptr_t start = pendingAddr;
+                if (width == 4 || width == 8) {
+                    start = pendingAddr & ~(uintptr_t)(width - 1);
+                    if (start < lo) start = lo;
+                    if (start - lo + width > spanLen) {
+                        if (start - lo <= spanLen && spanLen - (start - lo) >= 1)
+                            width = (size_t)(spanLen - (start - lo));
+                        else { start = pendingAddr; width = pendingLen; }
+                    }
+                } else {
+                    width = pendingLen;
+                }
+                const uint64_t rel = (uint64_t)(start - lo);
+                const size_t store = (std::min)((size_t)width, kMaxStoredBytes);
+                SnapshotChange c;
+                c.addr = start;
+                c.length = (uint32_t)width;
+                c.offset = (uint32_t)(pendingAddr - start);
+                c.oldBytes.resize(store);
+                c.newBytes.resize(store);
+                if (!older.read_payload(basePayA + rel, store, c.oldBytes.data(), windowBytes, error) ||
+                    !newer.read_payload(basePayB + rel, store, c.newBytes.data(), windowBytes, error)) {
+                    return false;
+                }
+                const ModuleEntry* m = find_module(newer.meta.modules, c.addr);
+                if (m) {
+                    c.module = wide_to_utf8(m->name);
+                    c.moduleOffset = c.addr - m->base;
+                    c.group = SnapshotGroup::Module;
+                } else if (in_stack(newer.meta.stacks, c.addr)) {
+                    c.group = SnapshotGroup::Stack;
+                } else if (ra.type == MEM_PRIVATE) {
+                    c.group = SnapshotGroup::Heap;
+                } else {
+                    c.group = SnapshotGroup::Other;
+                }
+                classify_value(c);
+                if (outChanges.size() < maxChanges) outChanges.push_back(std::move(c));
+                open = false;
+                pendingLen = 0;
+                return true;
+            };
+
+            uint64_t off = 0;
+            while (off < spanLen) {
+                if (cancel && cancel->load()) {
+                    if (error) *error = "cancelled";
+                    return false;
+                }
+                const size_t step = (size_t)(std::min)((uint64_t)chunkCap, spanLen - off);
+                if (!older.read_payload(basePayA + off, step, bufA.data(), windowBytes, error) ||
+                    !newer.read_payload(basePayB + off, step, bufB.data(), windowBytes, error)) {
+                    return false;
+                }
+                size_t pos = 0;
+                while (pos < step) {
+                    const size_t tile = (std::min)(kTile, step - pos);
+                    if (memcmp(bufA.data() + pos, bufB.data() + pos, tile) == 0) {
+                        if (open && !flushPending()) return false;
+                        pos += tile;
+                        continue;
+                    }
+                    size_t i = pos;
+                    const size_t end = pos + tile;
+                    while (i < end) {
+                        if (bufA[i] == bufB[i]) {
+                            size_t j = i;
+                            while (j < end && bufA[j] == bufB[j] && j - i < kSplitEqualRun) ++j;
+                            if (j - i >= kSplitEqualRun) {
+                                if (open && !flushPending()) return false;
+                                i = j;
+                                continue;
+                            }
+                            if (open) pendingLen += (uint32_t)(j - i);
+                            i = j;
+                            continue;
+                        }
+                        if (!open) {
+                            open = true;
+                            pendingAddr = lo + off + i;
+                            pendingLen = 0;
+                        }
+                        ++pendingLen;
+                        ++i;
+                    }
+                    pos = end;
+                }
+                off += step;
+                doneOverlap += step;
+                if (progress && totalOverlap)
+                    progress->store((float)((double)doneOverlap / (double)totalOverlap));
+            }
+            if (!flushPending()) return false;
+        }
+        if (a1 <= b1) ++ia; else ++ib;
+    }
+
+    merge_widened_changes(outChanges);
+    if (progress) progress->store(1.0f);
+    return true;
+}
+
 void apply_snapshot_labels(std::vector<SnapshotChange>& changes,
                            const std::string& module,
                            const std::vector<SnapshotFieldLabel>& labels) {
