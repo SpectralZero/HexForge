@@ -352,6 +352,59 @@ bool load_pe_image_bytes(const std::vector<uint8_t>& fileBytes, const std::wstri
     return true;
 }
 
+namespace {
+
+// Detect Windows catalog-signed binaries (e.g. C:\Windows\System32\notepad.exe)
+// offline via wintrust.dll without adding a static link dependency.
+bool has_windows_catalog_signature(HANDLE hFile) {
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    HMODULE wt = GetModuleHandleW(L"wintrust.dll");
+    bool loadedHere = false;
+    if (!wt) {
+        wt = LoadLibraryW(L"wintrust.dll");
+        loadedHere = (wt != nullptr);
+    }
+    if (!wt) return false;
+
+    using HCATADMIN_T = HANDLE;
+    using HCATINFO_T  = HANDLE;
+    using FnAcquire2  = BOOL(WINAPI*)(HCATADMIN_T*, const GUID*, PCWSTR, const void*, DWORD);
+    using FnHash2     = BOOL(WINAPI*)(HCATADMIN_T, HANDLE, DWORD*, BYTE*, DWORD);
+    using FnEnum      = HCATINFO_T(WINAPI*)(HCATADMIN_T, BYTE*, DWORD, DWORD, HCATINFO_T*);
+    using FnRelCat    = BOOL(WINAPI*)(HCATADMIN_T, HCATINFO_T, DWORD);
+    using FnRelAdmin  = BOOL(WINAPI*)(HCATADMIN_T, DWORD);
+
+    auto pAcquire2 = reinterpret_cast<FnAcquire2>(GetProcAddress(wt, "CryptCATAdminAcquireContext2"));
+    auto pHash2    = reinterpret_cast<FnHash2>(GetProcAddress(wt, "CryptCATAdminCalcHashFromFileHandle2"));
+    auto pEnum     = reinterpret_cast<FnEnum>(GetProcAddress(wt, "CryptCATAdminEnumCatalogFromHash"));
+    auto pRelCat   = reinterpret_cast<FnRelCat>(GetProcAddress(wt, "CryptCATAdminReleaseCatalogContext"));
+    auto pRelAdmin = reinterpret_cast<FnRelAdmin>(GetProcAddress(wt, "CryptCATAdminReleaseContext"));
+
+    bool found = false;
+    if (pAcquire2 && pHash2 && pEnum && pRelCat && pRelAdmin) {
+        HCATADMIN_T admin = nullptr;
+        if (pAcquire2(&admin, nullptr, L"SHA256", nullptr, 0) && admin) {
+            DWORD hashLen = 0;
+            pHash2(admin, hFile, &hashLen, nullptr, 0);
+            if (hashLen > 0 && hashLen <= 128) {
+                std::vector<BYTE> hash(hashLen);
+                if (pHash2(admin, hFile, &hashLen, hash.data(), 0)) {
+                    HCATINFO_T cat = pEnum(admin, hash.data(), hashLen, 0, nullptr);
+                    if (cat) {
+                        found = true;
+                        pRelCat(admin, cat, 0);
+                    }
+                }
+            }
+            pRelAdmin(admin, 0);
+        }
+    }
+    if (loadedHere) FreeLibrary(wt);
+    return found;
+}
+
+} // namespace
+
 bool load_pe_image(const std::wstring& path, PeImageInfo& out, std::string* error) {
     if (error) error->clear();
     if (path.empty()) { if (error) *error = "empty PE file path"; return false; }
@@ -378,8 +431,15 @@ bool load_pe_image(const std::wstring& path, PeImageInfo& out, std::string* erro
         }
         done += got;
     }
+    const bool parsed = load_pe_image_bytes(bytes, path, out, error);
+    if (parsed && !out.hasAuthenticode) {
+        // Also detect Windows catalog signatures (e.g. inbox system binaries).
+        LARGE_INTEGER zero{};
+        SetFilePointerEx(h, zero, nullptr, FILE_BEGIN);
+        if (has_windows_catalog_signature(h)) out.hasAuthenticode = true;
+    }
     CloseHandle(h);
-    return load_pe_image_bytes(bytes, path, out, error);
+    return parsed;
 }
 
 TargetOps make_pe_target_ops(std::shared_ptr<PeImageInfo> image) {

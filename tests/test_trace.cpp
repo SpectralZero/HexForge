@@ -161,7 +161,7 @@ void run_trace_tests(void) {
             /* Bug 4 regression: inter-call timing is nonzero for spaced calls. */
             {
                 const char* p = strstr(json, "\"avgNs\":");
-                unsigned long long avg = p ? strtoull(p + 9, NULL, 10) : 0;
+                unsigned long long avg = p ? strtoull(p + (sizeof("\"avgNs\":") - 1), NULL, 10) : 0;
                 CHECK(avg > 0, "trace JSON timing reflects the gap between calls (avg > 0)");
             }
             free(json);

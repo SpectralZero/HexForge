@@ -269,4 +269,36 @@ void test_pe_target(const std::wstring& exeDir, const std::function<void(bool, c
               "pe_patch: reloaded patched copy carries exact patched bytes and updated CheckSum");
         DeleteFileW(outPath.c_str());
     }
+
+    // 7. BUG F7 regression: after attaching a Static PE and calling detach()
+    //    (Close PE), attaching a live Win32 process via TargetOps::win32() must
+    //    succeed cleanly instead of hitting pe_open_process error 87.
+    {
+        auto img = std::make_shared<hx::PeImageInfo>();
+        std::string err;
+        const auto bytes = build_synthetic_pe64(false, false);
+        if (hx::load_pe_image_bytes(bytes, L"f7.exe", *img, &err)) {
+            hx::Target t;
+            check(t.attach_custom(hx::make_pe_target_ops(img), hx::kPeStaticPid, err) && t.is_static_pe(),
+                  "pe_target(F7): attach static PE succeeds");
+            t.detach();
+            check(!t.attached() &&
+                      t.attach_custom(hx::TargetOps::win32(), GetCurrentProcessId(), err) &&
+                      t.attached() && !t.is_static_pe(),
+                  "pe_target(F7): attaching live Win32 PID after Close PE succeeds (no error 87)");
+            t.detach();
+        }
+    }
+
+    // 8. BUG F2-Authenticode regression: Windows catalog-signed inbox binary
+    //    (C:\Windows\System32\notepad.exe) sets hasAuthenticode = true.
+    {
+        const std::wstring notepad = L"C:\\Windows\\System32\\notepad.exe";
+        if (GetFileAttributesW(notepad.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            hx::PeImageInfo np;
+            std::string err;
+            check(hx::load_pe_image(notepad, np, &err) && np.hasAuthenticode,
+                  "pe_target(F2-Authenticode): catalog-signed notepad.exe is flagged as Authenticode signed");
+        }
+    }
 }

@@ -69,8 +69,7 @@ void draw_targets(App& app) {
                        "disable active code patches and stop Find Writes before switching processes");
         } else if (app.ptrRevalidating.load() || app.ptrScanning.load() || app.aaRunning.load()) {
             app.addlog("switch refused: a worker is still running a scan or script - cancel it first");
-        } else if (app.staticPe ? app.target.attach_custom(hx::TargetOps::win32(), app.selectedPid, err)
-                                : app.target.attach(app.selectedPid, err)) {
+        } else if (app.target.attach_custom(hx::TargetOps::win32(), app.selectedPid, err)) {
             app.staticPe.reset();
             app.addlog("attached to pid " + std::to_string(app.selectedPid) + " (" + app.selectedName + ")");
             app.attachedName = app.selectedName;
@@ -106,8 +105,8 @@ void draw_targets(App& app) {
                            " - connected to existing pipe (no second inject)");
                 app.toast("connected to existing runtime");
             } else {
-                app.addlog("runtime pipe exists in pid " + std::to_string(pid) +
-                           " but is busy or unreachable (" + err +
+                app.addlog("runtime pipe for pid " + std::to_string(pid) +
+                           " could not be opened (" + err +
                            ") - close the standalone trainer or restart the game");
                 app.toast("runtime already loaded - pipe busy");
             }
@@ -184,6 +183,8 @@ void draw_targets(App& app) {
         if (ImGui::SmallButton("Close PE")) {
             app.target.detach();
             app.staticPe.reset();
+            app.selectedPid = 0;
+            app.selectedName.clear();
             app.modules.clear();
             app.regions.clear();
             app.attachedName.clear();
@@ -192,6 +193,7 @@ void draw_targets(App& app) {
             app.disasmFuncs.clear();
             app.disasmFuncsModBase = 0;
             app.symbols.clear();
+            app.refreshProcs();
             app.addlog("closed static PE file");
             app.toast("static PE closed");
         }
@@ -579,7 +581,7 @@ void draw_hex_tab(App& app) {
                 app.toast("all PE patches undone");
             }
             ImGui::SameLine();
-            if (ImGui::SmallButton("Save Patched Copy As...")) {
+            auto run_save_patched_pe = [&]() {
                 std::wstring stem = app.staticPe->name;
                 size_t dot = stem.find_last_of(L'.');
                 std::wstring defName = dot != std::wstring::npos
@@ -602,8 +604,39 @@ void draw_hex_tab(App& app) {
                         app.toast(serr);
                     }
                 }
+            };
+            if (ImGui::SmallButton("Save Patched Copy As...")) {
+                if (app.staticPe->hasAuthenticode) {
+                    ImGui::OpenPopup("Authenticode Signature Warning##pe_auth_warn");
+                } else {
+                    run_save_patched_pe();
+                }
             }
             if (noStaged) ImGui::EndDisabled();
+            if (ImGui::BeginPopupModal("Authenticode Signature Warning##pe_auth_warn", nullptr,
+                                       ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Digital signature will be invalidated");
+                ImGui::Separator();
+                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 420.0f);
+                ImGui::TextUnformatted("This file is digitally signed (Authenticode / Windows catalog). "
+                                       "Saving a patched copy will invalidate its digital signature.");
+                ImGui::Spacing();
+                ImGui::TextDisabled("The original file on disk is never modified; only the new copy will be written.");
+                ImGui::PopTextWrapPos();
+                ImGui::Spacing();
+                ImGui::Separator();
+                if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.49f, 0.36f, 1.0f, 1.0f));
+                if (ImGui::Button("Save Patched Copy", ImVec2(160, 0))) {
+                    ImGui::CloseCurrentPopup();
+                    run_save_patched_pe();
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndPopup();
+            }
             if (app.staticPe->hasAuthenticode) {
                 ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
                                    "Warning: binary carries an Authenticode signature - patching invalidates it.");
