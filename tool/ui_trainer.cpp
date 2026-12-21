@@ -339,8 +339,21 @@ static void import_ct_table(App& app) {
         return;
     }
 
-    size_t added = 0, unresolved = 0;
+    size_t added = 0, addedPtr = 0, unresolved = 0;
     for (const auto& ct : result.cheats) {
+        if (ct.isPointer) {
+            Cheat c;
+            c.kind = 3;
+            c.type = ct.type;
+            c.pointer.module = ct.module;
+            c.pointer.module_offset = ct.value;
+            c.pointer.offsets = ct.offsets;
+            snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 47).c_str());
+            app.cheats.push_back(std::move(c));
+            ++added;
+            ++addedPtr;
+            continue;
+        }
         uintptr_t address = ct.value;
         if (ct.moduleRelative) {
             address = 0;
@@ -357,7 +370,7 @@ static void import_ct_table(App& app) {
         c.kind = 0;
         c.type = ct.type;
         c.addr = address;
-        snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 63).c_str());
+        snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 47).c_str());
         app.cheats.push_back(std::move(c));
         ++added;
     }
@@ -365,6 +378,7 @@ static void import_ct_table(App& app) {
     app.ctLastImport = result;
     app.hotkeysDirty = true;
     std::string summary = "CT import: " + std::to_string(added) + " added";
+    if (addedPtr) summary += " (" + std::to_string(addedPtr) + " pointer)";
     if (unresolved) summary += ", " + std::to_string(unresolved) + " awaiting their module";
     if (result.skippedPointer || result.skippedScript || result.skippedOther)
         summary += ", " + std::to_string(result.skippedPointer + result.skippedScript + result.skippedOther) +
@@ -372,6 +386,7 @@ static void import_ct_table(App& app) {
     app.addlog(summary);
     app.toast(summary);
     app.ctSummaryText = std::to_string(added) + " cheat(s) imported";
+    if (addedPtr) app.ctSummaryText += " (" + std::to_string(addedPtr) + " pointer chain(s))";
     if (unresolved) app.ctSummaryText += "; " + std::to_string(unresolved) + " awaiting module";
     if (result.skippedPointer) app.ctSummaryText += "; " + std::to_string(result.skippedPointer) + " pointer chain(s) skipped";
     if (result.skippedScript) app.ctSummaryText += "; " + std::to_string(result.skippedScript) + " AA script(s) skipped";
@@ -394,6 +409,18 @@ static bool cheat_declares_dynamic_var(const Cheat& c) {
 // the module is not loaded yet. Tree editing itself never touches the Trainer;
 // this is the explicit promote step.
 static bool promote_ct_cheat(App& app, const hx::CtCheat& ct) {
+    if (ct.isPointer) {
+        Cheat c;
+        c.kind = 3;
+        c.type = ct.type;
+        c.pointer.module = ct.module;
+        c.pointer.module_offset = ct.value;
+        c.pointer.offsets = ct.offsets;
+        snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 47).c_str());
+        app.cheats.push_back(std::move(c));
+        app.hotkeysDirty = true;
+        return true;
+    }
     uintptr_t address = ct.value;
     if (ct.moduleRelative) {
         address = 0;

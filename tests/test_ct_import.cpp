@@ -83,4 +83,55 @@ void test_ct_import(const std::function<void(bool, const std::string&)>& check) 
     check(unq.imported == 1 && unq.cheats[0].moduleRelative && unq.cheats[0].module == L"game.exe" &&
               unq.cheats[0].value == 0x1234,
           "ct: an unquoted module+offset address is imported");
+
+    // ADR-043: module-relative multi-level pointer chain (<Offsets> stored bottom-to-top in XML).
+    {
+        const std::string ptrXml = R"(<CheatTable><CheatEntries>
+         <CheatEntry>
+          <Description>"Player Ammo"</Description>
+          <VariableType>4 Bytes</VariableType>
+          <Address>"game.exe"+B5934</Address>
+          <Offsets>
+           <Offset>860</Offset>
+           <Offset>14</Offset>
+           <Offset>9DC</Offset>
+          </Offsets>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Negative Offset"</Description>
+          <VariableType>Float</VariableType>
+          <Address>game.exe+1000</Address>
+          <Offsets>
+           <Offset>-10</Offset>
+           <Offset>20</Offset>
+          </Offsets>
+         </CheatEntry>
+        </CheatEntries></CheatTable>)";
+        auto pr = parse_ct(ptrXml);
+        check(pr.ok() && pr.imported == 2 && pr.importedPointer == 2 && pr.skippedPointer == 0,
+              "ct(ptr): module-relative multi-level pointer chains are imported");
+        check(pr.cheats.size() == 2 && pr.cheats[0].isPointer &&
+                  pr.cheats[0].module == L"game.exe" && pr.cheats[0].value == 0xB5934 &&
+                  pr.cheats[0].offsets.size() == 3 &&
+                  pr.cheats[0].offsets[0] == 0x9DC && pr.cheats[0].offsets[1] == 0x14 &&
+                  pr.cheats[0].offsets[2] == 0x860,
+              "ct(ptr): XML bottom-to-top <Offsets> are reversed into base-to-leaf dereference order");
+        check(pr.cheats.size() == 2 && pr.cheats[1].isPointer && pr.cheats[1].type == 4 &&
+                  pr.cheats[1].offsets.size() == 2 &&
+                  pr.cheats[1].offsets[0] == 0x20 && pr.cheats[1].offsets[1] == -0x10,
+              "ct(ptr): signed negative hex offsets are preserved cleanly");
+    }
+
+    // ADR-043: depth cap (>16) and malformed hex offset are refused fail-closed.
+    {
+        std::string deep = "<CheatTable><CheatEntries><CheatEntry><Description>TooDeep</Description>"
+                           "<VariableType>4 Bytes</VariableType><Address>game.exe+10</Address><Offsets>";
+        for (int i = 0; i < 17; ++i) deep += "<Offset>8</Offset>";
+        deep += "</Offsets></CheatEntry><CheatEntry><Description>BadHex</Description>"
+                "<VariableType>4 Bytes</VariableType><Address>game.exe+10</Address>"
+                "<Offsets><Offset>XYZ</Offset></Offsets></CheatEntry></CheatEntries></CheatTable>";
+        auto dr = parse_ct(deep);
+        check(dr.ok() && dr.imported == 0 && dr.skippedPointer == 2 && dr.notes.size() == 2,
+              "ct(ptr): pointer chains over max depth (16) or with malformed hex are skipped with notes");
+    }
 }

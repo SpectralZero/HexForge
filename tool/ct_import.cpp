@@ -65,10 +65,75 @@ bool parse_hex(std::string_view text, uintptr_t& out) {
         else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
         else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
         else return false;
+        if (v > (UINT64_MAX - (uint64_t)d) / 16u) return false;
         v = v * 16 + (uint64_t)d;
         if (v > UINTPTR_MAX) return false;
     }
     out = (uintptr_t)v;
+    return true;
+}
+
+bool parse_signed_hex(std::string_view text, int64_t& out) {
+    text = trim(text);
+    if (text.empty()) return false;
+    bool neg = false;
+    if (text.front() == '-') { neg = true; text.remove_prefix(1); }
+    else if (text.front() == '+') { text.remove_prefix(1); }
+    text = trim(text);
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) text.remove_prefix(2);
+    if (text.empty()) return false;
+    uint64_t v = 0;
+    for (char c : text) {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return false;
+        if (v > (0x7FFFFFFFFFFFFFFFull - (uint64_t)d) / 16u) return false;
+        v = v * 16 + (uint64_t)d;
+    }
+    out = neg ? -(int64_t)v : (int64_t)v;
+    return true;
+}
+
+// Parse <Offset>...</Offset> children inside an <Offsets> block and reverse
+// them from bottom-to-top XML storage into base-to-leaf dereference order.
+bool parse_ct_offsets(std::string_view offsetsBlock, std::vector<int64_t>& out, std::string& reason) {
+    out.clear();
+    size_t pos = 0;
+    while (pos < offsetsBlock.size()) {
+        size_t start = offsetsBlock.find("<Offset", pos);
+        if (start == std::string_view::npos) break;
+        size_t nameEnd = start + 7;
+        if (nameEnd < offsetsBlock.size() && offsetsBlock[nameEnd] != '>' &&
+            !std::isspace((unsigned char)offsetsBlock[nameEnd]) && offsetsBlock[nameEnd] != '/') {
+            pos = nameEnd;
+            continue;
+        }
+        size_t gt = offsetsBlock.find('>', start);
+        if (gt == std::string_view::npos) { reason = "malformed <Offset> tag"; return false; }
+        size_t close = offsetsBlock.find("</Offset>", gt);
+        if (close == std::string_view::npos) { reason = "unterminated <Offset> tag"; return false; }
+        std::string_view valText = offsetsBlock.substr(gt + 1, close - gt - 1);
+        pos = close + 9;
+        if (out.size() >= kCtMaxPointerDepth) {
+            reason = "pointer chain exceeds max depth (" + std::to_string(kCtMaxPointerDepth) + ")";
+            return false;
+        }
+        int64_t off = 0;
+        if (!parse_signed_hex(valText, off)) {
+            reason = "invalid hex offset '" + std::string(trim(valText)) + "'";
+            return false;
+        }
+        out.push_back(off);
+    }
+    if (out.empty()) { reason = "empty <Offsets> block"; return false; }
+    // Reverse XML bottom-to-top order into base-to-leaf dereference order.
+    for (size_t i = 0; i < out.size() / 2; ++i) {
+        int64_t tmp = out[i];
+        out[i] = out[out.size() - 1 - i];
+        out[out.size() - 1 - i] = tmp;
+    }
     return true;
 }
 
@@ -148,22 +213,21 @@ CtImportResult parse_ct(const std::string& xml) {
         const std::string desc = unquote(element(block, "Description"));
         const std::string label = desc.empty() ? ("ct entry " + std::to_string(result.entries)) : desc;
 
-        // Pointer chains and scripts are reported, never converted silently.
-        if (!element(block, "Offsets").empty()) {
-            ++result.skippedPointer;
-            result.notes.push_back(label + ": pointer chain (Offsets) - not imported");
-            continue;
-        }
+        // External auto-assembler scripts are never auto-converted or executed.
         if (!element(block, "AssemblerScript").empty()) {
             ++result.skippedScript;
-            result.notes.push_back(label + ": assembler script - not imported, apply it yourself");
+            result.notes.push_back(label + ": auto-assembler script - not imported, rewrite for Auto Asm");
             continue;
         }
+
+        const std::string_view offsetsXml = element(block, "Offsets");
+        const bool hasOffsets = !offsetsXml.empty();
 
         const std::string typeText(element(block, "VariableType"));
         const int type = ct_type_index(typeText);
         if (type < 0) {
-            ++result.skippedOther;
+            if (hasOffsets) ++result.skippedPointer;
+            else ++result.skippedOther;
             result.notes.push_back(label + ": unsupported type '" + typeText + "'");
             continue;
         }
@@ -171,7 +235,8 @@ CtImportResult parse_ct(const std::string& xml) {
         std::wstring module;
         const AddrKind kind = parse_ct_address(element(block, "Address"), value, module);
         if (kind == AddrKind::Unsupported) {
-            ++result.skippedOther;
+            if (hasOffsets) ++result.skippedPointer;
+            else ++result.skippedOther;
             result.notes.push_back(label + ": address could not be represented");
             continue;
         }
@@ -182,6 +247,21 @@ CtImportResult parse_ct(const std::string& xml) {
         cheat.moduleRelative = kind == AddrKind::Relative;
         cheat.module = module;
         cheat.value = value;
+        if (hasOffsets) {
+            if (!cheat.moduleRelative) {
+                ++result.skippedPointer;
+                result.notes.push_back(label + ": pointer chain requires a module+offset base (fixed-address pointer skipped)");
+                continue;
+            }
+            std::string offReason;
+            if (!parse_ct_offsets(offsetsXml, cheat.offsets, offReason)) {
+                ++result.skippedPointer;
+                result.notes.push_back(label + ": pointer chain skipped (" + offReason + ")");
+                continue;
+            }
+            cheat.isPointer = true;
+            ++result.importedPointer;
+        }
         result.cheats.push_back(std::move(cheat));
         ++result.imported;
     }

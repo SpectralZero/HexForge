@@ -1055,3 +1055,31 @@ valid unwind, mapping identity, exact byte state, and session identity.
   directly; `tests/test_snapshot.cpp` verifies byte-for-byte equivalence with
   in-memory `diff_snapshots()` across 64 KiB granularity boundaries, truncated
   file refusal, and `.tmp` cleanup on cancel.
+
+
+---
+
+<a id="adr-043"></a>
+## ADR-043 — External `.CT` multi-level pointer-chain import
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Context:** `.CT` table import previously imported only fixed-address and
+  module-relative value entries, skipping every `<Offsets>` pointer chain.
+  External XML tables store multi-level pointer `<Offsets>` in **bottom-to-top**
+  order (the last `<Offset>` in XML is applied first after dereferencing the
+  base address; the first `<Offset>` in XML is the final offset to the target).
+- **Decision:** Extend `hx::CtCheat` (`tool/ct_import.hpp` / `tool/ct_import.cpp`)
+  to parse `<Offsets><Offset>…</Offset></Offsets>` on module-relative entries
+  (`"module"+RVA` or `module+RVA`), reverse the offsets into HexForge's
+  base-to-leaf `PtrChain::offsets` order, enforce a strict depth cap of
+  `kCtMaxPointerDepth = 16`, and reject fixed-address pointer roots or malformed
+  hex offsets with an explicit note. Promoting an imported pointer entry in
+  `tool/ui_trainer.cpp` creates a standard `kind = 3` (`PtrChain`) cheat that
+  re-resolves before every write and pauses safely if the chain breaks.
+  External `<AssemblerScript>` entries remain explicitly skipped and reported
+  (never auto-converted or auto-executed, because external AA dialects differ
+  from HexForge's certified Auto Asm grammar).
+- **Consequences:** Real-world `.CT` pointer tables import directly as
+  restart-tolerant `kind = 3` cheats with zero new runtime code or weakened
+  invariants. Covered by `tests/test_ct_import.cpp`.
