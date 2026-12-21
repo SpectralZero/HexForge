@@ -16,9 +16,24 @@
 using hx::Cheat;
 // Push the cheat list to the runtime overlay: one row per cheat with its label,
 // hotkey and current on/off. Called when the overlay is enabled and periodically
-// so the overlay reflects changes made in the tool.
+// so the overlay reflects changes made in the tool. Skips redundant pushes when
+// the visible row signature is unchanged (BUG F5).
 void overlay_push_rows(App& app) {
     if (!app.rt.connected()) return;
+    static std::string lastSig;
+    static uint32_t lastPid = 0;
+    const uint32_t curPid = app.target.pid();
+    std::string sig;
+    sig.reserve(app.cheats.size() * 40 + 16);
+    for (const auto& c : app.cheats) {
+        sig.append(c.label);
+        sig.push_back('|');
+        sig.append(std::to_string(c.hotkey));
+        sig.push_back('|');
+        sig.push_back((c.freeze || c.rtApplied) ? '1' : '0');
+        sig.push_back('\n');
+    }
+    if (curPid == lastPid && sig == lastSig) return;
     std::string err;
     app.rt.call("overlayBegin", "null", err);
     for (const auto& c : app.cheats) {
@@ -29,6 +44,8 @@ void overlay_push_rows(App& app) {
         app.rt.call("overlayRow", params, err);
     }
     app.rt.call("overlayEnd", "null", err);
+    lastPid = curPid;
+    lastSig = std::move(sig);
 }
 
 // Read back toggles the user clicked in-game and reflect them on the matching

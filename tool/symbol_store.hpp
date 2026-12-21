@@ -36,10 +36,11 @@ public:
     SymbolStore& operator=(const SymbolStore&) = delete;
 
     // Load an explicit local .pdb file at [baseAddr, baseAddr + imageSize).
-    // Validates the MSF PDB header before calling SymLoadModuleExW; refuses
-    // missing, empty, or corrupt files with a clear reason.
+    // Validates the MSF PDB header upfront; when `expectedModulePath` is given
+    // and carries a CodeView RSDS record, verifies the PDB's GUID and Age match
+    // the module (refusing wrong-module PDBs cleanly).
     bool load_pdb(const std::wstring& pdbPath, uintptr_t baseAddr, uint32_t imageSize,
-                  std::string* error = nullptr);
+                  std::string* error = nullptr, const std::wstring& expectedModulePath = {});
 
     // Auto-discover a local .pdb for a module binary (adjacent <stem>.pdb or
     // local CodeView RSDS path embedded in the PE debug directory) and load it.

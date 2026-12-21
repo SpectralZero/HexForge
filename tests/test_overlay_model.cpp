@@ -61,5 +61,19 @@ void test_overlay_model(const std::function<void(bool, const std::string&)>& che
     umf_overlay_model_set_enabled(false);
     check(!umf_overlay_model_enabled(), "overlay model: enabled flag cleared");
 
+    // BUG F5 regression: double-buffered batch update never drops live rows to 0 mid-sync.
+    umf_overlay_model_clear();
+    umf_overlay_model_add("Ammo", 0x70, 1);
+    umf_overlay_model_begin_batch();
+    check(umf_overlay_model_count() == 1,
+          "overlay model(F5): begin_batch preserves live rows (zero empty-frame flicker)");
+    umf_overlay_model_stage_row("Ammo", 0x70, 1);
+    umf_overlay_model_stage_row("Health", 0x71, 0);
+    check(umf_overlay_model_count() == 1,
+          "overlay model(F5): stage_row does not mutate live count until commit");
+    umf_overlay_model_commit_batch();
+    check(umf_overlay_model_count() == 2 && umf_overlay_model_enabled(),
+          "overlay model(F5): commit_batch atomically swaps staged rows into live model");
+
     umf_overlay_model_clear();
 }

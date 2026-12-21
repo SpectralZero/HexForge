@@ -95,10 +95,11 @@ void draw_modules_tab(App& app) {
                 uintptr_t base = selMod->base;
                 uint32_t sz = (uint32_t)selMod->size;
                 std::wstring pdbW = widen(chosen);
+                std::wstring mpath = selMod->path;
                 std::string mname = app.modSelName;
-                app.symThread = std::thread([&app, pdbW, base, sz, mname]() {
+                app.symThread = std::thread([&app, pdbW, base, sz, mpath, mname]() {
                     std::string err;
-                    bool ok = app.symbols.load_pdb(pdbW, base, sz, &err);
+                    bool ok = app.symbols.load_pdb(pdbW, base, sz, &err, mpath);
                     std::lock_guard<std::mutex> lk(app.symMtx);
                     app.symStatus = ok ? ("PDB loaded for " + mname + ": " + w2u(pdbW))
                                        : ("PDB load failed for " + mname + ": " + err);

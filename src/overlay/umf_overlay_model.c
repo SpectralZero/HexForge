@@ -3,7 +3,9 @@
 /* The runtime links this into its own DLL; include the platform header only for
  * SRWLOCK. Keep the model otherwise free of Win32 UI headers so it stays portable
  * and unit-testable. */
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <string.h>
 
@@ -11,6 +13,8 @@ static SRWLOCK g_lock = SRWLOCK_INIT;
 static UmfOverlayRow g_rows[UMF_OVERLAY_MAX_ROWS];
 static int g_count = 0;
 static bool g_enabled = false;
+static UmfOverlayRow g_stage[UMF_OVERLAY_MAX_ROWS];
+static int g_stage_count = 0;
 
 /* Pending toggle indices, as a simple ring. The tool polls one at a time; if the
  * tool is slow the oldest is dropped rather than growing without bound. */
@@ -54,6 +58,40 @@ bool umf_overlay_model_add(const char* label, int hotkey, int on) {
     }
     ReleaseSRWLockExclusive(&g_lock);
     return ok;
+}
+
+void umf_overlay_model_begin_batch(void) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_stage_count = 0;
+    memset(g_stage, 0, sizeof(g_stage));
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+bool umf_overlay_model_stage_row(const char* label, int hotkey, int on) {
+    bool ok = false;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_stage_count < UMF_OVERLAY_MAX_ROWS) {
+        UmfOverlayRow* row = &g_stage[g_stage_count];
+        memset(row, 0, sizeof(*row));
+        if (label) {
+            strncpy(row->label, label, UMF_OVERLAY_LABEL - 1);
+            row->label[UMF_OVERLAY_LABEL - 1] = '\0';
+        }
+        row->hotkey = hotkey;
+        row->on = on ? 1 : 0;
+        g_stage_count++;
+        ok = true;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
+}
+
+void umf_overlay_model_commit_batch(void) {
+    AcquireSRWLockExclusive(&g_lock);
+    memcpy(g_rows, g_stage, sizeof(g_rows));
+    g_count = g_stage_count;
+    g_enabled = true;
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 int umf_overlay_model_count(void) {

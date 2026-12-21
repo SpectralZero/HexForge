@@ -66,10 +66,14 @@ bool validate_pdb_file(const std::wstring& pdbPath, std::string* error) {
     return true;
 }
 
-} // namespace
+struct PeCodeViewRsds {
+    GUID guid{};
+    uint32_t age = 0;
+    std::wstring pdbPath;
+};
 
-bool extract_pe_pdb_path(const std::wstring& pePath, std::wstring& outPdbPath) {
-    outPdbPath.clear();
+bool extract_pe_codeview_rsds(const std::wstring& pePath, PeCodeViewRsds& out) {
+    out = PeCodeViewRsds{};
     if (pePath.empty()) return false;
     HANDLE h = CreateFileW(pePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -147,15 +151,15 @@ bool extract_pe_pdb_path(const std::wstring& pePath, std::wstring& outPdbPath) {
                 dd.SizeOfData > 24 && (size_t)dd.PointerToRawData + dd.SizeOfData <= fileSize) {
                 const uint8_t* cv = base + dd.PointerToRawData;
                 if (memcmp(cv, "RSDS", 4) == 0) {
+                    memcpy(&out.guid, cv + 4, sizeof(GUID));
+                    memcpy(&out.age, cv + 20, sizeof(uint32_t));
                     const char* p = (const char*)(cv + 24);
                     const size_t maxLen = (std::min)((size_t)(dd.SizeOfData - 24), (size_t)1024);
                     size_t len = 0;
                     while (len < maxLen && p[len] != '\0') ++len;
-                    if (len > 0) {
-                        outPdbPath = utf8_to_wide(std::string(p, len));
-                        found = !outPdbPath.empty();
-                        break;
-                    }
+                    if (len > 0) out.pdbPath = utf8_to_wide(std::string(p, len));
+                    found = true;
+                    break;
                 }
             }
         }
@@ -165,6 +169,110 @@ bool extract_pe_pdb_path(const std::wstring& pePath, std::wstring& outPdbPath) {
     CloseHandle(map);
     CloseHandle(h);
     return found;
+}
+
+struct PdbMsfGuidAge {
+    GUID guid{};
+    uint32_t age = 0;
+};
+
+// Extract the PDB's GUID and Age directly from MSF 7.00 Stream 1 (PDB Info
+// Stream) so wrong-module PDBs are rejected fail-closed before SymLoadModuleExW.
+bool extract_pdb_msf7_guid_age(const std::wstring& pdbPath, PdbMsfGuidAge& out) {
+    out = PdbMsfGuidAge{};
+    HANDLE h = CreateFileW(pdbPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 56) {
+        CloseHandle(h);
+        return false;
+    }
+    const uint64_t fileSize = (uint64_t)sz.QuadPart;
+
+    auto read_at = [&](uint64_t off, void* dst, uint32_t len) -> bool {
+        if (off > fileSize || len > fileSize - off) return false;
+        LARGE_INTEGER li{};
+        li.QuadPart = (LONGLONG)off;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+        DWORD got = 0;
+        return ReadFile(h, dst, len, &got, nullptr) && got == len;
+    };
+
+    uint8_t sb[56] = {};
+    bool ok = false;
+    do {
+        if (!read_at(0, sb, sizeof(sb))) break;
+        static constexpr const char kMsf7[] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
+        if (memcmp(sb, kMsf7, 32) != 0) break;
+
+        uint32_t blockSize = 0, numBlocks = 0, numDirBytes = 0, blockMapAddr = 0;
+        memcpy(&blockSize, sb + 32, 4);
+        memcpy(&numBlocks, sb + 40, 4);
+        memcpy(&numDirBytes, sb + 44, 4);
+        memcpy(&blockMapAddr, sb + 52, 4);
+
+        if (blockSize < 512 || blockSize > 65536 || (blockSize & (blockSize - 1)) != 0) break;
+        if (numDirBytes < 12 || numDirBytes > (32u << 20)) break;
+        if (blockMapAddr >= numBlocks) break;
+
+        const uint32_t numDirBlocks = (numDirBytes + blockSize - 1) / blockSize;
+        if (numDirBlocks == 0 || (uint64_t)numDirBlocks * 4 > blockSize) break;
+        std::vector<uint32_t> dirBlockIds(numDirBlocks);
+        if (!read_at((uint64_t)blockMapAddr * blockSize, dirBlockIds.data(), numDirBlocks * 4)) break;
+
+        std::vector<uint8_t> dir(numDirBytes);
+        uint32_t copied = 0;
+        bool dirOk = true;
+        for (uint32_t i = 0; i < numDirBlocks; ++i) {
+            if (dirBlockIds[i] >= numBlocks) { dirOk = false; break; }
+            const uint32_t chunk = (std::min)(blockSize, numDirBytes - copied);
+            if (!read_at((uint64_t)dirBlockIds[i] * blockSize, dir.data() + copied, chunk)) {
+                dirOk = false;
+                break;
+            }
+            copied += chunk;
+        }
+        if (!dirOk || dir.size() < 12) break;
+
+        uint32_t numStreams = 0;
+        memcpy(&numStreams, dir.data(), 4);
+        if (numStreams < 2 || numStreams > (1u << 20)) break;
+        const uint64_t sizesEnd = 4ULL + (uint64_t)numStreams * 4ULL;
+        if (sizesEnd > dir.size()) break;
+
+        uint32_t s0Size = 0, s1Size = 0;
+        memcpy(&s0Size, dir.data() + 4, 4);
+        memcpy(&s1Size, dir.data() + 8, 4);
+        if (s1Size == 0xFFFFFFFFu || s1Size < 28) break;
+
+        const uint32_t s0Blocks = (s0Size == 0xFFFFFFFFu) ? 0u : ((s0Size + blockSize - 1) / blockSize);
+        const uint64_t s1BlockIdxOff = sizesEnd + (uint64_t)s0Blocks * 4ULL;
+        if (s1BlockIdxOff + 4ULL > dir.size()) break;
+
+        uint32_t s1Block0 = 0;
+        memcpy(&s1Block0, dir.data() + s1BlockIdxOff, 4);
+        if (s1Block0 >= numBlocks) break;
+
+        uint8_t hdr[28] = {};
+        if (!read_at((uint64_t)s1Block0 * blockSize, hdr, sizeof(hdr))) break;
+        memcpy(&out.age, hdr + 8, 4);
+        memcpy(&out.guid, hdr + 12, sizeof(GUID));
+        ok = true;
+    } while (false);
+
+    CloseHandle(h);
+    return ok;
+}
+
+} // namespace
+
+bool extract_pe_pdb_path(const std::wstring& pePath, std::wstring& outPdbPath) {
+    outPdbPath.clear();
+    PeCodeViewRsds cv;
+    if (!extract_pe_codeview_rsds(pePath, cv) || cv.pdbPath.empty()) return false;
+    outPdbPath = std::move(cv.pdbPath);
+    return true;
 }
 
 SymbolStore::SymbolStore() {
@@ -192,13 +300,28 @@ bool SymbolStore::ensure_initialized_locked(std::string* error) {
 }
 
 bool SymbolStore::load_pdb(const std::wstring& pdbPath, uintptr_t baseAddr, uint32_t imageSize,
-                           std::string* error) {
+                           std::string* error, const std::wstring& expectedModulePath) {
     if (error) error->clear();
     if (!baseAddr || !imageSize) {
         if (error) *error = "PDB load requires nonzero BaseOfDll and DllSize";
         return false;
     }
     if (!validate_pdb_file(pdbPath, error)) return false;
+
+    PeCodeViewRsds expectedCv{};
+    const bool hasExpectedCv = !expectedModulePath.empty() &&
+                               extract_pe_codeview_rsds(expectedModulePath, expectedCv);
+    // Validate PDB GUID + Age against the target module's CodeView RSDS
+    // record before loading so a wrong-module PDB is refused fail-closed (BUG F6).
+    if (hasExpectedCv) {
+        PdbMsfGuidAge pdbInfo{};
+        if (!extract_pdb_msf7_guid_age(pdbPath, pdbInfo) ||
+            memcmp(&pdbInfo.guid, &expectedCv.guid, sizeof(GUID)) != 0 ||
+            pdbInfo.age < expectedCv.age) {
+            if (error) *error = "PDB does not match module: GUID/age mismatch";
+            return false;
+        }
+    }
 
     std::lock_guard<std::mutex> lk(stateMtx_);
     if (!ensure_initialized_locked(error)) return false;
@@ -243,7 +366,7 @@ bool SymbolStore::load_module_auto(const std::wstring& modulePath, uintptr_t bas
         adjacent += L".pdb";
 
     if (GetFileAttributesW(adjacent.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (load_pdb(adjacent, baseAddr, imageSize, error)) {
+        if (load_pdb(adjacent, baseAddr, imageSize, error, modulePath)) {
             if (resolvedPdbOut) *resolvedPdbOut = adjacent;
             return true;
         }
@@ -253,7 +376,7 @@ bool SymbolStore::load_module_auto(const std::wstring& modulePath, uintptr_t bas
     std::wstring cvPath;
     if (extract_pe_pdb_path(modulePath, cvPath) &&
         GetFileAttributesW(cvPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (load_pdb(cvPath, baseAddr, imageSize, error)) {
+        if (load_pdb(cvPath, baseAddr, imageSize, error, modulePath)) {
             if (resolvedPdbOut) *resolvedPdbOut = cvPath;
             return true;
         }

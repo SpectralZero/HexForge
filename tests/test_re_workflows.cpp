@@ -44,9 +44,19 @@ void test_re_workflows(const std::function<void(bool, const std::string&)>& chec
               "re_workflows(C4): observation Lua hook codegen emits AOB, RCX filter, and unhook teardown");
 
         std::string mut = hx::generate_lua_hook_script("ammo_mut", 0x140001000ULL, "app.exe+1000", "", true, 0);
-        check(mut.find("0x140001000") != std::string::npos &&
+        check(mut.find("umf.module_base(\"app.exe\")") != std::string::npos &&
+                  mut.find("base + 0x1000") != std::string::npos &&
                   mut.find("{ mutate = true, allow_any = true }") != std::string::npos &&
                   mut.find("function(rcx, rdx, r8, r9, ctx)") != std::string::npos,
-              "re_workflows(C4): mutate Lua hook codegen emits 5th ctx arg and opt-in mutate table");
+              "re_workflows(C4): mutate Lua hook codegen emits module+RVA, 5th ctx arg, and opt-in mutate table");
+
+        // BUG F3 regression: ambiguous AOB falls back to exact umf.module_base + RVA.
+        std::string amb = hx::generate_lua_hook_script("re3.exe+CD41E4", 0x7FF79F1941E4ULL, "re3.exe+CD41E4",
+                                                       "", false, 0x2A49F2B9510ULL, true);
+        check(amb.find("AOB ambiguous") != std::string::npos &&
+                  amb.find("umf.module_base(\"re3.exe\")") != std::string::npos &&
+                  amb.find("base + 0xCD41E4") != std::string::npos &&
+                  amb.find("umf.aob(") == std::string::npos,
+              "re_workflows(F3): ambiguous AOB falls back to exact module+RVA instead of hooking wrong match");
     }
 }

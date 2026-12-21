@@ -32,8 +32,8 @@ void test_symbols(const std::wstring& exeDir, const std::function<void(bool, con
               "symbols: fixture PE loads for Static-PE PDB resolution");
 
         std::wstring autoPdb;
-        check(store.load_module_auto(fixtureExe, pe.imageBase, pe.sizeOfImage, &autoPdb, &err) &&
-                  !autoPdb.empty() && store.has_loaded(),
+        const bool autoOk = store.load_module_auto(fixtureExe, pe.imageBase, pe.sizeOfImage, &autoPdb, &err);
+        check(autoOk && !autoPdb.empty() && store.has_loaded(),
               "symbols: load_module_auto discovers and loads local fixture PDB (" + err + ")");
 
         hx::SymbolResult sym;
@@ -55,6 +55,17 @@ void test_symbols(const std::wstring& exeDir, const std::function<void(bool, con
         store.clear();
         check(!store.has_loaded() && !store.resolve(ep, miss),
               "symbols: clear() unloads PDB symbols and clears cache");
+
+        // BUG F6 regression: loading a wrong-module PDB against notepad.exe must
+        // refuse fail-closed with GUID/age mismatch and leave nothing loaded.
+        const std::wstring notepad = L"C:\\Windows\\System32\\notepad.exe";
+        if (GetFileAttributesW(notepad.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::string mismatchErr;
+            check(!store.load_pdb(fixturePdb, 0x140000000ULL, 0x100000, &mismatchErr, notepad) &&
+                      mismatchErr.find("GUID/age mismatch") != std::string::npos &&
+                      !store.has_loaded(),
+                  "symbols(F6): wrong-module PDB is refused with GUID/age mismatch and unloaded");
+        }
     } else {
         check(true, "symbols: fixture PDB absent in this build config (validation tests still ran)");
     }

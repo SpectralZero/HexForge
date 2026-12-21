@@ -28,6 +28,12 @@ typedef struct {
 
 void umf_overlay_model_clear(void);
 bool umf_overlay_model_add(const char* label, int hotkey, int on);
+/* Double-buffered batch update (eliminates empty-frame overlay flicker):
+ * begin_batch clears only the staging buffer; stage_row appends to staging;
+ * commit_batch atomically swaps staging into live rows and enables overlay. */
+void umf_overlay_model_begin_batch(void);
+bool umf_overlay_model_stage_row(const char* label, int hotkey, int on);
+void umf_overlay_model_commit_batch(void);
 int  umf_overlay_model_count(void);
 bool umf_overlay_model_get(int index, UmfOverlayRow* out);
 

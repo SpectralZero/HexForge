@@ -1181,17 +1181,19 @@ static void drawFindWrites(App& app) {
                 const std::string modOff = addr_to_module(app, hits[i].rip);
                 if (ImGui::MenuItem("Generate Lua hook (this hit)")) {
                     std::string aob;
-                    uint8_t b[12] = {};
-                    if (app.target.read(hits[i].rip, b, 8)) {
-                        for (int k = 0; k < 8; ++k) { char hb[4]; snprintf(hb, sizeof(hb), "%02X ", b[k]); aob += hb; }
-                        while (!aob.empty() && aob.back() == ' ') aob.pop_back();
-                    }
+                    size_t matches = 0;
+                    const bool uniqueAob = hx::build_unique_hook_aob(app.target, hits[i].rip, aob, &matches);
                     std::string script = hx::generate_lua_hook_script(
                         modOff.empty() ? "find_writes_hit" : modOff,
-                        hits[i].rip, modOff, aob, false, hits[i].context.Rcx);
+                        hits[i].rip, modOff, uniqueAob ? aob : std::string(),
+                        false, hits[i].context.Rcx, !uniqueAob);
                     snprintf(app.luaCode, sizeof(app.luaCode), "%s", script.c_str());
                     app.pendingTab = "Runtime";
-                    app.toast("Lua hook generated in Runtime tab (RCX-filtered)");
+                    app.addlog(std::string("generated Lua hook for ") +
+                               (modOff.empty() ? std::string(ripText) : modOff) +
+                               (uniqueAob ? " (unique AOB)" : " (exact module+RVA fallback; AOB ambiguous)"));
+                    app.toast(uniqueAob ? "Lua hook generated in Runtime tab (unique AOB)"
+                                        : "Lua hook generated in Runtime tab (exact module+RVA)");
                 }
                 if (!modOff.empty() && ImGui::MenuItem("Copy Module+Offset")) {
                     ImGui::SetClipboardText(modOff.c_str());
@@ -1555,7 +1557,9 @@ static void drawUI(App& app) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Expert mode: dangerous features are pre-acknowledged.");
     }
     ImGui::SameLine();
-    if (app.target.attached())
+    if (app.target.is_static_pe() && app.staticPe)
+        ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1), "STATIC PE: %s", w2u(app.staticPe->name).c_str());
+    else if (app.target.attached())
         ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "attached pid %u", app.target.pid());
     else
         ImGui::TextDisabled("not attached");
@@ -1679,7 +1683,7 @@ static void drawUI(App& app) {
         page("Trace", tabFlags("Trace"), draw_trace_tab);
         page("Memory Map", 0, draw_memorymap_tab);
         page("Modules", 0, draw_modules_tab);
-        page("Runtime", 0, draw_runtime_tab);
+        page("Runtime", tabFlags("Runtime"), draw_runtime_tab);
         page("Settings", 0, draw_settings_tab);
         page("Help", 0, draw_help_tab);
         page("Log", 0, draw_log_tab);

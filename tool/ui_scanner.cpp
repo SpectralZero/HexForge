@@ -180,6 +180,21 @@ void draw_targets(App& app) {
     if (app.staticPe) {
         ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f), "STATIC PE (read-only)%s",
                            app.staticPe->isClr ? " [.NET raw]" : "");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Close PE")) {
+            app.target.detach();
+            app.staticPe.reset();
+            app.modules.clear();
+            app.regions.clear();
+            app.attachedName.clear();
+            app.disasmLines.clear();
+            app.disasmMeta.clear();
+            app.disasmFuncs.clear();
+            app.disasmFuncsModBase = 0;
+            app.symbols.clear();
+            app.addlog("closed static PE file");
+            app.toast("static PE closed");
+        }
     }
     ImGui::EndChild();
 }
@@ -550,7 +565,10 @@ void draw_hex_tab(App& app) {
             ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f), "Static PE staged patches: %zu",
                                app.staticPe->stagedPatches.size());
             ImGui::SameLine();
-            if (app.staticPe->stagedPatches.empty()) ImGui::BeginDisabled();
+            // Capture empty state once so clicking Undo last/all on the final
+            // patch never creates an unbalanced BeginDisabled/EndDisabled (BUG F2).
+            const bool noStaged = app.staticPe->stagedPatches.empty();
+            if (noStaged) ImGui::BeginDisabled();
             if (ImGui::SmallButton("Undo last")) {
                 hx::undo_last_pe_patch(*app.staticPe);
                 app.toast("last PE patch undone");
@@ -585,7 +603,7 @@ void draw_hex_tab(App& app) {
                     }
                 }
             }
-            if (app.staticPe->stagedPatches.empty()) ImGui::EndDisabled();
+            if (noStaged) ImGui::EndDisabled();
             if (app.staticPe->hasAuthenticode) {
                 ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
                                    "Warning: binary carries an Authenticode signature - patching invalidates it.");

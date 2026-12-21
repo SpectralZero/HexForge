@@ -4,6 +4,8 @@
 //   - C4 (ADR-046): Live-Evidence Lua Hook Codegen Bridge
 #pragma once
 
+#include "backend.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -34,13 +36,21 @@ std::vector<TraceDiffRow> diff_trace_json(const std::string& jsonA, const std::s
 bool struct_bytes_differ(const uint8_t* a, const uint8_t* b, size_t n) noexcept;
 
 // ── C4: Live-Evidence Lua Hook Codegen (ADR-046) ───────────────────────────
-// Emit a ready-to-edit Lua 5.4 hook script pre-filled with module+offset,
-// optional AOB signature, optional RCX instance filter, and clean umf.unhook.
+// Probe executable memory at `addr` (expanding 8..32 bytes in +4 byte steps)
+// until pattern_match_count == 1. Returns true with a unique AOB string, or
+// false if the site remains ambiguous (caller falls back to module+RVA).
+bool build_unique_hook_aob(const Target& target, uintptr_t addr,
+                           std::string& outAob, size_t* outMatchCount = nullptr);
+
+// Emit a ready-to-edit Lua 5.4 hook script pre-filled with a verified unique
+// AOB signature OR exact umf.module_base("mod") + 0xRVA fallback when ambiguous,
+// optional RCX instance filter, and clean umf.unhook teardown.
 std::string generate_lua_hook_script(const std::string& label,
                                      uintptr_t addr,
                                      const std::string& modOffset,
                                      const std::string& aobHex,
                                      bool mutateMode,
-                                     uint64_t filterRcx = 0);
+                                     uint64_t filterRcx = 0,
+                                     bool aobAmbiguous = false);
 
 } // namespace hx

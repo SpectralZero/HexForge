@@ -394,6 +394,23 @@ static bool runner_ensure_runtime(Runner& r, double now, std::string* why = null
 
 static void runner_overlay_push(Runner& r) {
     if (!r.rt.connected()) return;
+    // Delta check: skip redundant IPC pushes when the cheat list & on/off state
+    // are unchanged (also paired with double-buffered staging in the runtime).
+    static std::string lastSig;
+    static uint32_t lastPid = 0;
+    std::string sig;
+    for (const auto& c : r.doc.cheats) {
+        sig += c.label;
+        sig += '|';
+        sig += std::to_string(c.hotkey);
+        sig += '|';
+        sig += ((c.freeze || c.rtApplied || c.rtLuaOn) ? '1' : '0');
+        sig += '\n';
+    }
+    if (lastPid == r.runtimePid && sig == lastSig) return;
+    lastPid = r.runtimePid;
+    lastSig = std::move(sig);
+
     std::string err;
     r.rt.call("overlayBegin", "null", err);
     for (const auto& c : r.doc.cheats) {

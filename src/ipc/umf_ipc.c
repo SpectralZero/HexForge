@@ -354,7 +354,7 @@ static void handle_request(const char* line) {    char id[64];
         CloseHandle(th);   /* detached: the worker owns job memory */
 
     } else if (strcmp(method, "overlayBegin") == 0) {
-        umf_overlay_model_clear();
+        umf_overlay_model_begin_batch();
         send_result(id, "{\"ok\":true}");
 
     } else if (strcmp(method, "overlayRow") == 0) {
@@ -369,7 +369,7 @@ static void handle_request(const char* line) {    char id[64];
         char ons[16];
         int on = 0;
         if (json_get_string(line, "on", ons, sizeof(ons))) on = atoi(ons);
-        bool added = umf_overlay_model_add(label, hotkey, on);
+        bool added = umf_overlay_model_stage_row(label, hotkey, on);
         send_result(id, added ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"row cap\"}");
 
     } else if (strcmp(method, "overlayArm") == 0) {
@@ -377,7 +377,7 @@ static void handle_request(const char* line) {    char id[64];
         send_result(id, ok ? "{\"armed\":true}" : "{\"armed\":false}");
 
     } else if (strcmp(method, "overlayEnd") == 0) {
-        umf_overlay_model_set_enabled(true);
+        umf_overlay_model_commit_batch();
         send_result(id, "{\"enabled\":true}");
 
     } else if (strcmp(method, "overlayDisable") == 0) {
