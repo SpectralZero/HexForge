@@ -664,4 +664,126 @@ bool enumerate_module_imports(const Target& target, uintptr_t moduleBase, size_t
     return true;
 }
 
+namespace {
+
+void scan_code_block_for_indirect_callers(const uint8_t* code, size_t codeLen, uintptr_t blockBase,
+                                          uintptr_t funcBegin, uintptr_t iatSlotAddr, bool is64,
+                                          std::vector<StringXref>& out, size_t maxRefs) {
+    if (codeLen < 6 || out.size() >= maxRefs) return;
+
+    // Fast prefilter: on x64, FF 15 <disp32> (CALL [rip+disp32]) and FF 25 <disp32>
+    // (JMP [rip+disp32]) are 6 bytes with target == nextIP + disp32.
+    if (is64) {
+        bool candidate = false;
+        for (size_t off = 0; off + 6 <= codeLen; ++off) {
+            if (code[off] == 0xFF && (code[off + 1] == 0x15 || code[off + 1] == 0x25)) {
+                int32_t disp = 0;
+                memcpy(&disp, code + off + 2, 4);
+                const uintptr_t resolved = (uintptr_t)((int64_t)(blockBase + off + 6) + (int64_t)disp);
+                if (resolved == iatSlotAddr) {
+                    candidate = true;
+                    break;
+                }
+            }
+        }
+        if (!candidate) return;
+    }
+
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, is64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
+                     is64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisFormatter fmt;
+    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    size_t off = 0;
+    while (off < codeLen && out.size() < maxRefs) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + off, codeLen - off, &ins, ops))) {
+            ++off;
+            continue;
+        }
+        const bool isCallOrJmp = (ins.mnemonic == ZYDIS_MNEMONIC_CALL || ins.mnemonic == ZYDIS_MNEMONIC_JMP);
+        if (isCallOrJmp && ins.operand_count_visible >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            const uintptr_t site = blockBase + off;
+            bool matched = false;
+            if (is64 && ops[0].mem.base == ZYDIS_REGISTER_RIP) {
+                ZyanU64 targetAddr = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &ops[0], site, &targetAddr)) &&
+                    (uintptr_t)targetAddr == iatSlotAddr) {
+                    matched = true;
+                }
+            } else if (!is64 && ops[0].mem.base == ZYDIS_REGISTER_NONE &&
+                       ops[0].mem.index == ZYDIS_REGISTER_NONE &&
+                       ops[0].mem.disp.has_displacement &&
+                       (uintptr_t)(uint32_t)ops[0].mem.disp.value == iatSlotAddr) {
+                matched = true;
+            }
+            if (matched) {
+                char text[128] = {};
+                ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible,
+                                                text, sizeof(text), site, ZYAN_NULL);
+                out.push_back({site, funcBegin, text});
+            }
+        }
+        off += ins.length ? ins.length : 1;
+    }
+}
+
+} // namespace
+
+std::vector<StringXref> find_indirect_callers(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                                              uintptr_t iatSlotAddr, const std::vector<FunctionEntry>* pdataFuncs,
+                                              size_t maxRefs, const std::atomic<bool>* cancel) {
+    std::vector<StringXref> out;
+    if (!moduleBase || moduleSize < 0x1000 || !iatSlotAddr) return out;
+
+    std::vector<PeSectionSpan> sections;
+    bool is64 = true;
+    if (!read_pe_sections(target, moduleBase, moduleSize, sections, is64, nullptr)) return out;
+
+    std::vector<FunctionEntry> localFuncs;
+    const std::vector<FunctionEntry>* funcs = pdataFuncs;
+    if (is64 && (!funcs || funcs->empty())) {
+        if (enumerate_pdata_functions(target, moduleBase, moduleSize, localFuncs))
+            funcs = &localFuncs;
+    }
+
+    std::vector<uint8_t> buf;
+    if (is64 && funcs && !funcs->empty()) {
+        for (size_t i = 0; i < funcs->size() && out.size() < maxRefs; ++i) {
+            if (cancel && cancel->load()) break;
+            const auto& fn = (*funcs)[i];
+            if (fn.end <= fn.begin) continue;
+            const size_t len = (std::min)((size_t)(fn.end - fn.begin), kMaxFunctionScanBytes);
+            if (len < 6) continue;
+            buf.resize(len);
+            if (!target.read(fn.begin, buf.data(), len)) continue;
+            scan_code_block_for_indirect_callers(buf.data(), len, fn.begin, fn.begin, iatSlotAddr, true, out, maxRefs);
+        }
+        return out;
+    }
+
+    constexpr size_t kChunk = 256u << 10;
+    size_t totalRead = 0;
+    for (const auto& sec : sections) {
+        if (cancel && cancel->load()) break;
+        if (out.size() >= maxRefs || totalRead >= kMaxModuleStringScanBytes) break;
+        if (!(sec.characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uint32_t off = 0;
+        while (off < sec.size && out.size() < maxRefs && totalRead < kMaxModuleStringScanBytes) {
+            if (cancel && cancel->load()) break;
+            const size_t want = (std::min)({(size_t)(sec.size - off), kChunk, kMaxModuleStringScanBytes - totalRead});
+            buf.resize(want);
+            if (target.read(moduleBase + sec.rva + off, buf.data(), want)) {
+                totalRead += want;
+                scan_code_block_for_indirect_callers(buf.data(), want, moduleBase + sec.rva + off, 0,
+                                                     iatSlotAddr, is64, out, maxRefs);
+            }
+            off += (uint32_t)want;
+        }
+    }
+    return out;
+}
+
 } // namespace hx

@@ -313,8 +313,96 @@ void test_call_graph(const std::wstring& exeDir, const std::function<void(bool, 
                     check(impOk && !imports.empty() && sawKernel && slotsInRange,
                           "iat: notepad.exe enumerates PE import table with valid IAT slots (" +
                               std::to_string(imports.size()) + " imports)");
+
+                    // 6. FF 15 / FF 25 indirect-call XREFs (ADR-049) on real notepad.exe.
+                    size_t totalIndirectFound = 0;
+                    std::vector<hx::FunctionEntry> npFuncs;
+                    hx::enumerate_pdata_functions(t, img->imageBase, img->sizeOfImage, npFuncs);
+                    for (size_t k = 0; k < imports.size() && k < 25 && totalIndirectFound == 0; ++k) {
+                        auto callers = hx::find_indirect_callers(t, img->imageBase, img->sizeOfImage,
+                                                                 imports[k].iatSlotAddr, &npFuncs, 16);
+                        totalIndirectFound += callers.size();
+                    }
+                    check(totalIndirectFound > 0,
+                          "ff15: notepad.exe resolves real FF 15 / FF 25 IAT callers in Static PE mode (" +
+                              std::to_string(totalIndirectFound) + " found)");
                     t.detach();
                 }
+            }
+        }
+    }
+
+    // 7. FF 15 synthetic false-positive trap test (mov eax, 0x000015FF must be ignored).
+    {
+        std::vector<uint8_t> raw(0x1800, 0);
+        IMAGE_DOS_HEADER dos{};
+        dos.e_magic = IMAGE_DOS_SIGNATURE;
+        dos.e_lfanew = 0x80;
+        memcpy(raw.data(), &dos, sizeof(dos));
+        const size_t ntOff = 0x80;
+        DWORD sig = IMAGE_NT_SIGNATURE;
+        memcpy(raw.data() + ntOff, &sig, 4);
+        IMAGE_FILE_HEADER fh{};
+        fh.Machine = IMAGE_FILE_MACHINE_AMD64;
+        fh.NumberOfSections = 3;
+        fh.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+        fh.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+        memcpy(raw.data() + ntOff + 4, &fh, sizeof(fh));
+        IMAGE_OPTIONAL_HEADER64 opt{};
+        opt.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        opt.AddressOfEntryPoint = 0x1000;
+        opt.ImageBase = 0x140000000ULL;
+        opt.SectionAlignment = 0x1000;
+        opt.FileAlignment = 0x200;
+        opt.SizeOfImage = 0x4000;
+        opt.SizeOfHeaders = 0x400;
+        opt.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+        opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = 0x3000;
+        opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = sizeof(RUNTIME_FUNCTION);
+        memcpy(raw.data() + ntOff + 4 + sizeof(fh), &opt, sizeof(opt));
+
+        const size_t secOff = ntOff + 4 + sizeof(fh) + sizeof(opt);
+        IMAGE_SECTION_HEADER secs[3]{};
+        memcpy(secs[0].Name, ".text", 5);
+        secs[0].Misc.VirtualSize = 0x200; secs[0].VirtualAddress = 0x1000;
+        secs[0].SizeOfRawData = 0x200; secs[0].PointerToRawData = 0x400;
+        secs[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+        memcpy(secs[1].Name, ".rdata", 6);
+        secs[1].Misc.VirtualSize = 0x200; secs[1].VirtualAddress = 0x2000;
+        secs[1].SizeOfRawData = 0x200; secs[1].PointerToRawData = 0x600;
+        secs[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        memcpy(secs[2].Name, ".pdata", 6);
+        secs[2].Misc.VirtualSize = 0x200; secs[2].VirtualAddress = 0x3000;
+        secs[2].SizeOfRawData = 0x200; secs[2].PointerToRawData = 0x800;
+        secs[2].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        memcpy(raw.data() + secOff, secs, sizeof(secs));
+
+        // IAT slot at RVA 0x2008.
+        // 0x1000: B8 FF 15 00 00   mov eax, 0x000015FF  (false-positive trap)
+        // 0x1005: FF 15 <disp32>   call qword ptr [rip + (0x2008 - 0x100B)]
+        // 0x100B: FF 25 <disp32>   jmp  qword ptr [rip + (0x2008 - 0x1011)]
+        // 0x1011: C3               ret
+        uint8_t* code = raw.data() + 0x400;
+        code[0] = 0xB8; code[1] = 0xFF; code[2] = 0x15; code[3] = 0x00; code[4] = 0x00;
+        const int32_t dCall = 0x2008 - 0x100B;
+        const int32_t dJmp  = 0x2008 - 0x1011;
+        code[5] = 0xFF; code[6] = 0x15; memcpy(code + 7, &dCall, 4);
+        code[11] = 0xFF; code[12] = 0x25; memcpy(code + 13, &dJmp, 4);
+        code[17] = 0xC3;
+
+        RUNTIME_FUNCTION rf{0x1000, 0x1012, 0};
+        memcpy(raw.data() + 0x800, &rf, sizeof(rf));
+
+        auto img = std::make_shared<hx::PeImageInfo>();
+        std::string err;
+        if (hx::load_pe_image_bytes(raw, L"ff15.exe", *img, &err)) {
+            hx::Target t(hx::make_pe_target_ops(img));
+            if (t.attach(hx::kPeStaticPid, err)) {
+                auto refs = hx::find_indirect_callers(t, img->imageBase, img->sizeOfImage, img->imageBase + 0x2008);
+                check(refs.size() == 2 && refs[0].site == img->imageBase + 0x1005 &&
+                          refs[1].site == img->imageBase + 0x100B,
+                      "ff15: resolves exact FF 15 call and FF 25 jmp callers while ignoring immediate trap");
+                t.detach();
             }
         }
     }

@@ -176,15 +176,26 @@ void draw_modules_tab(App& app) {
             ImGui::EndTabItem();
         }
 
-        // ── PE Import Table (IAT) (ADR-048) ─────────────────────────────────
+        // ── PE Import Table (IAT) + FF 15 Callers (ADR-048 / ADR-049) ───────
         char impTitle[64];
         snprintf(impTitle, sizeof(impTitle), "Imports (%zu)###mod_imports", app.modImports.size());
         if (ImGui::BeginTabItem(impTitle)) {
             ImGui::SetNextItemWidth(220);
             ImGui::InputTextWithHint("##impf", "filter DLL or function...", app.modImportFilter, sizeof(app.modImportFilter));
             ImGui::SameLine();
-            ImGui::TextDisabled("IMAGE_DIRECTORY_ENTRY_IMPORT (read-only; works in live and Static PE modes)");
-            ImGui::BeginChild("mod_imports_list", ImVec2(0, 0), true);
+            ImGui::TextDisabled("IMAGE_DIRECTORY_ENTRY_IMPORT - right-click or click Callers to resolve FF 15 IAT callers");
+
+            std::vector<hx::StringXref> impCallersSnap;
+            uintptr_t impSlotSnap = 0;
+            std::string impNameSnap;
+            {
+                std::lock_guard<std::mutex> lk(app.modStringMtx);
+                impCallersSnap = app.modImportCallers;
+                impSlotSnap = app.modImportCallerSlot;
+                impNameSnap = app.modImportCallerName;
+            }
+            const float callerPaneH = impSlotSnap ? 165.0f : 0.0f;
+            ImGui::BeginChild("mod_imports_list", ImVec2(0, callerPaneH ? -(callerPaneH + 8.0f) : 0.0f), true);
             if (app.modImports.empty()) {
                 ui_empty_state("No imports found",
                                "This module has an empty import directory (or its PE headers are unreadable).");
@@ -194,7 +205,7 @@ void draw_modules_tab(App& app) {
                 ImGui::TableSetupColumn("Function", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("IAT Slot", ImGuiTableColumnFlags_WidthFixed, 145);
                 ImGui::TableSetupColumn("Resolved", ImGuiTableColumnFlags_WidthFixed, 145);
-                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 130);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 185);
                 ImGui::TableHeadersRow();
                 std::string imf = lower(app.modImportFilter);
                 int shown = 0;
@@ -204,13 +215,37 @@ void draw_modules_tab(App& app) {
                         lower(imp.function).find(imf) == std::string::npos)
                         continue;
                     ++shown;
+                    auto trigger_import_callers = [&]() {
+                        if (app.modStringBusy.load() || !selMod) return;
+                        if (app.modStringThread.joinable()) app.modStringThread.join();
+                        app.modStringCancel = false;
+                        app.modStringBusy = true;
+                        uintptr_t base = selMod->base;
+                        size_t sz = selMod->size;
+                        uintptr_t slot = imp.iatSlotAddr;
+                        std::string fullName = imp.dll + "!" + imp.function;
+                        std::vector<hx::FunctionEntry> cachedFuncs =
+                            (app.disasmFuncsModBase == base) ? app.disasmFuncs : std::vector<hx::FunctionEntry>{};
+                        app.modStringThread = std::thread([&app, base, sz, slot, fullName, cachedFuncs = std::move(cachedFuncs)]() {
+                            auto refs = hx::find_indirect_callers(app.target, base, sz, slot,
+                                                                  cachedFuncs.empty() ? nullptr : &cachedFuncs,
+                                                                  128, &app.modStringCancel);
+                            std::lock_guard<std::mutex> lk(app.modStringMtx);
+                            app.modImportCallerSlot = slot;
+                            app.modImportCallerName = fullName;
+                            app.modImportCallers = std::move(refs);
+                            app.modStringBusy = false;
+                        });
+                    };
                     ImGui::TableNextRow();
                     ImGui::PushID((int)i);
                     ImGui::TableSetColumnIndex(0);
                     ImGui::TextDisabled("%s", imp.dll.c_str());
                     ImGui::TableSetColumnIndex(1);
-                    ImGui::Selectable(imp.function.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
+                    ImGui::Selectable(imp.function.c_str(), imp.iatSlotAddr == impSlotSnap, ImGuiSelectableFlags_SpanAllColumns);
                     if (ImGui::BeginPopupContextItem("##impctx")) {
+                        if (ImGui::MenuItem("Show callers of this import")) trigger_import_callers();
+                        ImGui::Separator();
                         if (ImGui::MenuItem("Copy DLL!Function")) {
                             ImGui::SetClipboardText((imp.dll + "!" + imp.function).c_str());
                             app.toast("import name copied");
@@ -239,6 +274,8 @@ void draw_modules_tab(App& app) {
                     else
                         ImGui::TextDisabled("(static)");
                     ImGui::TableSetColumnIndex(4);
+                    if (ImGui::SmallButton("Callers")) trigger_import_callers();
+                    ImGui::SameLine();
                     if (imp.resolvedAddr) {
                         if (ImGui::SmallButton("Disasm")) {
                             snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)imp.resolvedAddr);
@@ -255,6 +292,50 @@ void draw_modules_tab(App& app) {
                 ImGui::EndTable();
             }
             ImGui::EndChild();
+
+            if (impSlotSnap) {
+                ImGui::BeginChild("mod_import_callers", ImVec2(0, 0), true);
+                ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f),
+                                   "FF 15 / FF 25 Callers of %s (IAT 0x%llX): %zu",
+                                   impNameSnap.c_str(), (unsigned long long)impSlotSnap, impCallersSnap.size());
+                if (impCallersSnap.empty()) {
+                    ImGui::TextDisabled("No direct FF 15 / FF 25 IAT callers found in this module.");
+                } else if (ImGui::BeginTable("micalls", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                                                               ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+                    ImGui::TableSetupColumn("Call Site", ImGuiTableColumnFlags_WidthFixed, 145);
+                    ImGui::TableSetupColumn("Function / Symbol", ImGuiTableColumnFlags_WidthFixed, 220);
+                    ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 72);
+                    ImGui::TableHeadersRow();
+                    for (size_t ci = 0; ci < impCallersSnap.size(); ++ci) {
+                        const auto& r = impCallersSnap[ci];
+                        ImGui::TableNextRow();
+                        ImGui::PushID((int)ci);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::Text("%016llX", (unsigned long long)r.site);
+                        ImGui::TableSetColumnIndex(1);
+                        std::string sym = app.symbols.format(r.site);
+                        if (sym.empty() && r.funcBegin) sym = app.symbols.format(r.funcBegin);
+                        if (sym.empty() && selMod && r.site >= selMod->base) {
+                            char fb[96];
+                            snprintf(fb, sizeof(fb), "%s+0x%llX", app.modSelName.c_str(),
+                                     (unsigned long long)(r.site - selMod->base));
+                            sym = fb;
+                        }
+                        ImGui::TextUnformatted(sym.c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::TextDisabled("%s", r.disasm.c_str());
+                        ImGui::TableSetColumnIndex(3);
+                        if (ImGui::SmallButton("Disasm")) {
+                            snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)r.site);
+                            app.pendingTab = "Disasm";
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+            }
             ImGui::EndTabItem();
         }
 

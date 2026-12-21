@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-049](#adr-049) | FF 15 / FF 25 indirect-call XREFs for IAT imports | Accepted |
 | [ADR-048](#adr-048) | Read-only PE Import Table (IAT) enumeration | Accepted |
 | [ADR-047](#adr-047) | Module string discovery and RIP-relative string XREFs | Accepted |
 | [ADR-035](#adr-035) | Standalone full-parity trainer with static deps and embedded runtime | Accepted |
@@ -56,6 +57,30 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-049"></a>
+## ADR-049 — FF 15 / FF 25 indirect-call XREFs for IAT imports
+
+- **Date:** 2026-12-22
+- **Status:** Accepted
+- **Context:** ADR-041's `.pdata` call graph only follows direct `E8`/`E9`
+  `rel32` calls and misses `CALL/JMP qword ptr [rip+disp32]` (`FF 15`/`FF 25`),
+  which is how x64 binaries invoke every Win32/CRT IAT import.
+- **Decision:** Add read-only `find_indirect_callers` in `tool/call_graph.cpp`
+  that walks `.pdata` functions (with an executable-section fallback for PE32)
+  using a fast `FF 15`/`FF 25` `disp32` prefilter followed by full Zydis
+  instruction-boundary decode verifying `ZydisCalcAbsoluteAddress == iatSlotAddr`.
+  Wire directly to `Callers` / `Show callers of this import` on every row of the
+  Modules `Imports` sub-tab, with one-click jump to Disasm.
+- **Consequences:** Operators can go from `Modules -> Imports -> Callers -> Disasm`
+  in one click on both live processes and Static PE images, with zero target
+  writes and zero false positives from immediates. Register-indirect calls
+  (`call rax`) remain dynamically resolved.
+- **Alternatives:** Extending `find_callers` to resolve every indirect call
+  unconditionally during 2-hop tree builds (rejected: keeps call-tree latency
+  bounded; IAT callers are queried on demand per import slot).
 
 ---
 

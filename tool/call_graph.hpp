@@ -122,4 +122,12 @@ bool enumerate_module_imports(const Target& target, uintptr_t moduleBase, size_t
                               std::vector<ImportEntry>& out, size_t maxImports = kMaxModuleImports,
                               std::string* error = nullptr);
 
+// ── FF 15 / FF 25 Indirect-Call XREFs (ADR-049) ─────────────────────────────
+// Scan module .pdata functions (or executable sections if .pdata is absent) at
+// verified Zydis instruction boundaries for `CALL/JMP qword ptr [rip+disp32]`
+// (FF 15 / FF 25) targeting `iatSlotAddr`.
+std::vector<StringXref> find_indirect_callers(const Target& target, uintptr_t moduleBase, size_t moduleSize,
+                                              uintptr_t iatSlotAddr, const std::vector<FunctionEntry>* pdataFuncs = nullptr,
+                                              size_t maxRefs = 128, const std::atomic<bool>* cancel = nullptr);
+
 } // namespace hx

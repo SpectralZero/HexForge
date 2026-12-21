@@ -287,6 +287,10 @@ struct App {
     std::vector<hx::StringXref> modStringRefs;
     uintptr_t modStringRefAddr = 0;
     std::string modStringRefText;
+    // Import FF 15 indirect-call XREFs (ADR-049)
+    std::vector<hx::StringXref> modImportCallers;
+    uintptr_t modImportCallerSlot = 0;
+    std::string modImportCallerName;
     std::string modStringStatus;
     std::atomic<bool> modStringBusy{false};
     std::atomic<bool> modStringCancel{false};
