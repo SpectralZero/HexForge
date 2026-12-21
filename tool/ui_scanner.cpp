@@ -30,7 +30,7 @@ void draw_targets(App& app) {
     ImGui::InputTextWithHint("##filter", "search name or PID", app.procFilter, sizeof(app.procFilter));
 
     std::string f = lower(app.procFilter);
-    ImGui::BeginChild("proclist", ImVec2(0, -84), true);
+    ImGui::BeginChild("proclist", ImVec2(0, -118), true);
     for (const auto& p : app.procs) {
         std::string name = w2u(p.name);
         std::string pids = std::to_string(p.pid);
@@ -69,7 +69,9 @@ void draw_targets(App& app) {
                        "disable active code patches and stop Find Writes before switching processes");
         } else if (app.ptrRevalidating.load() || app.ptrScanning.load() || app.aaRunning.load()) {
             app.addlog("switch refused: a worker is still running a scan or script - cancel it first");
-        } else if (app.target.attach(app.selectedPid, err)) {
+        } else if (app.staticPe ? app.target.attach_custom(hx::TargetOps::win32(), app.selectedPid, err)
+                                : app.target.attach(app.selectedPid, err)) {
+            app.staticPe.reset();
             app.addlog("attached to pid " + std::to_string(app.selectedPid) + " (" + app.selectedName + ")");
             app.attachedName = app.selectedName;
             app.modules = app.target.modules();
@@ -93,6 +95,7 @@ void draw_targets(App& app) {
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
+    if (app.staticPe) ImGui::BeginDisabled();
     if (ImGui::Button("Inject runtime", ImVec2(150, 0))) {
         std::string err;
         std::string loadedRuntime;
@@ -122,7 +125,62 @@ void draw_targets(App& app) {
             app.addlog("inject failed: " + err);
         }
     }
+    if (app.staticPe) ImGui::EndDisabled();
     if (!has) ImGui::EndDisabled();
+
+    // Static PE file mode (ADR-039): open an EXE/DLL/SYS from disk read-only.
+    ImGui::BeginDisabled(app.scanning.load() || app.ptrScanning.load() || app.aaRunning.load());
+    if (ImGui::Button("Open PE file...", ImVec2(-1, 0))) {
+        std::string chosen = pick_file(false, L"PE Binaries (*.exe;*.dll;*.sys)\0*.exe;*.dll;*.sys\0All\0*.*\0", L"exe");
+        if (!chosen.empty()) {
+            bool ownedCode = !app.aaActive.empty() || !app.patches.empty();
+            for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) ownedCode = true;
+            if (ownedCode || app.watch.pending() || app.target.debugger_status().pending()) {
+                app.addlog("PE open refused: disable active code patches and stop Find Writes first");
+                app.toast("disable active patches first");
+            } else {
+                auto img = std::make_shared<hx::PeImageInfo>();
+                std::string err;
+                if (!hx::load_pe_image(widen(chosen), *img, &err)) {
+                    app.addlog("PE open failed: " + err);
+                    app.toast("PE open failed - see Log");
+                } else if (!app.target.attach_custom(hx::make_pe_target_ops(img), hx::kPeStaticPid, err)) {
+                    app.addlog("PE attach failed: " + err);
+                    app.toast("PE attach failed - see Log");
+                } else {
+                    app.staticPe = img;
+                    app.attachedName = w2u(img->name) + " [PE]";
+                    app.modules = app.target.modules();
+                    app.regions = app.target.regions();
+                    app.xrefLoaded = false;
+                    app.xrefAutoLoad = true;
+                    hx::reset_code_cheat_state(app.cheats);
+                    app.aaActive.clear();
+                    app.patches.clear();
+                    cancel_scalar_edit(app);
+                    cancel_struct_edit(app);
+                    const uintptr_t ep = img->imageBase + img->entryPointRva;
+                    snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX", (unsigned long long)ep);
+                    snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)img->imageBase);
+                    std::string msg = "opened static PE (read-only): " + w2u(img->name) +
+                                      (img->is64 ? " [PE32+]" : " [PE32]") +
+                                      ", base=0x" + std::string(app.hexAddr) +
+                                      ", sections=" + std::to_string(img->sections.size());
+                    if (img->isClr) msg += " [.NET/CLR raw byte image]";
+                    if (img->hasAuthenticode) msg += " [Authenticode signed]";
+                    app.addlog(msg);
+                    app.toast("opened " + w2u(img->name) + " (static PE, read-only)");
+                }
+            }
+        }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Open a PE32/PE32+ binary (.exe/.dll/.sys) from disk as a read-only virtual image (ADR-039).");
+    if (app.staticPe) {
+        ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1.0f), "STATIC PE (read-only)%s",
+                           app.staticPe->isClr ? " [.NET raw]" : "");
+    }
     ImGui::EndChild();
 }
 

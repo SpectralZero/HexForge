@@ -1083,3 +1083,36 @@ valid unwind, mapping identity, exact byte state, and session identity.
 - **Consequences:** Real-world `.CT` pointer tables import directly as
   restart-tolerant `kind = 3` cheats with zero new runtime code or weakened
   invariants. Covered by `tests/test_ct_import.cpp`.
+
+
+---
+
+<a id="adr-039"></a>
+## ADR-039 — Read-only static PE file Target mode
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Context:** HexForge previously required a running process (`OpenProcess`)
+  to use the Scanner, Disasm, Hex, Struct, Modules, or Memory Map tabs, which
+  blocked static binary analysis of executables and DLLs on disk.
+- **Decision:** Add `tool/pe_target.hpp` / `tool/pe_target.cpp` providing
+  `load_pe_image()` and `make_pe_target_ops()` (attached via
+  `Target::attach_custom` with sentinel PID `kPeStaticPid = 0xFFFFFFFEu`).
+  A PE32 / PE32+ file (capped at 512 MiB on disk, 1 GiB `SizeOfImage`) is
+  parsed and mapped into a contiguous virtual image at `OptionalHeader.ImageBase`
+  with BSS sections zero-filled and section protections synthesized for
+  `query_memory`. All mutation callbacks (`write_memory`, `protect_memory`,
+  `alloc_memory`, `free_memory`, `flush_cache`) fail closed with
+  `ERROR_ACCESS_DENIED`, and thread/debugger callbacks (`enumerate_threads`,
+  `debugger`) are `nullptr`.
+  - **.NET / managed binaries:** A PE containing a non-empty CLR header
+    (`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR`) opens cleanly as a read-only raw
+    byte image (Scanner, Hex, and Disasm operate on the raw bytes) and is
+    flagged `isClr = true` in the log/UI; managed IL and .NET metadata tables
+    are not semantically analyzed.
+- **Consequences:** Existing read-only surfaces (Scanner, AOB, Disasm, Hex,
+  Modules/Exports, Memory Map, Struct, Xrefs, Call Graph) work unmodified on
+  static PE files, while live-only actions (`Inject runtime`, `Find Writes`,
+  `Auto Asm Enable`, `write_data`, `write_code`) refuse fail-closed. Switching
+  back to a live process via `Attach` restores `TargetOps::win32()`. Covered
+  by `tests/test_pe_target.cpp`.

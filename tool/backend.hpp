@@ -230,8 +230,11 @@ public:
     Target& operator=(const Target&) = delete;
 
     bool attach(uint32_t pid, std::string& err);
+    // Attach using an explicit TargetOps table (e.g. static PE file mode, ADR-039).
+    bool attach_custom(TargetOps ops, uint32_t pid, std::string& err);
     bool detach(std::string* error = nullptr);
     bool attached() const;
+    bool is_static_pe() const noexcept;
     TargetLife liveness(std::string* error = nullptr) const;
     TargetSessionPin pin_session() const;
     bool alive() const;
@@ -440,7 +443,7 @@ private:
     static bool read_unlocked(const detail::TargetState& state, uintptr_t addr, void* out, size_t n);
     void clear_scan_unlocked();
 
-    const std::shared_ptr<const TargetOps> ops_;
+    std::shared_ptr<const TargetOps> ops_;
     // Lock order: session -> state.write -> executable ownership gate -> results.
     // Leases pin a session without holding locks during scans or worker joins;
     // transitions refuse pins and retained executable ownership.

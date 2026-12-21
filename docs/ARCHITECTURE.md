@@ -256,6 +256,8 @@ HexForge/
     mod_packager.hpp
     patch_admission.cpp
     patch_admission.hpp
+    pe_target.cpp
+    pe_target.hpp
     pointer_index.cpp
     pointer_index.hpp
     recipe.cpp
@@ -361,6 +363,7 @@ HexForge/
     test_overlay_model.cpp
     test_patch_admission.cpp
     test_patch_admission.hpp
+    test_pe_target.cpp
     test_pointer_index.cpp
     test_pointer_index.hpp
     test_profiler.c

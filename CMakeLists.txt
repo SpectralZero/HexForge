@@ -330,6 +330,7 @@ add_executable(hexforge_tool WIN32
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
+    tool/pe_target.cpp
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
@@ -407,6 +408,7 @@ add_executable(hexforge_trainer WIN32
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
+    tool/pe_target.cpp
     tool/embedded_runtime.cpp
     tool/ipc.cpp
     src/mem/umf_asm.c
@@ -459,6 +461,7 @@ add_executable(hexforge_data_test
     tests/test_snapshot.cpp
     tests/test_cheat_health.cpp
     tests/test_cluster.cpp
+    tests/test_pe_target.cpp
     tests/test_embedded_runtime.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
@@ -476,6 +479,7 @@ add_executable(hexforge_data_test
     tool/snapshot.cpp
     tool/cheat_health.cpp
     tool/cluster.cpp
+    tool/pe_target.cpp
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp

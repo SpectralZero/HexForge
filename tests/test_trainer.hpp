@@ -51,3 +51,6 @@ void test_cheat_health(const std::function<void(bool, const std::string&)>& chec
 
 // v2.0.0: entity clustering from a seed (tests/test_cluster.cpp).
 void test_cluster(const std::function<void(bool, const std::string&)>& check);
+
+// v2.3.0: read-only static PE file Target mode (tests/test_pe_target.cpp).
+void test_pe_target(const std::wstring& exeDir, const std::function<void(bool, const std::string&)>& check);

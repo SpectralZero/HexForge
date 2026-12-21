@@ -768,6 +768,14 @@ void draw_trainer_tab(App& app) {
     }
     if (ImGui::BeginPopupModal("CT Import Summary", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextWrapped("%s", app.ctSummaryText.c_str());
+        if (!app.ctLastImport.notes.empty()) {
+            ImGui::Separator();
+            ImGui::TextDisabled("Skipped / notes (%zu):", app.ctLastImport.notes.size());
+            ImGui::BeginChild("##ctnotes", ImVec2(480, 140), true);
+            for (const auto& note : app.ctLastImport.notes)
+                ImGui::BulletText("%s", note.c_str());
+            ImGui::EndChild();
+        }
         ImGui::Separator();
         if (ImGui::Button("OK", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();

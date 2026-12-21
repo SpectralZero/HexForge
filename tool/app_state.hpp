@@ -15,6 +15,7 @@
 #include "ct_tree.hpp"
 #include "theme.hpp"
 #include "snapshot.hpp"
+#include "pe_target.hpp"
 #include "cheat_health.hpp"
 #include "code_editor.hpp"
 #include "cluster.hpp"
@@ -42,6 +43,7 @@ struct StructField {
 // ── application state ────────────────────────────────────────────────────────
 struct App {
     hx::Target target;
+    std::shared_ptr<hx::PeImageInfo> staticPe; // non-null when attached to a static PE file (ADR-039)
     std::vector<hx::ProcEntry> procs;
     char procFilter[128] = "";
     uint32_t selectedPid = 0;

@@ -1424,6 +1424,26 @@ Target::~Target() {
     catch (...) {} // state_'s non-allocating deleter retains any remaining owner.
 }
 
+bool Target::attach_custom(TargetOps ops, uint32_t pid, std::string& err) {
+    if (!ops.open_process || !ops.close_handle || !ops.wait_process || !ops.last_error ||
+        !ops.system_info || !ops.native_system_info || !ops.query_memory || !ops.protect_memory || !ops.read_memory ||
+        !ops.write_memory || !ops.flush_cache || !ops.alloc_memory || !ops.free_memory ||
+        !ops.is_wow64 || !ops.enumerate_modules) {
+        err = "TargetOps must supply every required operation";
+        return false;
+    }
+    if (!detach(&err)) return false;
+    {
+        std::unique_lock<std::shared_mutex> session(session_mtx_);
+        ops_ = std::make_shared<const TargetOps>(std::move(ops));
+    }
+    return attach(pid, err);
+}
+
+bool Target::is_static_pe() const noexcept {
+    return attached() && pid() == 0xFFFFFFFEu;
+}
+
 bool Target::attach(uint32_t pid, std::string& err) {
     if (!retry_debugger_cleanup(&err)) return false;
     std::shared_ptr<TargetState> retired;
