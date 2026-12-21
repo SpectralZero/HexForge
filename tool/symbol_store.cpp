@@ -259,7 +259,19 @@ bool SymbolStore::load_module_auto(const std::wstring& modulePath, uintptr_t bas
         }
     }
 
-    if (error && error->empty()) *error = "no local .pdb found next to module or in CodeView header";
+    if (error && error->empty()) {
+        wchar_t envPath[1024] = {};
+        DWORD n = GetEnvironmentVariableW(L"_NT_SYMBOL_PATH", envPath, 1024);
+        if (n > 0 && n < 1024) {
+            std::wstring env(envPath, n);
+            if ((env.find(L"http://") != std::wstring::npos || env.find(L"https://") != std::wstring::npos) &&
+                GetModuleHandleW(L"symsrv.dll") == nullptr) {
+                *error = "symbol server path set in _NT_SYMBOL_PATH, but symsrv.dll is absent - local PDB only";
+                return false;
+            }
+        }
+        *error = "no local .pdb found next to module or in CodeView header";
+    }
     return false;
 }
 

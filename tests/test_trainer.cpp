@@ -459,6 +459,7 @@ int main() {
             test_cluster(check);
             test_pe_target(directory.substr(0, slash + 1), check);
             test_symbols(directory.substr(0, slash + 1), check);
+            test_call_graph(directory.substr(0, slash + 1), check);
             test_embedded_runtime(check);
             test_overlay_model(check);
             test_backend(check);

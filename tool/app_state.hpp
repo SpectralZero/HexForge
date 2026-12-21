@@ -17,6 +17,7 @@
 #include "snapshot.hpp"
 #include "pe_target.hpp"
 #include "symbol_store.hpp"
+#include "call_graph.hpp"
 #include "cheat_health.hpp"
 #include "code_editor.hpp"
 #include "cluster.hpp"
@@ -148,6 +149,14 @@ struct App {
     uintptr_t disasmCallersFor = 0;
     std::vector<uintptr_t> disasmCallers;
     bool disasmCallersOpen = false;
+    // .pdata functions & 2-hop call tree (ADR-041)
+    uintptr_t disasmFuncsModBase = 0;
+    std::vector<hx::FunctionEntry> disasmFuncs;
+    bool disasmFuncsOpen = false;
+    char disasmFuncsFilter[96] = "";
+    hx::CallTreeNode disasmCallTree;
+    std::vector<hx::CallEdge> disasmTreeCallers;
+    bool disasmCallTreeOpen = false;
     uintptr_t disasmLast = 0;                            // last address disassembled
 
     // code patches (for revert)

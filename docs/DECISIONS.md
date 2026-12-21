@@ -1147,3 +1147,33 @@ valid unwind, mapping identity, exact byte state, and session identity.
 - **Consequences:** Local PDBs load non-blocking and resolve symbols across
   live targets and Static PE images with zero target mutation. Covered by
   `tests/test_symbols.cpp`.
+
+
+---
+
+<a id="adr-041"></a>
+## ADR-041 — `.pdata` function boundaries and static call tree
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Context:** Flat linear disassembly and raw `E8`/`E9` byte scans suffer from
+  false positives (immediate operands containing `0xE8`/`0xE9`) and lack
+  function-level navigation (function start, callees, and multi-hop call trees).
+- **Decision:** Add `tool/call_graph.hpp` / `tool/call_graph.cpp` (read-only,
+  working on both live targets and Static PE mode):
+  1. `enumerate_pdata_functions()` parses the x64 PE `IMAGE_DIRECTORY_ENTRY_EXCEPTION`
+     (`.pdata` `RUNTIME_FUNCTION` table, capped at 262,144 entries), validates
+     bounds, sorts, and deduplicates `BeginAddress..EndAddress` ranges.
+  2. `find_callees()` and `find_callers()` walk function bodies with **Zydis
+     instruction-boundary decoding** (`ZydisDecoderDecodeFull`) so `0xE8`/`0xE9`
+     bytes inside immediate operands never produce false positives, and require
+     resolved targets to land on a known `.pdata` `BeginAddress`.
+  3. `build_call_tree()` constructs a bounded (default 2-hop, max 4) call tree
+     with an explicit `activePath` visited set so mutual recursion (`A -> B -> A`)
+     and self-recursion (`C -> C`) terminate cleanly with `recursive = true`.
+  - **Known limitation:** Static rel32 analysis discovers direct `E8 CALL` and
+    `E9` tail-call edges only; indirect calls (`call rax`, `call [rbx+0x10]`,
+    `FF 15` IAT thunks) are not resolved statically.
+- **Consequences:** Disasm gains a filterable `Functions (.pdata)` browser,
+  `Go to function start`, and a clickable 2-hop `Call Tree` modal (paired with
+  ADR-040 PDB symbols when loaded). Covered by `tests/test_call_graph.cpp`.

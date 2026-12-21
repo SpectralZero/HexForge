@@ -224,6 +224,8 @@ HexForge/
     backend.cpp
     backend.hpp
     brand.hpp
+    call_graph.cpp
+    call_graph.hpp
     cheat_health.cpp
     cheat_health.hpp
     cluster.cpp
@@ -325,6 +327,7 @@ HexForge/
     test_asm.c
     test_backend.cpp
     test_backend.hpp
+    test_call_graph.cpp
     test_cheat_health.cpp
     test_cluster.cpp
     test_completing_debugger.hpp

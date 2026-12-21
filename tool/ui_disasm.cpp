@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,6 +99,26 @@ void draw_disasm_tab(App& app) {
         }
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Export saved module+RVA labels/notes in standard .map format.");
+    ImGui::SameLine();
+    if (ImGui::Button("Functions (.pdata)")) {
+        const hx::ModuleEntry* m = nullptr;
+        uint32_t rvaTmp = 0;
+        if (app.disasmLast) m = module_of(app, app.disasmLast, rvaTmp);
+        if (!m && !app.modules.empty()) m = &app.modules[0];
+        if (m) {
+            if (app.disasmFuncsModBase != m->base || app.disasmFuncs.empty()) {
+                std::string ferr;
+                if (hx::enumerate_pdata_functions(app.target, m->base, m->size, app.disasmFuncs, &ferr)) {
+                    app.disasmFuncsModBase = m->base;
+                } else {
+                    app.addlog("functions (.pdata): " + ferr);
+                    app.toast(ferr);
+                }
+            }
+            if (!app.disasmFuncs.empty()) app.disasmFuncsOpen = true;
+        }
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Browse x64 .pdata RUNTIME_FUNCTION boundaries for the current module (ADR-041).");
     if (!attached) ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("click a jump/call target to follow; right-click to NOP / copy");
@@ -352,6 +373,35 @@ void draw_disasm_tab(App& app) {
                 app.disasmCallersOpen = true;
             }
             if (ImGui::MenuItem("Show in Hex")) { snprintf(app.hexAddr, sizeof(app.hexAddr), "%llX", (unsigned long long)ia); app.pendingTab = "Hex"; }
+            if (ImGui::MenuItem("Go to function start (.pdata)")) {
+                uint32_t rvaTmp = 0;
+                if (const hx::ModuleEntry* m = module_of(app, ia, rvaTmp)) {
+                    if (app.disasmFuncsModBase != m->base || app.disasmFuncs.empty()) {
+                        std::string ferr;
+                        if (hx::enumerate_pdata_functions(app.target, m->base, m->size, app.disasmFuncs, &ferr))
+                            app.disasmFuncsModBase = m->base;
+                    }
+                    if (const auto* fn = hx::find_containing_function(app.disasmFuncs, ia))
+                        follow = fn->begin;
+                    else
+                        app.toast("address is not inside a .pdata function");
+                }
+            }
+            if (ImGui::MenuItem("Show callees & call tree (2-hop)")) {
+                uint32_t rvaTmp = 0;
+                if (const hx::ModuleEntry* m = module_of(app, ia, rvaTmp)) {
+                    if (app.disasmFuncsModBase != m->base || app.disasmFuncs.empty()) {
+                        std::string ferr;
+                        if (hx::enumerate_pdata_functions(app.target, m->base, m->size, app.disasmFuncs, &ferr))
+                            app.disasmFuncsModBase = m->base;
+                    }
+                    const auto* fn = hx::find_containing_function(app.disasmFuncs, ia);
+                    const uintptr_t rootAddr = fn ? fn->begin : ia;
+                    app.disasmCallTree = hx::build_call_tree(app.target, app.disasmFuncs, rootAddr, 2);
+                    app.disasmTreeCallers = hx::find_callers(app.target, app.disasmFuncs, rootAddr);
+                    app.disasmCallTreeOpen = true;
+                }
+            }
             if (ImGui::MenuItem("Watch who writes here")) {
                 snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)ia);
                 app.pendingTab = "Find Writes";
@@ -410,6 +460,105 @@ void draw_disasm_tab(App& app) {
         if (app.disasmCallers.empty()) ImGui::TextDisabled("(no direct rel32 callers found in containing module)");
         ImGui::EndChild();
         if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // ── .pdata Functions Browser Modal (ADR-041) ──
+    if (app.disasmFuncsOpen) {
+        ImGui::OpenPopup("Module Functions (.pdata)");
+        app.disasmFuncsOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Module Functions (.pdata)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("x64 .pdata functions: %zu", app.disasmFuncs.size());
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputTextWithHint("##fnf", "filter hex address or symbol...", app.disasmFuncsFilter,
+                                 sizeof(app.disasmFuncsFilter));
+        std::string fLow = lower(app.disasmFuncsFilter);
+        ImGui::BeginChild("##fnlist", ImVec2(560, 320), true);
+        int shown = 0;
+        for (size_t fi = 0; fi < app.disasmFuncs.size() && shown < 2000; ++fi) {
+            const auto& fn = app.disasmFuncs[fi];
+            const std::string sym = app.symbols.has_loaded() ? app.symbols.format(fn.begin) : std::string();
+            char row[256];
+            snprintf(row, sizeof(row), "%016llX  [%5u B]  %s",
+                     (unsigned long long)fn.begin, (unsigned)(fn.end - fn.begin),
+                     sym.empty() ? addr_to_module(app, fn.begin).c_str() : sym.c_str());
+            if (!fLow.empty() && lower(row).find(fLow) == std::string::npos) continue;
+            ++shown;
+            if (ImGui::Selectable(row)) {
+                follow = fn.begin;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndChild();
+        if (ImGui::Button("Close", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // ── 2-Hop Static Call Tree Modal (ADR-041) ──
+    if (app.disasmCallTreeOpen) {
+        ImGui::OpenPopup("Static Call Tree (2-hop)");
+        app.disasmCallTreeOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Static Call Tree (2-hop)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        auto fmt_fn = [&](uintptr_t addr) -> std::string {
+            std::string sym = app.symbols.has_loaded() ? app.symbols.format(addr) : std::string();
+            char b[160];
+            snprintf(b, sizeof(b), "%016llX  %s", (unsigned long long)addr,
+                     sym.empty() ? addr_to_module(app, addr).c_str() : sym.c_str());
+            return b;
+        };
+        ImGui::Text("Root: %s", fmt_fn(app.disasmCallTree.funcBegin).c_str());
+        ImGui::TextDisabled("Direct rel32 CALL/tail-JMP only (indirect calls are not resolved statically).");
+        ImGui::Separator();
+        ImGui::Text("Callers (%zu):", app.disasmTreeCallers.size());
+        ImGui::BeginChild("##cgcallers", ImVec2(540, 120), true);
+        for (size_t ci = 0; ci < app.disasmTreeCallers.size(); ++ci) {
+            std::string lbl = fmt_fn(app.disasmTreeCallers[ci].callerBegin) +
+                              (app.disasmTreeCallers[ci].isTailCall ? "  [tail-jmp]" : "");
+            ImGui::PushID((int)ci);
+            if (ImGui::Selectable(lbl.c_str())) {
+                follow = app.disasmTreeCallers[ci].callSite;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+        }
+        if (app.disasmTreeCallers.empty()) ImGui::TextDisabled("(no direct rel32 callers found)");
+        ImGui::EndChild();
+
+        ImGui::Text("Callees (2-hop tree):");
+        ImGui::BeginChild("##cgcallees", ImVec2(540, 200), true);
+        int nodeId = 0;
+        std::function<void(const hx::CallTreeNode&)> drawNode = [&](const hx::CallTreeNode& n) {
+            ImGui::PushID(++nodeId);
+            std::string lbl = fmt_fn(n.funcBegin) + (n.recursive ? "  [recursive]" : "");
+            if (n.children.empty()) {
+                ImGui::Bullet();
+                ImGui::SameLine();
+                if (ImGui::Selectable(lbl.c_str())) {
+                    follow = n.funcBegin;
+                    ImGui::CloseCurrentPopup();
+                }
+            } else {
+                ImGuiTreeNodeFlags fl = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow;
+                bool open = ImGui::TreeNodeEx(lbl.c_str(), fl);
+                if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+                    follow = n.funcBegin;
+                    ImGui::CloseCurrentPopup();
+                }
+                if (open) {
+                    for (const auto& ch : n.children) drawNode(ch);
+                    ImGui::TreePop();
+                }
+            }
+            ImGui::PopID();
+        };
+        if (app.disasmCallTree.children.empty())
+            ImGui::TextDisabled("(no direct rel32 callees found)");
+        else
+            for (const auto& ch : app.disasmCallTree.children) drawNode(ch);
+        ImGui::EndChild();
+        if (ImGui::Button("Close", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 
