@@ -60,3 +60,6 @@ void test_symbols(const std::wstring& exeDir, const std::function<void(bool, con
 
 // v2.3.0: .pdata function boundaries & static call tree (tests/test_call_graph.cpp).
 void test_call_graph(const std::wstring& exeDir, const std::function<void(bool, const std::string&)>& check);
+
+// v2.3.0: Trace Diff, Struct Diff, and Lua Hook Codegen (tests/test_re_workflows.cpp).
+void test_re_workflows(const std::function<void(bool, const std::string&)>& check);

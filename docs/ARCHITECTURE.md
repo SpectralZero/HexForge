@@ -262,6 +262,8 @@ HexForge/
     pe_target.hpp
     pointer_index.cpp
     pointer_index.hpp
+    re_workflows.cpp
+    re_workflows.hpp
     recipe.cpp
     recipe.hpp
     signature.cpp
@@ -373,6 +375,7 @@ HexForge/
     test_pointer_index.hpp
     test_profiler.c
     test_proxy.c
+    test_re_workflows.cpp
     test_scan.c
     test_script_native.hpp
     test_signature.cpp

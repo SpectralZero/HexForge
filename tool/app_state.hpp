@@ -18,6 +18,7 @@
 #include "pe_target.hpp"
 #include "symbol_store.hpp"
 #include "call_graph.hpp"
+#include "re_workflows.hpp"
 #include "cheat_health.hpp"
 #include "code_editor.hpp"
 #include "cluster.hpp"
@@ -157,6 +158,13 @@ struct App {
     hx::CallTreeNode disasmCallTree;
     std::vector<hx::CallEdge> disasmTreeCallers;
     bool disasmCallTreeOpen = false;
+    // C1: Trace Diff (ADR-044)
+    std::string traceBaselineJson;
+    std::vector<hx::TraceDiffRow> traceDiffRows;
+    // C2: Live Struct Diff & Instance Compare (ADR-045)
+    std::vector<uint8_t> structBaselineBuf;
+    bool structChangedOnly = false;
+    char structCompareAddr[32] = "";
     uintptr_t disasmLast = 0;                            // last address disassembled
 
     // code patches (for revert)

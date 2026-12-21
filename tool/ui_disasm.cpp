@@ -418,6 +418,35 @@ void draw_disasm_tab(App& app) {
                 snprintf(app.watchAddr, sizeof(app.watchAddr), "%llX", (unsigned long long)ia);
                 app.pendingTab = "Find Writes";
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Generate Lua observation hook")) {
+                std::string aob;
+                uint8_t b[16] = {};
+                int alen = ilen >= 5 ? (std::min)(ilen, 12) : 8;
+                if (app.target.read(ia, b, (size_t)alen)) {
+                    for (int k = 0; k < alen; ++k) { char hb[4]; snprintf(hb, sizeof(hb), "%02X ", b[k]); aob += hb; }
+                    while (!aob.empty() && aob.back() == ' ') aob.pop_back();
+                }
+                std::string script = hx::generate_lua_hook_script(addr_to_module(app, ia), ia,
+                                                                  addr_to_module(app, ia), aob, false, 0);
+                snprintf(app.luaCode, sizeof(app.luaCode), "%s", script.c_str());
+                app.pendingTab = "Runtime";
+                app.toast("Lua observation hook generated in Runtime tab");
+            }
+            if (ImGui::MenuItem("Generate Lua {mutate=true} hook")) {
+                std::string aob;
+                uint8_t b[16] = {};
+                int alen = ilen >= 5 ? (std::min)(ilen, 12) : 8;
+                if (app.target.read(ia, b, (size_t)alen)) {
+                    for (int k = 0; k < alen; ++k) { char hb[4]; snprintf(hb, sizeof(hb), "%02X ", b[k]); aob += hb; }
+                    while (!aob.empty() && aob.back() == ' ') aob.pop_back();
+                }
+                std::string script = hx::generate_lua_hook_script(addr_to_module(app, ia), ia,
+                                                                  addr_to_module(app, ia), aob, true, 0);
+                snprintf(app.luaCode, sizeof(app.luaCode), "%s", script.c_str());
+                app.pendingTab = "Runtime";
+                app.toast("Lua mutate hook generated in Runtime tab");
+            }
             ImGui::EndPopup();
         }
         // Inline PDB symbol (ADR-040) when loaded for this module.

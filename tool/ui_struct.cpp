@@ -696,7 +696,47 @@ void draw_struct_tab(App& app) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Find all same-type objects in writable memory from this object as the seed.");
     ImGui::SameLine();
-    if (ImGui::Button("Clear")) clear_struct_layout(app);
+    if (ImGui::Button("Clear")) { clear_struct_layout(app); app.structBaselineBuf.clear(); }
+
+    // C2: Live Struct Diff & Side-by-Side Instance Compare (ADR-045)
+    if (attached && base && !app.structFields.empty()) {
+        if (ImGui::SmallButton("Capture Baseline")) {
+            size_t maxEnd = 0;
+            for (const auto& f : app.structFields) {
+                if (valid_field_type(f.type) && f.offset >= 0) {
+                    size_t e = (size_t)f.offset + (size_t)kFieldTypes[f.type].size;
+                    if (e > maxEnd) maxEnd = e;
+                }
+            }
+            if (maxEnd > 65536) maxEnd = 65536;
+            app.structBaselineBuf.assign(maxEnd, 0);
+            if (maxEnd > 0) app.target.read(base, app.structBaselineBuf.data(), maxEnd);
+            app.toast("struct baseline captured (" + std::to_string(maxEnd) + " B)");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Capture current struct bytes; act in target to highlight changed fields (ADR-045).");
+        if (!app.structBaselineBuf.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear Baseline")) {
+                app.structBaselineBuf.clear();
+                app.structChangedOnly = false;
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Changed only", &app.structChangedOnly);
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(160);
+        ImGui::InputTextWithHint("##cmpB", "Compare B (hex addr)", app.structCompareAddr, sizeof(app.structCompareAddr),
+                                 ImGuiInputTextFlags_CharsHexadecimal);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Enter a second object's base address (e.g. from Cluster) to compare side-by-side.");
+    }
+
+    uintptr_t baseB = 0;
+    if (app.structCompareAddr[0]) {
+        uint64_t pb = 0;
+        if (parse_hex_uint(app.structCompareAddr, pb) && pb <= UINTPTR_MAX) baseB = (uintptr_t)pb;
+    }
 
     if (!app.structClass.empty()) {
         ImGui::TextColored(accent_color(app.accent), "RTTI class %s", app.structClass.c_str());
@@ -729,7 +769,34 @@ void draw_struct_tab(App& app) {
             auto& fl = app.structFields[i];
             uintptr_t addr = 0;
             bool spanOk = struct_field_span(base, fl.offset, fl.type, addr);
+            bool baselineChanged = false;
+            bool instanceBDiffers = false;
+            std::string valBText;
+            if (spanOk && valid_field_type(fl.type)) {
+                const size_t fsz = (size_t)kFieldTypes[fl.type].size;
+                uint8_t curBytes[16] = {};
+                const size_t readN = fsz <= sizeof(curBytes) ? fsz : sizeof(curBytes);
+                bool curOk = app.target.read(addr, curBytes, readN);
+                if (curOk && !app.structBaselineBuf.empty() && fl.offset >= 0 &&
+                    (size_t)fl.offset + readN <= app.structBaselineBuf.size()) {
+                    baselineChanged = hx::struct_bytes_differ(curBytes, app.structBaselineBuf.data() + fl.offset, readN);
+                }
+                if (baseB) {
+                    uintptr_t addrB = 0;
+                    if (struct_field_span(baseB, fl.offset, fl.type, addrB)) {
+                        uint8_t bBytes[16] = {};
+                        if (app.target.read(addrB, bBytes, readN) && curOk)
+                            instanceBDiffers = hx::struct_bytes_differ(curBytes, bBytes, readN);
+                        valBText = struct_field_text(app, baseB, fl.offset, fl.type);
+                    }
+                }
+            }
+            if (app.structChangedOnly && !app.structBaselineBuf.empty() && !baselineChanged) continue;
             ImGui::TableNextRow();
+            if (baselineChanged)
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(255, 180, 60, 42));
+            else if (instanceBDiffers)
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(56, 189, 248, 38));
             ImGui::PushID((int)(9000 + i));
 
             ImGui::TableSetColumnIndex(0);
@@ -767,6 +834,11 @@ void draw_struct_tab(App& app) {
 
             ImGui::TableSetColumnIndex(3);
             std::string liveVal = spanOk ? struct_field_text(app, base, fl.offset, fl.type) : "invalid type/offset/span";
+            if (baseB && !valBText.empty()) {
+                liveVal += "  |  B: " + valBText;
+                if (instanceBDiffers) liveVal += " *";
+            }
+            if (baselineChanged) liveVal += "  [CHANGED]";
             if (!spanOk) {
                 ImGui::TextDisabled("%s", liveVal.c_str());
             } else if (app.structEdit == (int)i) {

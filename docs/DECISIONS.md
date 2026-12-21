@@ -1209,3 +1209,62 @@ valid unwind, mapping identity, exact byte state, and session identity.
 - **Consequences:** Static PE editing is 100% non-destructive, reversible, and
   produces valid checksummed copies. Section resizing and import-table
   rebuilding remain out of scope (roadmap). Covered by `tests/test_pe_target.cpp`.
+
+
+---
+
+<a id="adr-044"></a>
+## ADR-044 — Differential function call tracer (Trace Diff)
+
+- **Date:** 2026-12-21
+- **Status:** Accepted (extends ADR-034)
+- **Context:** Tracing a shared function often captures background calls from
+  unrelated entities, burying the specific register values triggered by the
+  analyst's action.
+- **Decision:** Add pure read-only Studio-side histogram diffing
+  (`hx::diff_trace_json()` in `tool/re_workflows.hpp` / `tool/re_workflows.cpp`)
+  over two `traceJson` captures (Baseline A vs Action B). Values exclusive to B
+  or spiked `>= 1.5x` sort to the top in `tool/ui_trace.cpp`, with one-click
+  `Struct[val]`, `Cluster[val]`, and `Copy Lua filter` actions. Zero runtime
+  changes; no new hooks.
+- **Consequences:** Isolates action-specific `rcx`/`rdx`/`r8`/`r9`/`ret` values
+  in seconds without weakening any runtime invariant. Covered by
+  `tests/test_re_workflows.cpp`.
+
+---
+
+<a id="adr-045"></a>
+## ADR-045 — Live Struct Diff and side-by-side Instance Compare
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Context:** Identifying which fields in a 64+ field unknown struct respond
+  to an action or distinguish two peer instances (e.g., player vs NPC) required
+  manual eyeballing across flickering values.
+- **Decision:** Add read-only **Baseline Diff** (`Capture Baseline`,
+  `Clear Baseline`, `Changed only` filter) and **Instance B Compare**
+  (`Compare B: <hex>`) directly in `tool/ui_struct.cpp`, backed by
+  `hx::struct_bytes_differ()` in `tool/re_workflows.cpp`. Differing fields
+  highlight in amber/cyan with side-by-side live values.
+- **Consequences:** 100% read-only; turns unknown-offset discovery into a
+  two-click workflow. Covered by `tests/test_re_workflows.cpp`.
+
+---
+
+<a id="adr-046"></a>
+## ADR-046 — Live-evidence Lua hook codegen bridge
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Context:** Moving from a Find Writes hit or Disasm instruction to a
+  working Lua observation or `{mutate=true}` hook required repetitive manual
+  copying of module+offset, AOB bytes, RCX instance filters, and `umf.unhook`
+  teardown.
+- **Decision:** Add `hx::generate_lua_hook_script()` (`tool/re_workflows.cpp`)
+  wired into Disasm right-click (`Generate Lua observation hook` / `Generate
+  Lua {mutate=true} hook`) and Find Writes hit context menu (`Generate Lua hook
+  (this hit)`). Emits editable Lua 5.4 source directly into the Runtime Lua IDE;
+  never auto-executes or bypasses sandbox/admission gates.
+- **Consequences:** Eliminates glue friction between discovery and scripting
+  while keeping execution 100% user-initiated. Covered by
+  `tests/test_re_workflows.cpp`.

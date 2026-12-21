@@ -1179,6 +1179,20 @@ static void drawFindWrites(App& app) {
                 app.watchSelected = (int)i;
                 if (ImGui::MenuItem("Copy RIP")) copy_hex64("RIP", hits[i].rip);
                 const std::string modOff = addr_to_module(app, hits[i].rip);
+                if (ImGui::MenuItem("Generate Lua hook (this hit)")) {
+                    std::string aob;
+                    uint8_t b[12] = {};
+                    if (app.target.read(hits[i].rip, b, 8)) {
+                        for (int k = 0; k < 8; ++k) { char hb[4]; snprintf(hb, sizeof(hb), "%02X ", b[k]); aob += hb; }
+                        while (!aob.empty() && aob.back() == ' ') aob.pop_back();
+                    }
+                    std::string script = hx::generate_lua_hook_script(
+                        modOff.empty() ? "find_writes_hit" : modOff,
+                        hits[i].rip, modOff, aob, false, hits[i].context.Rcx);
+                    snprintf(app.luaCode, sizeof(app.luaCode), "%s", script.c_str());
+                    app.pendingTab = "Runtime";
+                    app.toast("Lua hook generated in Runtime tab (RCX-filtered)");
+                }
                 if (!modOff.empty() && ImGui::MenuItem("Copy Module+Offset")) {
                     ImGui::SetClipboardText(modOff.c_str());
                     app.toast("copied " + modOff);

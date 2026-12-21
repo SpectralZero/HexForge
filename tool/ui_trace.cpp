@@ -362,7 +362,80 @@ void draw_trace_tab(App& app) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Gap between consecutive call entries (not the duration of the traced function).");
 
+    // C1: Differential Call Tracer (ADR-044) — Baseline A vs Action B
+    if (ImGui::SmallButton("Save as Baseline A")) {
+        app.traceBaselineJson = j;
+        app.traceDiffRows.clear();
+        app.toast("trace saved as Baseline A");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Save this trace as Baseline A (idle/background), then record Action B and click Diff.");
+    ImGui::SameLine();
+    if (app.traceBaselineJson.empty()) ImGui::BeginDisabled();
+    if (ImGui::SmallButton("Diff vs Baseline A")) {
+        app.traceDiffRows = hx::diff_trace_json(app.traceBaselineJson, j);
+        app.toast("trace diff: " + std::to_string(app.traceDiffRows.size()) + " highlighted value(s)");
+    }
+    if (app.traceBaselineJson.empty()) ImGui::EndDisabled();
+    if (!app.traceBaselineJson.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear Baseline")) {
+            app.traceBaselineJson.clear();
+            app.traceDiffRows.clear();
+        }
+    }
+
     ImGui::BeginChild("traceanalysis", ImVec2(0, 0), true);
+    if (!app.traceDiffRows.empty()) {
+        ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1.0f),
+                           "Differential Trace (Action B vs Baseline A): %zu value(s)", app.traceDiffRows.size());
+        if (ImGui::BeginTable("trdiff", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable)) {
+            ImGui::TableSetupColumn("Reg", ImGuiTableColumnFlags_WidthFixed, 50);
+            ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 150);
+            ImGui::TableSetupColumn("A", ImGuiTableColumnFlags_WidthFixed, 55);
+            ImGui::TableSetupColumn("B", ImGuiTableColumnFlags_WidthFixed, 55);
+            ImGui::TableSetupColumn("Signal", ImGuiTableColumnFlags_WidthFixed, 95);
+            ImGui::TableSetupColumn("Actions");
+            ImGui::TableHeadersRow();
+            for (size_t di = 0; di < app.traceDiffRows.size() && di < 40; ++di) {
+                const auto& r = app.traceDiffRows[di];
+                ImGui::TableNextRow();
+                ImGui::PushID((int)(70000 + di));
+                ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(r.reg.c_str());
+                ImGui::TableSetColumnIndex(1); ImGui::Text("0x%llX", (unsigned long long)r.value);
+                ImGui::TableSetColumnIndex(2); ImGui::Text("%llu", (unsigned long long)r.countA);
+                ImGui::TableSetColumnIndex(3); ImGui::Text("%llu", (unsigned long long)r.countB);
+                ImGui::TableSetColumnIndex(4);
+                if (r.exclusiveB)
+                    ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1.0f), "ONLY IN B");
+                else
+                    ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "%.1fx spike", r.ratio);
+                ImGui::TableSetColumnIndex(5);
+                if (r.value >= 0x10000 && ImGui::SmallButton("Struct")) {
+                    snprintf(app.structAddr, sizeof(app.structAddr), "%llX", (unsigned long long)r.value);
+                    app.pendingTab = "Struct";
+                }
+                if (r.value >= 0x10000) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Cluster")) {
+                        cluster_start(app, (uintptr_t)r.value);
+                        app.pendingTab = "Cluster";
+                    }
+                    ImGui::SameLine();
+                }
+                if (ImGui::SmallButton("Copy Lua filter")) {
+                    char fb[128];
+                    snprintf(fb, sizeof(fb), "if %s == 0x%llX then\n  -- action B match\nend",
+                             r.reg.c_str(), (unsigned long long)r.value);
+                    ImGui::SetClipboardText(fb);
+                    app.toast("Lua filter copied");
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Separator();
+    }
     // Registers: for each register, read the "top":[{value,count}...] entries.
     for (int reg = 0; reg < 9; ++reg) {
         std::string key = std::string("\"") + reg_name(reg) + "\"";
