@@ -28,6 +28,18 @@ struct LoadedPdbInfo {
     std::wstring pdbPath;
 };
 
+struct ExternalSymbol {
+    uint32_t rva = 0;
+    std::string name;
+};
+
+struct LoadedExternalSymbols {
+    uintptr_t base = 0;
+    uint32_t size = 0;
+    std::wstring path;
+    std::vector<ExternalSymbol> symbols; // sorted by rva ascending
+};
+
 class SymbolStore {
 public:
     SymbolStore();
@@ -47,6 +59,18 @@ public:
     bool load_module_auto(const std::wstring& modulePath, uintptr_t baseAddr, uint32_t imageSize,
                           std::wstring* resolvedPdbOut = nullptr, std::string* error = nullptr);
 
+    // Import external symbols from MSVC .map, Ghidra/IDA JSON, or Il2CppDumper
+    // script.json (ADR-050). Read-only; populates SymbolStore for Disasm/Trace/Watch.
+    bool load_map_file(const std::wstring& mapPath, uintptr_t baseAddr, uint32_t imageSize,
+                       size_t* countOut = nullptr, std::string* error = nullptr);
+    bool load_json_symbols(const std::wstring& jsonPath, uintptr_t baseAddr, uint32_t imageSize,
+                           size_t* countOut = nullptr, std::string* error = nullptr);
+    bool load_external_symbols(const std::wstring& path, uintptr_t baseAddr, uint32_t imageSize,
+                               size_t* countOut = nullptr, std::string* error = nullptr);
+
+    // Copy imported external symbols for a module (e.g. to mirror into XrefIndex).
+    std::vector<ExternalSymbol> external_symbols_for(uintptr_t baseAddr) const;
+
     // Resolve a virtual address to its nearest symbol + displacement.
     // Thread-safe; caches results for fast UI rendering.
     bool resolve(uintptr_t addr, SymbolResult& out) const;
@@ -65,6 +89,7 @@ private:
     bool initialized_ = false;
     mutable std::mutex stateMtx_;
     std::vector<LoadedPdbInfo> loaded_;
+    std::vector<LoadedExternalSymbols> external_;
     mutable std::unordered_map<uintptr_t, SymbolResult> cache_;
 };
 

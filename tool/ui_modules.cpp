@@ -127,9 +127,52 @@ void draw_modules_tab(App& app) {
                 app.symLoading = false;
             });
         }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Import symbols (.map/.json)...")) {
+            std::string chosen = pick_file(false, L"Symbol Files (*.map;*.json)\0*.map;*.json\0All\0*.*\0", L"map");
+            if (!chosen.empty()) {
+                if (app.symThread.joinable()) app.symThread.join();
+                app.symLoading = true;
+                uintptr_t base = selMod->base;
+                uint32_t sz = (uint32_t)selMod->size;
+                std::wstring symW = widen(chosen);
+                std::wstring modW = selMod->name;
+                std::string mname = app.modSelName;
+                app.symThread = std::thread([&app, symW, base, sz, modW, mname]() {
+                    size_t count = 0;
+                    std::string err;
+                    bool ok = app.symbols.load_external_symbols(symW, base, sz, &count, &err);
+                    std::lock_guard<std::mutex> lk(app.symMtx);
+                    app.symStatus = ok ? ("imported " + std::to_string(count) + " external symbols for " + mname)
+                                       : ("symbol import failed for " + mname + ": " + err);
+                    if (ok) {
+                        app.symPendingXrefBase = base;
+                        app.symPendingXrefMod = modW;
+                    }
+                    app.symLoading = false;
+                });
+            }
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Import MSVC .map, Ghidra/IDA JSON, or Il2CppDumper script.json symbols into SymbolStore and XrefIndex (ADR-050).");
         if (symBusy) ImGui::EndDisabled();
         {
             std::lock_guard<std::mutex> lk(app.symMtx);
+            if (!app.symLoading.load() && app.symPendingXrefBase != 0 && !app.symPendingXrefMod.empty()) {
+                const uintptr_t xbase = app.symPendingXrefBase;
+                const std::wstring xmod = app.symPendingXrefMod;
+                app.symPendingXrefBase = 0;
+                app.symPendingXrefMod.clear();
+                auto extSyms = app.symbols.external_symbols_for(xbase);
+                size_t mirrored = 0;
+                for (const auto& s : extSyms) {
+                    if (mirrored >= 4096) break;
+                    if (!app.xrefs.find(xmod, s.rva, hx::XrefKind::Label)) {
+                        if (app.xrefs.set(xmod, s.rva, hx::XrefKind::Label, s.name) == hx::XrefRefusal::None)
+                            ++mirrored;
+                    }
+                }
+            }
             if (!app.symStatus.empty()) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", app.symStatus.c_str());

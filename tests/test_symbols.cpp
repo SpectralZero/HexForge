@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <fstream>
 #include <functional>
 #include <string>
 
@@ -68,5 +69,73 @@ void test_symbols(const std::wstring& exeDir, const std::function<void(bool, con
         }
     } else {
         check(true, "symbols: fixture PDB absent in this build config (validation tests still ran)");
+    }
+
+    // 3. External symbol import (ADR-050): MSVC .map, Ghidra JSON, and Il2CppDumper script.json.
+    {
+        wchar_t tempDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        const std::wstring baseTmp = std::wstring(tempDir) + L"hx-extsym-" + std::to_wstring(GetCurrentProcessId());
+        const uintptr_t modBase = 0x140000000ULL;
+        const uint32_t modSize = 0x100000;
+
+        // 3a. MSVC linker .map file
+        const std::wstring mapPath = baseTmp + L".map";
+        {
+            std::ofstream ofs(mapPath);
+            ofs << " Preferred load address is 0000000140000000\n\n";
+            ofs << "  Address         Publics by Value              Rva+Base               Lib:Object\n\n";
+            ofs << " 0001:00000100       Player_Update              0000000140001100 f   game.obj\n";
+            ofs << " 0001:00000240       Ammo_Decrement             0000000140001240 f   game.obj\n";
+        }
+        size_t mapCount = 0;
+        std::string mapErr;
+        hx::SymbolStore extStore;
+        check(extStore.load_external_symbols(mapPath, modBase, modSize, &mapCount, &mapErr) &&
+                  mapCount == 2 && extStore.has_loaded(),
+              "symbols(ADR-050): MSVC .map file imports symbols cleanly");
+        check(extStore.format(modBase + 0x1100) == "Player_Update" &&
+                  extStore.format(modBase + 0x1110) == "Player_Update+0x10" &&
+                  extStore.format(modBase + 0x1240) == "Ammo_Decrement",
+              "symbols(ADR-050): .map symbols resolve exact and +0xDisp addresses");
+        DeleteFileW(mapPath.c_str());
+
+        // 3b. Ghidra / generic JSON symbol export
+        const std::wstring ghidraJson = baseTmp + L"-ghidra.json";
+        {
+            std::ofstream ofs(ghidraJson);
+            ofs << "[{\"name\":\"DecryptPacket\",\"rva\":\"0x2400\"},{\"name\":\"VerifyLicense\",\"address\":\"0x140002800\"}]\n";
+        }
+        size_t gjCount = 0;
+        check(extStore.load_external_symbols(ghidraJson, modBase, modSize, &gjCount, &mapErr) &&
+                  gjCount == 2 &&
+                  extStore.format(modBase + 0x2400) == "DecryptPacket" &&
+                  extStore.format(modBase + 0x2408) == "DecryptPacket+0x8" &&
+                  extStore.format(modBase + 0x2800) == "VerifyLicense",
+              "symbols(ADR-050): Ghidra JSON symbol export resolves RVA and VA entries");
+        DeleteFileW(ghidraJson.c_str());
+
+        // 3c. Il2CppDumper script.json format
+        const std::wstring il2cppJson = baseTmp + L"-script.json";
+        {
+            std::ofstream ofs(il2cppJson);
+            ofs << "{\"ScriptMethod\":[{\"Address\":16384,\"Name\":\"Weapon$$Fire\",\"Signature\":\"void()\"}]}\n";
+        }
+        size_t ilCount = 0;
+        check(extStore.load_external_symbols(il2cppJson, modBase, modSize, &ilCount, &mapErr) &&
+                  ilCount == 1 && extStore.format(modBase + 0x4000) == "Weapon$$Fire",
+              "symbols(ADR-050): Il2CppDumper script.json resolves ScriptMethod RVA symbols");
+        DeleteFileW(il2cppJson.c_str());
+
+        // 3d. Malformed JSON refused cleanly
+        const std::wstring badJson = baseTmp + L"-bad.json";
+        {
+            std::ofstream ofs(badJson);
+            ofs << "not json at all";
+        }
+        std::string badErr;
+        check(!extStore.load_json_symbols(badJson, modBase, modSize, nullptr, &badErr) && !badErr.empty(),
+              "symbols(ADR-050): malformed JSON symbol file is refused fail-closed");
+        DeleteFileW(badJson.c_str());
     }
 }

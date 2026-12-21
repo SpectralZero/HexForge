@@ -52,6 +52,8 @@ struct App {
     std::mutex symMtx;
     std::string symStatus;
     std::thread symThread;
+    uintptr_t symPendingXrefBase = 0;
+    std::wstring symPendingXrefMod;
     std::vector<hx::ProcEntry> procs;
     char procFilter[128] = "";
     uint32_t selectedPid = 0;

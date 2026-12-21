@@ -5,7 +5,9 @@
 #include <dbghelp.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace hx {
@@ -403,7 +405,8 @@ bool SymbolStore::resolve(uintptr_t addr, SymbolResult& out) const {
     if (!addr) return false;
 
     std::lock_guard<std::mutex> lk(stateMtx_);
-    if (!initialized_ || loaded_.empty()) return false;
+    if (!initialized_ && external_.empty()) return false;
+    if (loaded_.empty() && external_.empty()) return false;
 
     auto it = cache_.find(addr);
     if (it != cache_.end()) {
@@ -411,7 +414,36 @@ bool SymbolStore::resolve(uintptr_t addr, SymbolResult& out) const {
         return out.found;
     }
 
-    // Only query dbghelp if addr falls inside a loaded PDB's address range.
+    // 1. Check imported external symbol tables (.map / Ghidra JSON / Il2CppDumper script.json).
+    for (const auto& ext : external_) {
+        if (addr < ext.base || addr - ext.base >= ext.size || ext.symbols.empty()) continue;
+        const uint32_t rva = (uint32_t)(addr - ext.base);
+        auto ub = std::upper_bound(ext.symbols.begin(), ext.symbols.end(), rva,
+                                   [](uint32_t v, const ExternalSymbol& s) { return v < s.rva; });
+        if (ub != ext.symbols.begin()) {
+            --ub;
+            const uint64_t disp = (uint64_t)(rva - ub->rva);
+            if (disp < 0x10000u) { // cap displacement at 64 KiB to avoid wildly unrelated matches
+                out.found = true;
+                out.name = ub->name;
+                out.displacement = disp;
+                if (disp == 0) {
+                    out.formatted = out.name;
+                } else {
+                    char db[32];
+                    snprintf(db, sizeof(db), "+0x%llX", (unsigned long long)disp);
+                    out.formatted = out.name + db;
+                }
+                if (cache_.size() > 65536) cache_.clear();
+                cache_[addr] = out;
+                return true;
+            }
+        }
+    }
+
+    if (!initialized_ || loaded_.empty()) return false;
+
+    // 2. Only query dbghelp if addr falls inside a loaded PDB's address range.
     bool inRange = false;
     for (const auto& m : loaded_) {
         if (addr >= m.base && addr - m.base < m.size) { inRange = true; break; }
@@ -449,6 +481,324 @@ bool SymbolStore::resolve(uintptr_t addr, SymbolResult& out) const {
     return out.found;
 }
 
+namespace {
+
+constexpr size_t kMaxExtSymFileBytes = 32u << 20;
+constexpr size_t kMaxExtSymbols = 500000;
+
+bool read_bounded_file(const std::wstring& path, std::string& out, std::string* error) {
+    out.clear();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (error) *error = "symbol file not found or unreadable";
+        return false;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || (uint64_t)sz.QuadPart > kMaxExtSymFileBytes) {
+        CloseHandle(h);
+        if (error) *error = "symbol file is empty or exceeds 32 MiB limit";
+        return false;
+    }
+    out.resize((size_t)sz.QuadPart);
+    size_t done = 0;
+    while (done < out.size()) {
+        DWORD chunk = (DWORD)(std::min)((size_t)(4u << 20), out.size() - done), got = 0;
+        if (!ReadFile(h, out.data() + done, chunk, &got, nullptr) || got == 0) {
+            CloseHandle(h);
+            if (error) *error = "incomplete symbol file read";
+            return false;
+        }
+        done += got;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+bool parse_hex_or_dec_u64(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    const char* p = s.c_str();
+    while (*p && std::isspace((unsigned char)*p)) ++p;
+    if (!*p) return false;
+    int base = 10;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    else {
+        // If it contains hex letters A-F, parse as hex.
+        for (const char* q = p; *q && !std::isspace((unsigned char)*q); ++q) {
+            if ((*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F')) { base = 16; break; }
+        }
+    }
+    char* end = nullptr;
+    unsigned long long v = strtoull(p, &end, base);
+    if (end == p) return false;
+    out = (uint64_t)v;
+    return true;
+}
+
+// Parse a JSON string token starting at `pos` (pointing at opening '"').
+bool parse_json_str(const std::string& src, size_t& pos, std::string& out) {
+    out.clear();
+    if (pos >= src.size() || src[pos] != '"') return false;
+    ++pos;
+    while (pos < src.size()) {
+        char c = src[pos++];
+        if (c == '"') return true;
+        if (c == '\\' && pos < src.size()) {
+            char e = src[pos++];
+            switch (e) {
+                case '"': case '\\': case '/': out.push_back(e); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+void skip_ws(const std::string& src, size_t& pos) {
+    while (pos < src.size() && std::isspace((unsigned char)src[pos])) ++pos;
+}
+
+void finalize_external_table(std::vector<ExternalSymbol>& syms) {
+    std::sort(syms.begin(), syms.end(), [](const ExternalSymbol& a, const ExternalSymbol& b) {
+        return a.rva < b.rva;
+    });
+    syms.erase(std::unique(syms.begin(), syms.end(), [](const ExternalSymbol& a, const ExternalSymbol& b) {
+        return a.rva == b.rva;
+    }), syms.end());
+}
+
+} // namespace
+
+bool SymbolStore::load_map_file(const std::wstring& mapPath, uintptr_t baseAddr, uint32_t imageSize,
+                                size_t* countOut, std::string* error) {
+    if (error) error->clear();
+    if (countOut) *countOut = 0;
+    if (!baseAddr || !imageSize) {
+        if (error) *error = "symbol import requires nonzero BaseOfDll and DllSize";
+        return false;
+    }
+    std::string text;
+    if (!read_bounded_file(mapPath, text, error)) return false;
+
+    uint64_t preferredBase = 0;
+    std::vector<ExternalSymbol> syms;
+    size_t pos = 0;
+    while (pos < text.size() && syms.size() < kMaxExtSymbols) {
+        size_t nl = text.find('\n', pos);
+        std::string line = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? text.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        size_t s = 0;
+        while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) ++s;
+        if (s >= line.size()) continue;
+        line = line.substr(s);
+
+        // MSVC header: "Preferred load address is 0000000140000000"
+        if (line.rfind("Preferred load address is", 0) == 0) {
+            size_t sp = line.find_last_of(" \t");
+            if (sp != std::string::npos) {
+                char* end = nullptr;
+                unsigned long long v = strtoull(line.c_str() + sp + 1, &end, 16);
+                if (end != line.c_str() + sp + 1) preferredBase = (uint64_t)v;
+            }
+            continue;
+        }
+
+        // Match "<hex4>:<hex8>  <name>  [<rvaPlusBase>]"
+        if (line.size() < 12 || line[4] != ':') continue;
+        bool hexPrefix = true;
+        for (int k = 0; k < 4; ++k) if (!std::isxdigit((unsigned char)line[k])) hexPrefix = false;
+        if (!hexPrefix) continue;
+
+        char* offEnd = nullptr;
+        unsigned long long secOff = strtoull(line.c_str() + 5, &offEnd, 16);
+        if (offEnd == line.c_str() + 5 || (*offEnd != ' ' && *offEnd != '\t')) continue;
+
+        const char* p = offEnd;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) continue;
+        const char* nameStart = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != ';') ++p;
+        std::string name(nameStart, (size_t)(p - nameStart));
+        if (name.empty() || name.size() > 256) continue;
+
+        // Optional third token: Rva+Base hex address (MSVC linker .map).
+        uint64_t rva = 0;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p && std::isxdigit((unsigned char)*p)) {
+            char* vaEnd = nullptr;
+            unsigned long long va = strtoull(p, &vaEnd, 16);
+            if (vaEnd != p && (*vaEnd == '\0' || *vaEnd == ' ' || *vaEnd == '\t')) {
+                if (preferredBase && va >= preferredBase && va - preferredBase < imageSize)
+                    rva = va - preferredBase;
+                else if (va >= baseAddr && va - baseAddr < imageSize)
+                    rva = va - baseAddr;
+                else if (va < imageSize)
+                    rva = va;
+            }
+        }
+        if (rva == 0) {
+            // HexForge Export .map or section-relative fallback (0001:offset).
+            if (secOff < imageSize) rva = secOff;
+        }
+        if (rva > 0 && rva < imageSize) {
+            syms.push_back({(uint32_t)rva, std::move(name)});
+        }
+    }
+
+    if (syms.empty()) {
+        if (error) *error = "no valid symbols found in .map file";
+        return false;
+    }
+    finalize_external_table(syms);
+    if (countOut) *countOut = syms.size();
+
+    std::lock_guard<std::mutex> lk(stateMtx_);
+    external_.erase(std::remove_if(external_.begin(), external_.end(),
+                                   [&](const LoadedExternalSymbols& e) { return e.base == baseAddr; }),
+                    external_.end());
+    external_.push_back({baseAddr, imageSize, mapPath, std::move(syms)});
+    cache_.clear();
+    return true;
+}
+
+bool SymbolStore::load_json_symbols(const std::wstring& jsonPath, uintptr_t baseAddr, uint32_t imageSize,
+                                    size_t* countOut, std::string* error) {
+    if (error) error->clear();
+    if (countOut) *countOut = 0;
+    if (!baseAddr || !imageSize) {
+        if (error) *error = "symbol import requires nonzero BaseOfDll and DllSize";
+        return false;
+    }
+    std::string src;
+    if (!read_bounded_file(jsonPath, src, error)) return false;
+
+    size_t first = 0;
+    skip_ws(src, first);
+    if (first >= src.size() || (src[first] != '{' && src[first] != '[')) {
+        if (error) *error = "file is not a valid JSON symbol export";
+        return false;
+    }
+
+    // Stream-scan JSON objects {...} collecting (name, rva/offset/address) pairs.
+    // Supports Ghidra/IDA JSON symbol arrays and Il2CppDumper script.json.
+    std::vector<ExternalSymbol> syms;
+    size_t pos = first;
+    while (pos < src.size() && syms.size() < kMaxExtSymbols) {
+        size_t objStart = src.find('{', pos);
+        if (objStart == std::string::npos) break;
+        pos = objStart + 1;
+
+        std::string symName;
+        uint64_t symVal = 0;
+        bool hasVal = false;
+        bool valIsRva = false;
+
+        int depth = 1;
+        while (pos < src.size() && depth > 0) {
+            skip_ws(src, pos);
+            if (pos >= src.size()) break;
+            char c = src[pos];
+            if (c == '}') { ++pos; --depth; break; }
+            if (c == '{') { ++pos; ++depth; continue; }
+            if (c == ',' || c == '[' || c == ']') { ++pos; continue; }
+            if (c != '"') { ++pos; continue; }
+
+            std::string key;
+            if (!parse_json_str(src, pos, key)) break;
+            skip_ws(src, pos);
+            if (pos >= src.size() || src[pos] != ':') continue;
+            ++pos;
+            skip_ws(src, pos);
+            if (pos >= src.size()) break;
+
+            // If value is an array/object (e.g. "ScriptMethod": [...]), descend into it!
+            if (src[pos] == '[' || src[pos] == '{') {
+                if (depth == 1) {
+                    // Outer wrapper object (like Il2CppDumper script.json): break out so
+                    // inner objects are parsed directly.
+                    break;
+                }
+                ++pos;
+                continue;
+            }
+
+            std::string valStr;
+            if (src[pos] == '"') {
+                if (!parse_json_str(src, pos, valStr)) break;
+            } else {
+                size_t vs = pos;
+                while (pos < src.size() && src[pos] != ',' && src[pos] != '}' && src[pos] != ']' &&
+                       !std::isspace((unsigned char)src[pos]))
+                    ++pos;
+                valStr = src.substr(vs, pos - vs);
+            }
+
+            if (depth == 1) {
+                if (key == "name" || key == "Name" || key == "symbol") {
+                    if (valStr.size() <= 256) symName = std::move(valStr);
+                } else if (key == "rva" || key == "RVA" || key == "offset" || key == "Offset") {
+                    if (parse_hex_or_dec_u64(valStr, symVal)) { hasVal = true; valIsRva = true; }
+                } else if (key == "address" || key == "Address" || key == "va" || key == "VA") {
+                    if (!hasVal && parse_hex_or_dec_u64(valStr, symVal)) { hasVal = true; valIsRva = false; }
+                }
+            }
+        }
+
+        if (!symName.empty() && hasVal) {
+            uint64_t rva = 0;
+            if (valIsRva) {
+                rva = symVal;
+            } else if (symVal >= baseAddr && symVal - baseAddr < imageSize) {
+                rva = symVal - baseAddr;
+            } else if (symVal < imageSize) {
+                rva = symVal; // Il2CppDumper script.json "Address" is a module RVA
+            }
+            if (rva > 0 && rva < imageSize) {
+                syms.push_back({(uint32_t)rva, std::move(symName)});
+            }
+        }
+    }
+
+    if (syms.empty()) {
+        if (error) *error = "no valid symbols found in JSON file (expected name + rva/address fields)";
+        return false;
+    }
+    finalize_external_table(syms);
+    if (countOut) *countOut = syms.size();
+
+    std::lock_guard<std::mutex> lk(stateMtx_);
+    external_.erase(std::remove_if(external_.begin(), external_.end(),
+                                   [&](const LoadedExternalSymbols& e) { return e.base == baseAddr; }),
+                    external_.end());
+    external_.push_back({baseAddr, imageSize, jsonPath, std::move(syms)});
+    cache_.clear();
+    return true;
+}
+
+bool SymbolStore::load_external_symbols(const std::wstring& path, uintptr_t baseAddr, uint32_t imageSize,
+                                        size_t* countOut, std::string* error) {
+    std::wstring low = path;
+    for (wchar_t& c : low) c = (wchar_t)towlower(c);
+    if (low.size() >= 5 && low.compare(low.size() - 5, 5, L".json") == 0)
+        return load_json_symbols(path, baseAddr, imageSize, countOut, error);
+    return load_map_file(path, baseAddr, imageSize, countOut, error);
+}
+
+std::vector<ExternalSymbol> SymbolStore::external_symbols_for(uintptr_t baseAddr) const {
+    std::lock_guard<std::mutex> lk(stateMtx_);
+    for (const auto& e : external_) {
+        if (e.base == baseAddr) return e.symbols;
+    }
+    return {};
+}
+
 std::string SymbolStore::format(uintptr_t addr) const {
     SymbolResult r;
     return resolve(addr, r) ? r.formatted : std::string();
@@ -456,7 +806,7 @@ std::string SymbolStore::format(uintptr_t addr) const {
 
 bool SymbolStore::has_loaded() const {
     std::lock_guard<std::mutex> lk(stateMtx_);
-    return !loaded_.empty();
+    return !loaded_.empty() || !external_.empty();
 }
 
 std::vector<LoadedPdbInfo> SymbolStore::loaded_modules() const {
@@ -472,6 +822,7 @@ void SymbolStore::clear() {
         initialized_ = false;
     }
     loaded_.clear();
+    external_.clear();
     cache_.clear();
 }
 

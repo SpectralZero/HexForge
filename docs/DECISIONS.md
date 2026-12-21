@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-050](#adr-050) | External symbol import (.map, Ghidra JSON, Il2CppDumper script.json) | Accepted |
 | [ADR-049](#adr-049) | FF 15 / FF 25 indirect-call XREFs for IAT imports | Accepted |
 | [ADR-048](#adr-048) | Read-only PE Import Table (IAT) enumeration | Accepted |
 | [ADR-047](#adr-047) | Module string discovery and RIP-relative string XREFs | Accepted |
@@ -57,6 +58,30 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-050"></a>
+## ADR-050 — External symbol import (.map, Ghidra JSON, Il2CppDumper script.json)
+
+- **Date:** 2026-12-22
+- **Status:** Accepted
+- **Context:** Shipping games and third-party binaries rarely ship local PDBs,
+  yet operators routinely have symbols from MSVC `.map` files, Ghidra/IDA JSON
+  exports, or engine metadata tools such as Il2CppDumper (`script.json`).
+  Building engine-specific dumpers inside HexForge would add fragile version-
+  coupled maintenance, whereas importing their symbol outputs is read-only and
+  universal.
+- **Decision:** Extend `SymbolStore` (`tool/symbol_store.hpp` and `tool/symbol_store.cpp`) with
+  bounded, fail-closed loaders (`load_map_file`, `load_json_symbols`,
+  `load_external_symbols`; 32 MiB file cap, 500,000 symbol cap) backed by
+  sorted RVA tables and O(log N) binary search in `resolve()` (capped at 64 KiB
+  displacement). Expose `Import symbols (.map/.json)...` in the Modules tab.
+- **Consequences:** Imported symbols resolve inline as `[name+0xDisp]` across
+  Disasm, Find Writes, Trace, and String/IAT XREFs in both live and Static PE
+  modes, with zero target writes and zero engine-dumper debt.
+- **Alternatives:** Embedding Unity/Unreal engine dumpers in HexForge
+  (rejected: breaks per engine minor version and expands scope unnecessarily).
 
 ---
 
