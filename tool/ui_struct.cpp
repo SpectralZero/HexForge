@@ -662,6 +662,7 @@ void draw_struct_tab(App& app) {
     if (ImGui::Button("Save layout...")) {
         std::string p = pick_file(true, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
         if (!p.empty() && save_struct_layout(app, p)) {
+            app.projectStructPath = widen(p);
             app.addlog("saved struct layout: " + p);
             app.toast("struct layout saved");
         }
@@ -670,6 +671,7 @@ void draw_struct_tab(App& app) {
     if (ImGui::Button("Load layout...")) {
         std::string p = pick_file(false, L"Hexforge struct layout\0*.hxs\0All files\0*.*\0", L"hxs");
         if (!p.empty() && load_struct_layout(app, p)) {
+            app.projectStructPath = widen(p);
             app.addlog("loaded struct layout: " + p);
             app.toast("struct layout loaded");
         }

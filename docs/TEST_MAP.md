@@ -53,6 +53,7 @@ one controller slice; `all` runs everything.
 | Trainer layout | `test_trainer_layout` | Display order, hidden items, editor up/down move (`move_layout_item`), column/geometry round trip. |
 | Struct codegen | `test_struct_codegen` | Emitted header compiles and asserts every offset; golden is LF. |
 | Call graph / String / IAT / FF15 XREFs | `test_call_graph` | `.pdata` function boundaries, cycle-safe 2-hop call tree, ASCII/UTF-16LE module string scan, RIP-relative string XREFs, PE IAT enumeration, and Zydis-verified `FF 15`/`FF 25` indirect callers. |
+| Session workspace (`.hxproj`) | `test_project` | `HXPROJ1` round-trip, `[PE]` identity normalization, fail-closed parse refusals, hard freeze/runtime sanitization, build-mismatch notice, relative path resolution. |
 | Symbols (PDB + `.map`/JSON) | `test_symbols` | Local PDB auto-discovery, MSF validation, RSDS GUID/age check, and external `.map` / Ghidra JSON / Il2CppDumper `script.json` symbol import. |
 | XREF notes | `test_xref_index` | Module+RVA keys, build stamp, stale detection, budgets. |
 | Signature confidence | `test_signature` | Wildcard reconstruction and match-count verdicts. |

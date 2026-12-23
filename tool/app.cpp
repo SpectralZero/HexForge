@@ -1493,6 +1493,257 @@ static void load_settings(App& app) {
 
 
 
+// ── .hxproj session workspace helpers (ADR-051) ─────────────────────────────
+static bool app_has_armed_state_for_project(const App& app, std::string& why) {
+    bool ownedCode = !app.aaActive.empty() || !app.patches.empty();
+    for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) ownedCode = true;
+    if (ownedCode) { why = "disable active code patches and Auto Asm scripts first"; return true; }
+    if (app.watch.pending() || app.target.debugger_status().pending()) {
+        why = "stop Find Writes / clear debugger reservation first";
+        return true;
+    }
+    if (app.scanning.load() || app.ptrScanning.load() || app.ptrRevalidating.load() || app.aaRunning.load()) {
+        why = "wait for or cancel active background scans/scripts first";
+        return true;
+    }
+    return false;
+}
+
+static hx::ProjectIdentity capture_live_project_identity(const App& app) {
+    hx::ProjectIdentity id;
+    id.exeName = hx::canonical_exe_name(!app.attachedName.empty() ? app.attachedName : app.selectedName);
+    if (app.target.attached()) {
+        for (const auto& m : app.modules) {
+            if (process_name_equal(w2u(m.name), id.exeName)) {
+                id.fullPath = w2u(m.path);
+                hx::XrefBuildStamp st = module_stamp(app.target, m);
+                if (st.known) {
+                    id.timeDateStamp = st.timestamp;
+                    id.sizeOfImage = st.imageSize;
+                    id.checkSum = st.checksum;
+                }
+                break;
+            }
+        }
+    }
+    return id;
+}
+
+static bool save_project_file(App& app, const std::wstring& destPath) {
+    const std::wstring projDir = hx::project_dir_of(destPath);
+    hx::ProjectDoc doc;
+    doc.target = capture_live_project_identity(app);
+    if (doc.target.exeName.empty() && !app.projectTargetExe.empty())
+        doc.target.exeName = app.projectTargetExe;
+
+    if (!app.xrefs.empty() || !app.projectXrefPath.empty()) {
+        std::wstring xrefTarget = !app.projectXrefPath.empty() ? app.projectXrefPath
+            : (projDir + widen((doc.target.exeName.empty() ? "workspace" : doc.target.exeName) + ".hxx"));
+        app.projectXrefPath = xrefTarget;
+        xref_save(app);
+        doc.xrefFile = w2u(hx::make_project_rel_path(projDir, xrefTarget));
+    }
+    if (!app.projectStructPath.empty())
+        doc.structFile = w2u(hx::make_project_rel_path(projDir, app.projectStructPath));
+    if (app.trainerFile[0]) {
+        std::wstring trPath = widen(app.trainerFile);
+        if (trPath.find(L':') == std::wstring::npos && trPath.find(L'\\') == std::wstring::npos)
+            trPath = exe_dir() + trPath;
+        doc.trainerFile = w2u(hx::make_project_rel_path(projDir, trPath));
+    }
+    if (!app.traceLastPath.empty())
+        doc.traceFiles.push_back(w2u(hx::make_project_rel_path(projDir, widen(app.traceLastPath))));
+    for (size_t i = 0; i < app.snapshotFiles.size() && i < 8; ++i)
+        doc.snapshots.push_back(app.snapshotFiles[i].name);
+
+    if (app.disasmLast && app.target.attached()) {
+        for (const auto& m : app.modules) {
+            if (app.disasmLast >= m.base && app.disasmLast - m.base < m.size) {
+                char lb[160];
+                snprintf(lb, sizeof(lb), "%s+0x%llX", w2u(m.name).c_str(),
+                         (unsigned long long)(app.disasmLast - m.base));
+                doc.disasmLocation = lb;
+                break;
+            }
+        }
+    }
+
+    for (const auto& w : app.watches) {
+        if (doc.watches.size() >= hx::kMaxProjectWatches) break;
+        hx::ProjectWatchEntry pe;
+        pe.type = w.type;
+        pe.label = w.label;
+        pe.stale = true;
+        pe.staleAbsAddr = w.addr;
+        for (const auto& m : app.modules) {
+            if (w.addr >= m.base && w.addr - m.base < m.size) {
+                pe.module = w2u(m.name);
+                pe.rva = w.addr - m.base;
+                pe.stale = false;
+                break;
+            }
+        }
+        doc.watches.push_back(std::move(pe));
+    }
+
+    doc.autoAsmName = app.aaName;
+    doc.autoAsmCode = app.aaCode;
+    doc.luaCode = app.luaCode;
+    doc.note = app.projectNote;
+    doc.theme = app.theme;
+    doc.hasTheme = true;
+
+    std::string err;
+    std::string text = hx::serialize_project(doc, &err);
+    if (text.empty()) {
+        app.addlog("project save refused: " + err);
+        app.toast("project save failed - see Log");
+        return false;
+    }
+    if (!hx::save_file(destPath, text, &err)) {
+        app.addlog("project save failed: " + err);
+        app.toast("project save failed - see Log");
+        return false;
+    }
+    app.projectPath = destPath;
+    app.projectTargetExe = doc.target.exeName;
+    app.addlog("project saved: " + w2u(destPath));
+    app.toast("project saved");
+    return true;
+}
+
+static bool stage_open_project_file(App& app, const std::wstring& path) {
+    std::string why;
+    if (app_has_armed_state_for_project(app, why)) {
+        app.addlog("project open refused: " + why);
+        app.toast(why);
+        return false;
+    }
+    std::string bytes, err;
+    if (!hx::read_file(path, hx::kMaxProjectFileBytes, bytes, &err)) {
+        app.addlog("project open failed: " + err);
+        app.toast("project open failed - see Log");
+        return false;
+    }
+    hx::ProjectDoc staged;
+    if (!hx::parse_project(bytes, staged, &err)) {
+        app.addlog("project parse refused: " + err);
+        app.toast("invalid .hxproj file");
+        return false;
+    }
+    if (app.target.attached() && !staged.target.exeName.empty() &&
+        !app.attachedName.empty() && !process_name_equal(staged.target.exeName, hx::canonical_exe_name(app.attachedName))) {
+        app.addlog("project open refused: workspace targets '" + staged.target.exeName +
+                   "' but Studio is attached to '" + app.attachedName + "' - detach/switch target first");
+        app.toast("target mismatch - detach first");
+        return false;
+    }
+
+    app.projectPendingPath = path;
+    app.projectPendingDoc = std::move(staged);
+    app.projectBuildNotice.clear();
+    if (app.target.attached()) {
+        hx::project_build_matches(app.projectPendingDoc.target, capture_live_project_identity(app),
+                                  &app.projectBuildNotice);
+    } else {
+        app.projectBuildNotice = "Studio is detached - annotations and module+RVA watches will bind once attached.";
+    }
+    app.projectConfirmOpen = true;
+    return true;
+}
+
+static void commit_staged_project(App& app) {
+    const std::wstring projDir = hx::project_dir_of(app.projectPendingPath);
+    const hx::ProjectDoc& doc = app.projectPendingDoc;
+
+    hx::XrefStore stagedXrefs;
+    bool hasXrefs = false;
+    std::wstring resolvedXref;
+    if (!doc.xrefFile.empty()) {
+        resolvedXref = hx::resolve_project_ref_path(projDir, widen(doc.xrefFile));
+        std::string xbytes, xerr;
+        if (hx::read_file(resolvedXref, hx::XrefStore::kMaxFileBytes, xbytes, nullptr)) {
+            if (!hx::XrefStore::parse(xbytes, stagedXrefs, &xerr)) {
+                app.addlog("project load refused: bad xref file (" + xerr + ")");
+                app.toast("project xref file invalid");
+                return;
+            }
+            hasXrefs = true;
+        }
+    }
+
+    hx::TrainerDoc stagedTrainer;
+    bool hasTrainer = false;
+    std::wstring resolvedTrainer;
+    if (!doc.trainerFile.empty()) {
+        resolvedTrainer = hx::resolve_project_ref_path(projDir, widen(doc.trainerFile));
+        std::string tbytes;
+        if (hx::read_file(resolvedTrainer, 2u << 20, tbytes, nullptr)) {
+            if (!hx::parse_trainer(tbytes, stagedTrainer)) {
+                app.addlog("project load refused: malformed referenced trainer file");
+                app.toast("referenced trainer file invalid");
+                return;
+            }
+            hasTrainer = true;
+        }
+    }
+
+    std::vector<hx::Cheat> stagedWatches;
+    for (const auto& pw : doc.watches) {
+        hx::Cheat w{};
+        w.kind = 0;
+        w.type = pw.type;
+        w.freeze = false;
+        snprintf(w.label, sizeof(w.label), "%s", pw.label.c_str());
+        if (!pw.stale && !pw.module.empty() && app.target.attached()) {
+            for (const auto& m : app.modules) {
+                if (process_name_equal(w2u(m.name), pw.module)) {
+                    w.addr = m.base + (uintptr_t)pw.rva;
+                    break;
+                }
+            }
+        }
+        if (w.addr != 0) stagedWatches.push_back(std::move(w));
+    }
+
+    // Hard sanitization: NEVER auto-enable any cheat or watch.
+    hx::sanitize_project_cheats(stagedTrainer.cheats, stagedWatches);
+
+    app.projectPath = app.projectPendingPath;
+    app.projectTargetExe = doc.target.exeName;
+    app.projectXrefPath = resolvedXref;
+    if (hasXrefs) {
+        app.xrefs = std::move(stagedXrefs);
+        app.xrefLoaded = true;
+        app.xrefAutoLoad = false;
+    }
+    if (hasTrainer) {
+        app.cheats = std::move(stagedTrainer.cheats);
+        app.trainerTarget = stagedTrainer.target;
+        copy_ui_text(app.trainerTitle, stagedTrainer.title);
+        copy_ui_text(app.trainerFile, w2u(resolvedTrainer));
+        app.hotkeysDirty = true;
+    }
+    if (!doc.structFile.empty()) {
+        std::wstring sp = hx::resolve_project_ref_path(projDir, widen(doc.structFile));
+        if (load_struct_layout(app, w2u(sp))) app.projectStructPath = sp;
+    }
+    app.watches = std::move(stagedWatches);
+    if (!doc.disasmLocation.empty()) copy_ui_text(app.disasmAddr, doc.disasmLocation);
+    if (!doc.autoAsmName.empty()) copy_ui_text(app.aaName, doc.autoAsmName);
+    copy_ui_text(app.aaCode, doc.autoAsmCode);
+    copy_ui_text(app.luaCode, doc.luaCode);
+    copy_ui_text(app.projectNote, doc.note);
+
+    if (doc.hasTheme && doc.theme != app.theme) {
+        app.projectLoadedTheme = doc.theme;
+        app.projectThemePromptOpen = true;
+    }
+    app.addlog("project loaded: " + w2u(app.projectPath) + " (all cheats/watches sanitized OFF)");
+    if (!app.projectBuildNotice.empty()) app.addlog("project notice: " + app.projectBuildNotice);
+    app.toast("project loaded");
+}
+
 static void drawUI(App& app) {
     if (app.rt.connected()) app.rt.pump();
     poll_lua_pending(app);
@@ -1570,6 +1821,84 @@ static void drawUI(App& app) {
         ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "| scanning %.0f%%", app.scanProgress.load() * 100.0f);
     else if (!app.cheats.empty())
         ImGui::TextDisabled("| %zu cheats", app.cheats.size());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Open .hxproj")) {
+        std::string p = pick_file(false, L"HexForge Workspace (*.hxproj)\0*.hxproj\0All\0*.*\0", L"hxproj");
+        if (!p.empty()) stage_open_project_file(app, widen(p));
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open a .hxproj session workspace (ADR-051).");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Save .hxproj")) {
+        std::wstring defName = !app.attachedName.empty()
+            ? widen(hx::canonical_exe_name(app.attachedName) + ".hxproj") : L"workspace.hxproj";
+        std::string p = pick_file(true, L"HexForge Workspace (*.hxproj)\0*.hxproj\0All\0*.*\0", L"hxproj", defName.c_str());
+        if (!p.empty()) save_project_file(app, widen(p));
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save session references and editor buffers to a .hxproj workspace.");
+    if (!app.projectPath.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Close project")) {
+            app.projectPath.clear();
+            app.projectXrefPath.clear();
+            app.projectTargetExe.clear();
+            app.addlog("project workspace closed");
+            app.toast("project closed");
+        }
+    }
+    if (!app.projectCliPath.empty()) {
+        std::wstring cliP = std::move(app.projectCliPath);
+        app.projectCliPath.clear();
+        stage_open_project_file(app, cliP);
+    }
+    if (app.projectConfirmOpen) {
+        ImGui::OpenPopup("Load Workspace (.hxproj)");
+        app.projectConfirmOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Load Workspace (.hxproj)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const auto& pd = app.projectPendingDoc;
+        ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Load %s", w2u(app.projectPendingPath).c_str());
+        ImGui::Separator();
+        ImGui::Text("Target: %s", pd.target.exeName.empty() ? "(unspecified)" : pd.target.exeName.c_str());
+        ImGui::TextDisabled("References: xref=%s | struct=%s | trainer=%s | watches=%zu",
+                            pd.xrefFile.empty() ? "none" : pd.xrefFile.c_str(),
+                            pd.structFile.empty() ? "none" : pd.structFile.c_str(),
+                            pd.trainerFile.empty() ? "none" : pd.trainerFile.c_str(),
+                            pd.watches.size());
+        if (!app.projectBuildNotice.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "%s", app.projectBuildNotice.c_str());
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("All loaded cheats and watches start OFF (never auto-enabled).");
+        ImGui::Separator();
+        if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+            ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ui_primary_button("Load Workspace", ImVec2(140, 0))) {
+            commit_staged_project(app);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    if (app.projectThemePromptOpen) {
+        ImGui::OpenPopup("Switch Workspace Theme?");
+        app.projectThemePromptOpen = false;
+    }
+    if (ImGui::BeginPopupModal("Switch Workspace Theme?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("This workspace was authored in %s. Switch Studio's active theme to match?",
+                           hx::theme_of(app.projectLoadedTheme).name);
+        ImGui::Separator();
+        if (ImGui::Button("Keep current", ImVec2(120, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+            ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ui_primary_button("Switch theme", ImVec2(120, 0))) {
+            app.theme = app.projectLoadedTheme;
+            hx::apply_theme(app.theme);
+            save_settings(app);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
 
     auto debugger = app.target.debugger_status();
@@ -3416,6 +3745,20 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     hx::apply_theme(app.theme);
     hx::enable_debug_privilege();
     app.refreshProcs();
+    // Optional --project <path> CLI argument (ADR-051).
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i + 1 < argc; ++i) {
+                if (wcscmp(argv[i], L"--project") == 0 && argv[i + 1][0]) {
+                    app.projectCliPath = argv[i + 1];
+                    break;
+                }
+            }
+            LocalFree(argv);
+        }
+    }
     app.addlog("Hexforge ready. Rights: " + std::string(hx::is_elevated() ? "elevated" : "standard"));
 
     bool running = true;

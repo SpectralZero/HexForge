@@ -19,6 +19,7 @@
 #include "symbol_store.hpp"
 #include "call_graph.hpp"
 #include "re_workflows.hpp"
+#include "project.hpp"
 #include "cheat_health.hpp"
 #include "code_editor.hpp"
 #include "cluster.hpp"
@@ -512,6 +513,20 @@ struct App {
     bool snapshotRefreshList = true;
     bool snapshotHasLastOptions = false;
     hx::SnapshotCaptureOptions snapshotLastOptions;
+
+    // ── .hxproj session workspace (ADR-051) ────────────────────────────────
+    std::wstring projectPath;
+    std::wstring projectXrefPath;      // canonical .hxx routed while project active
+    std::wstring projectStructPath;    // last saved/loaded struct .hxs path
+    std::string projectTargetExe;      // canonical exe name owned by active project
+    char projectNote[4096] = "";
+    std::wstring projectPendingPath;
+    hx::ProjectDoc projectPendingDoc;
+    bool projectConfirmOpen = false;
+    bool projectThemePromptOpen = false;
+    hx::ThemeId projectLoadedTheme = hx::ThemeId::Obsidian;
+    std::string projectBuildNotice;
+    std::wstring projectCliPath;       // optional --project <path> argument
 
     std::vector<std::string> log;
     char logFilter[96] = "";

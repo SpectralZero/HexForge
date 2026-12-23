@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-051](#adr-051) | .hxproj session workspace with reference-only canonical files and hard freeze sanitization | Accepted |
 | [ADR-050](#adr-050) | External symbol import (.map, Ghidra JSON, Il2CppDumper script.json) | Accepted |
 | [ADR-049](#adr-049) | FF 15 / FF 25 indirect-call XREFs for IAT imports | Accepted |
 | [ADR-048](#adr-048) | Read-only PE Import Table (IAT) enumeration | Accepted |
@@ -58,6 +59,36 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-051"></a>
+## ADR-051 — `.hxproj` session workspace with reference-only canonical files and hard freeze sanitization
+
+- **Date:** 2026-12-23
+- **Status:** Accepted
+- **Context:** Operators analyzing multiple targets previously had to manually
+  re-open per-tab files (`.hxx` annotations, `.hxs` struct layouts, `.hexforge`
+  trainers, traces, and editor buffers) across sessions, and Static PE targets
+  carried a `" [PE]"` suffix in `attachedName` that broke live-vs-static target
+  identity matching.
+- **Decision:** Add a tiny (`<= 1 MiB`), LF-only `HXPROJ1` manifest
+  (`tool/project.hpp` and `tool/project.cpp`) that references canonical per-tab
+  files (`.hxx`, struct `.hxs`, `.hexforge`, snapshots, traces, symbols) by
+  type-tagged relative path and inlines only state with no standalone file
+  (Auto Asm/Lua buffers, module+RVA disasm position, module+RVA watch entries,
+  user note, theme slug). Parsing is staged and commits atomically;
+  `sanitize_project_cheats` forces all cheat and watch `freeze` / runtime flags
+  off on load and never triggers `luaRunOnConnect`. When a project is active,
+  `xref_file` routes saves through the project's canonical `.hxx` path and
+  suppresses attach auto-load overwrite. Static PE display labels are separated
+  from canonical target exe names.
+- **Consequences:** Switching between multi-game workspaces is atomic and
+  isolated with zero cross-game xref drift, zero auto-enabled cheats, and all
+  existing per-tab save/load workflows intact.
+- **Alternatives:** Embedding `.hxx` / `.hxs` inside `.hxproj` (rejected:
+  breaks the 1 MiB cap and creates two drifting sources of truth since label
+  edits auto-save to `.hxx`).
 
 ---
 

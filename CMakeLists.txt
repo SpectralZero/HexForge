@@ -333,6 +333,7 @@ add_executable(hexforge_tool WIN32
     tool/symbol_store.cpp
     tool/call_graph.cpp
     tool/re_workflows.cpp
+    tool/project.cpp
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
@@ -466,6 +467,7 @@ add_executable(hexforge_data_test
     tests/test_symbols.cpp
     tests/test_call_graph.cpp
     tests/test_re_workflows.cpp
+    tests/test_project.cpp
     tests/test_embedded_runtime.cpp
     tool/trainer.cpp
     tool/struct_codegen.cpp
@@ -487,6 +489,7 @@ add_executable(hexforge_data_test
     tool/symbol_store.cpp
     tool/call_graph.cpp
     tool/re_workflows.cpp
+    tool/project.cpp
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tool/backend.cpp

@@ -298,9 +298,11 @@ void disassemble_at(App& app, uintptr_t a) {
 }
 
 static std::wstring xref_file(const App& app) {
+    if (!app.projectXrefPath.empty()) return app.projectXrefPath;
     std::string name = "hexforge_xrefs";
-    if (!app.attachedName.empty()) {
-        for (char c : app.attachedName) {
+    std::string clean = hx::canonical_exe_name(app.attachedName);
+    if (!clean.empty()) {
+        for (char c : clean) {
             const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                             (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
             name.push_back(ok ? c : '_');

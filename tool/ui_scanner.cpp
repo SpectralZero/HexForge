@@ -80,11 +80,12 @@ void draw_targets(App& app) {
             app.attachedName = app.selectedName;
             app.modules = app.target.modules();
             app.regions = app.target.regions();
-            // Annotations are per-target and keyed by module+RVA. Loading needs
-            // the module list, and the helper is defined below, so mark it for
-            // the Disasm tab to load on its next frame.
-            app.xrefLoaded = false;
-            app.xrefAutoLoad = true;
+            // Annotations are per-target and keyed by module+RVA. Suppress
+            // attach auto-load while a .hxproj workspace owns the xref file.
+            if (app.projectPath.empty()) {
+                app.xrefLoaded = false;
+                app.xrefAutoLoad = true;
+            }
             // Any code patch from a previous process is gone with it: drop the
             // stale undo state so ticked cheats re-arm against this process.
             hx::reset_code_cheat_state(app.cheats);
@@ -158,11 +159,13 @@ void draw_targets(App& app) {
                     app.toast("PE attach failed - see Log");
                 } else {
                     app.staticPe = img;
-                    app.attachedName = w2u(img->name) + " [PE]";
+                    app.attachedName = w2u(img->name);
                     app.modules = app.target.modules();
                     app.regions = app.target.regions();
-                    app.xrefLoaded = false;
-                    app.xrefAutoLoad = true;
+                    if (app.projectPath.empty()) {
+                        app.xrefLoaded = false;
+                        app.xrefAutoLoad = true;
+                    }
                     hx::reset_code_cheat_state(app.cheats);
                     app.aaActive.clear();
                     app.patches.clear();

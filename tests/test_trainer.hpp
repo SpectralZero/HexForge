@@ -63,3 +63,6 @@ void test_call_graph(const std::wstring& exeDir, const std::function<void(bool, 
 
 // v2.3.0: Trace Diff, Struct Diff, and Lua Hook Codegen (tests/test_re_workflows.cpp).
 void test_re_workflows(const std::function<void(bool, const std::string&)>& check);
+
+// v2.4.0: .hxproj session workspace (tests/test_project.cpp).
+void test_project(const std::function<void(bool, const std::string&)>& check);
