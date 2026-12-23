@@ -975,9 +975,10 @@ void draw_trainer_tab(App& app) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Group rows whose Name starts with [Category] (e.g. [Ammo] Infinite).");
     ImGui::SameLine();
-    if (app.trainerUndo.empty()) ImGui::BeginDisabled();
+    const bool undoEmpty = app.trainerUndo.empty();
+    if (undoEmpty) ImGui::BeginDisabled();
     if (ImGui::SmallButton("Undo")) trainer_pop_undo(app);
-    if (app.trainerUndo.empty()) ImGui::EndDisabled();
+    if (undoEmpty) ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Undo last row edit/delete (Ctrl+Z).");
     if (!app.trainerSelected.empty()) {
@@ -1255,7 +1256,8 @@ void draw_trainer_tab(App& app) {
                 ImGui::Combo("##m", &c.mode, modes, 2);
             }
             ImGui::TableSetColumnIndex(7);
-            if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::BeginDisabled();
+            const bool setOnceDisabled = (c.mode == 1 && hx::is_value_cheat(c));
+            if (setOnceDisabled) ImGui::BeginDisabled();
             // An unacknowledged raw detour cannot be switched on at all: the
             // checkbox is disabled rather than being allowed ON for a frame and
             // then reverted, so the gate cannot be mistaken for success.
@@ -1277,7 +1279,7 @@ void draw_trainer_tab(App& app) {
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Connect to the injected runtime first; a Lua cheat runs through it.");
             }
-            if (c.mode == 1 && hx::is_value_cheat(c)) ImGui::EndDisabled();
+            if (setOnceDisabled) ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(8);
             int hi = hk_index(c.hotkey);
             int hmod = hx::hk_mods_index(hx::hk_mods_of(c.hotkey));

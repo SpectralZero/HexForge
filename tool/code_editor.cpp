@@ -388,23 +388,25 @@ bool draw_code_editor(const char* id, char* buf, size_t cap, CodeLang lang,
     if (ImGui::SmallButton("Replace")) { st.findOpen = true; st.replaceOpen = !st.replaceOpen; }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find and replace (Ctrl+H)");
     ImGui::SameLine();
-    if (st.undoStack.empty()) ImGui::BeginDisabled();
+    const bool undoEmpty = st.undoStack.empty();
+    if (undoEmpty) ImGui::BeginDisabled();
     if (ImGui::SmallButton("Undo")) {
         st.redoStack.push_back(buf);
         const std::string& prev = st.undoStack.back();
         if (prev.size() < cap) { memcpy(buf, prev.data(), prev.size() + 1); st.lastText = prev; modified = true; }
         st.undoStack.pop_back();
     }
-    if (st.undoStack.empty()) ImGui::EndDisabled();
+    if (undoEmpty) ImGui::EndDisabled();
     ImGui::SameLine();
-    if (st.redoStack.empty()) ImGui::BeginDisabled();
+    const bool redoEmpty = st.redoStack.empty();
+    if (redoEmpty) ImGui::BeginDisabled();
     if (ImGui::SmallButton("Redo")) {
         st.undoStack.push_back(buf);
         const std::string& next = st.redoStack.back();
         if (next.size() < cap) { memcpy(buf, next.data(), next.size() + 1); st.lastText = next; modified = true; }
         st.redoStack.pop_back();
     }
-    if (st.redoStack.empty()) ImGui::EndDisabled();
+    if (redoEmpty) ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("Ln %d, Col %d (%zu lines)", st.cursorLine, st.cursorCol, lines.size());
     if (st.errorLine > 0) {

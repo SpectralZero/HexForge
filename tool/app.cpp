@@ -1931,9 +1931,43 @@ static void drawUI(App& app) {
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::TextDisabled("%s  |  by %s", hx::kTagline, hx::kAuthor);
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 240);
+
+    // Measure the entire right-hand header cluster (status pills + .hxproj buttons)
+    // so it right-aligns cleanly at every window width without clipping off-screen.
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const char* elevTxt = hx::is_elevated() ? "ADMIN" : "not elevated";
+    std::string targetTxt;
+    if (app.target.is_static_pe() && app.staticPe)
+        targetTxt = "STATIC PE: " + w2u(app.staticPe->name);
+    else if (app.target.attached())
+        targetTxt = "attached pid " + std::to_string(app.target.pid());
+    else
+        targetTxt = "not attached";
+    std::string extraTxt;
+    if (app.scanning.load()) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "| scanning %.0f%%", app.scanProgress.load() * 100.0f);
+        extraTxt = buf;
+    } else if (!app.cheats.empty()) {
+        extraTxt = "| " + std::to_string(app.cheats.size()) + " cheats";
+    }
+    auto smallBtnW = [&](const char* lbl) -> float {
+        return ImGui::CalcTextSize(lbl).x + st.FramePadding.x * 2.0f;
+    };
+    float rightW = ImGui::CalcTextSize(elevTxt).x;
+    if (app.expertMode) rightW += st.ItemSpacing.x + ImGui::CalcTextSize("| EXPERT").x;
+    rightW += st.ItemSpacing.x + ImGui::CalcTextSize(targetTxt.c_str()).x;
+    if (!extraTxt.empty()) rightW += st.ItemSpacing.x + ImGui::CalcTextSize(extraTxt.c_str()).x;
+    rightW += st.ItemSpacing.x + smallBtnW("Open .hxproj");
+    rightW += st.ItemSpacing.x + smallBtnW("Save .hxproj");
+    if (!app.projectPath.empty()) rightW += st.ItemSpacing.x + smallBtnW("Close project");
+
+    const float leftEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x * 2.0f;
+    const float targetX = ImGui::GetWindowContentRegionMax().x - rightW;
+    ImGui::SameLine(targetX > leftEndX ? targetX : leftEndX);
+
     ImGui::TextColored(hx::is_elevated() ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1, 0.71f, 0.33f, 1),
-                       hx::is_elevated() ? "ADMIN" : "not elevated");
+                       "%s", elevTxt);
     if (app.expertMode) {
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(1, 0.45f, 0.3f, 1), "| EXPERT");
@@ -1941,16 +1975,18 @@ static void drawUI(App& app) {
     }
     ImGui::SameLine();
     if (app.target.is_static_pe() && app.staticPe)
-        ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1), "STATIC PE: %s", w2u(app.staticPe->name).c_str());
+        ImGui::TextColored(ImVec4(0.21f, 0.88f, 0.82f, 1), "%s", targetTxt.c_str());
     else if (app.target.attached())
-        ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "attached pid %u", app.target.pid());
+        ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", targetTxt.c_str());
     else
-        ImGui::TextDisabled("not attached");
-    ImGui::SameLine();
-    if (app.scanning.load())
-        ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "| scanning %.0f%%", app.scanProgress.load() * 100.0f);
-    else if (!app.cheats.empty())
-        ImGui::TextDisabled("| %zu cheats", app.cheats.size());
+        ImGui::TextDisabled("%s", targetTxt.c_str());
+    if (!extraTxt.empty()) {
+        ImGui::SameLine();
+        if (app.scanning.load())
+            ImGui::TextColored(ImVec4(0.3f, 0.66f, 1.0f, 1), "%s", extraTxt.c_str());
+        else
+            ImGui::TextDisabled("%s", extraTxt.c_str());
+    }
     ImGui::SameLine();
     if (ImGui::SmallButton("Open .hxproj")) {
         std::string p = pick_file(false, L"HexForge Workspace (*.hxproj)\0*.hxproj\0All\0*.*\0", L"hxproj");
