@@ -20,11 +20,14 @@ void draw_help_tab(App& app) {
     ImGui::BeginChild("helpc", ImVec2(0, 0), true);
 
     if (ImGui::CollapsingHeader("What each tab does", ImGuiTreeNodeFlags_DefaultOpen)) {
-        item("TARGETS (left)",
+        item("TARGETS (left) & .hxproj",
              "Pick any running Windows process (search by name or PID) or click Open PE file... to load a static "
-             "PE32/PE32+ binary (.exe/.dll/.sys) read-only without launching it (ADR-039). Attach opens a process "
-             "handle without injecting any DLL. Inject runtime loads umf_runtime.dll only when you need in-process "
-             "Lua, trampoline hooks, call tracing, speedhack, or the DX11 overlay.");
+             "PE32/PE32+ binary (.exe/.dll/.sys) read-only without launching it (ADR-039). Use Open .hxproj / Save "
+             ".hxproj / Close project in the header bar (or --project <path> on launch) to manage per-target session "
+             "workspaces (ADR-051) — references per-tab files by relative path, binds xref ownership to the project, "
+             "and never auto-enables cheats on load. Attach opens a process handle without injecting any DLL. Inject "
+             "runtime loads umf_runtime.dll only when you need in-process Lua, trampoline hooks, call tracing, "
+             "VEH+DR0 Find Writes, speedhack, or the DX11 overlay.");
         item("Scanner",
              "Typed value scanner (int8/16/32/64, float, double), AOB byte-signature scanner, and UTF-8/UTF-16 string "
              "scanner. int32 and float scans use an AVX2 fast path when available. Unknown first-scan candidate cap is "
@@ -55,11 +58,12 @@ void draw_help_tab(App& app) {
              "target, Load map, and Revalidate. Green means the chain currently reaches readable memory — verify the "
              "live value before promoting to a restart-tolerant pointer cheat.");
         item("Find Writes",
-             "Attaches as the target's debugger and arms a CPU hardware breakpoint to catch exact instructions writing "
-             "or reading an address, capturing full register + stack context with one-click Copy and Struct/Hex/Cluster "
-             "jumps. Click Stop to detach cleanly. KNOWN LIMITATION: in the debug-detach window under heavy thread "
-             "churn, Windows can deliver a queued breakpoint exception after detach and terminate the target "
-             "(STATUS_SINGLE_STEP — documented Windows debug-API limitation, LLVM PR #115712). Opt-in only.");
+             "Two opt-in backends: Hardware BP (default — external debugger + DR0) and VEH+DR0 (in-process, ADR-053 — "
+             "requires injected runtime; uses a permanent lock-free VEH + 15 ms thread-sweep worker with shared "
+             "DR0-DR3 arbitration and exact per-thread DR0/DR7 restore, avoiding the external debug-detach window). "
+             "Both capture full register + 4-word stack context with one-click Copy and Struct/Hex/Cluster jumps. "
+             "Once VEH+DR0 is used in a target, Stage B DLL unload is permanently blocked for that process lifetime "
+             "so late #DB exceptions never land on unmapped code.");
         item("Disasm",
              "Zydis x64 disassembler with module+offset navigation, < Back / Fwd > history, Compact density, inline "
              "local PDB symbols (ADR-040), persistent labels/notes, .pdata Functions browser & 2-hop Static Call Tree "
@@ -95,8 +99,10 @@ void draw_help_tab(App& app) {
         item("Runtime",
              "In-process Lua IDE (syntax highlighting, autocomplete, umf.* API browser, RE cookbook, snippet library, "
              "persisted REPL history) over \\\\.\\pipe\\umf-studio-<pid>. Supports up to 128 hooks, opt-in {mutate=true} "
-             "register mutation, umf.unhook verification, mitigations, and live log. Exported trainers embed this runtime "
-             "as RCDATA 201 and extract/inject it to %TEMP%\\hexforge-runtime-<hash>.dll on demand.");
+             "register mutation, umf.unhook verification, mitigations, live log, and fail-closed De-inject runtime "
+             "(ADR-052: refuses while any patch, cave, hook, trace, watch, or overlay callback is armed; performs Stage A "
+             "deactivate and, only when proven quiescent with zero retained trampolines/VEH, Stage B verified DLL unload). "
+             "Exported trainers embed this runtime as RCDATA 201 and extract/inject it to %TEMP%\\hexforge-runtime-<hash>.dll.");
         item("Log",
              "Chronological action log mirrored to hexforge.log next to the exe. Unhandled crashes write hexforge-crash.dmp.");
     }
