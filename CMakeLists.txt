@@ -121,6 +121,7 @@ add_library(umf_runtime SHARED
     src/core/hooks/umf_vtable.c
     src/core/hooks/umf_eat.c
     src/core/hooks/umf_hwbp.c
+    src/core/hooks/umf_veh_watch.c
     src/core/hooks/umf_xfg.c
 
     # Hook profiler (additive instrumentation)
@@ -619,6 +620,20 @@ add_executable(hexforge_runtime_unload_test
 target_include_directories(hexforge_runtime_unload_test PRIVATE include)
 target_link_libraries(hexforge_runtime_unload_test PRIVATE Zydis::Zydis user32 advapi32)
 add_dependencies(hexforge_runtime_unload_test umf_runtime hexforge_patch_fixture)
+
+add_executable(hexforge_veh_watch_native_test
+    tests/test_veh_watch_native.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    tool/code_effects.cpp
+    tool/patch_admission.cpp
+    tool/ipc.cpp
+    src/mem/umf_asm.c
+)
+target_include_directories(hexforge_veh_watch_native_test PRIVATE include)
+target_link_libraries(hexforge_veh_watch_native_test PRIVATE Zydis::Zydis user32 advapi32)
+add_dependencies(hexforge_veh_watch_native_test umf_runtime hexforge_patch_fixture)
 
 # ── Install ──
 install(TARGETS umf_runtime umf_launcher RUNTIME DESTINATION bin)

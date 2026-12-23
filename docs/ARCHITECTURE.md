@@ -153,6 +153,7 @@ HexForge/
     umf/
       umf.h
       umf_asm.h
+      umf_dr_slots.h
       umf_ptrmath.h
   src/
     core/
@@ -169,6 +170,8 @@ HexForge/
         umf_trampoline_builder.c
         umf_trampoline_pool.c
         umf_unwind.c
+        umf_veh_watch.c
+        umf_veh_watch.h
         umf_vtable.c
         umf_xfg.c
     discovery/
@@ -394,6 +397,7 @@ HexForge/
     test_trainer_layout.cpp
     test_trampoline_pool.c
     test_ui_stack.cpp
+    test_veh_watch_native.cpp
     test_vtable.c
     test_xfg.c
     test_xref_index.cpp
@@ -449,9 +453,10 @@ flowchart LR
   n11["src/sandbox"]
   n12["src/util"]
   n13["tool"]
-  n1 -->|14| n0
+  n1 -->|17| n0
   n2 --> n0
   n3 --> n0
+  n3 --> n1
   n3 --> n8
   n4 --> n0
   n5 -->|5| n0
@@ -460,6 +465,7 @@ flowchart LR
   n8 -->|2| n0
   n9 --> n0
   n10 --> n0
+  n10 --> n1
   n11 -->|5| n0
   n12 -->|5| n0
   n13 -->|4| n0

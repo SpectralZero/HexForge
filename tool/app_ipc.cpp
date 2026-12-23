@@ -195,7 +195,7 @@ void maybe_autorun_lua(App& app) {
 
 void tick_trainer(App& app) {
     if (!app.target.attached()) return;
-    if (hx::debugger_process_reserved(app.target.pid())) return;
+    if (hx::debugger_process_reserved(app.target.pid()) || app.vehWatchRunning) return;
     std::string mismatch;
     bool matches = trainer_target_matches(app, &mismatch);
     for (size_t ci = 0; ci < app.cheats.size(); ++ci) {

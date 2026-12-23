@@ -312,6 +312,12 @@ struct App {
     bool watchRiskAck = false;
     int watchSelected = -1;          // row whose captured context is being inspected
     char watchInspectOff[16] = "20"; // signed hex offset for [reg+offset]
+    int watchMode = 0;               // 0 = Hardware BP (default), 1 = VEH+DR0 (opt-in, ADR-053)
+    bool vehWatchRunning = false;
+    std::vector<hx::WriteHit> vehHits;
+    uint64_t vehDropped = 0;
+    std::string vehStatus = "idle (VEH+DR0 opt-in)";
+    double vehNextPoll = 0.0;
     // Auto-Track: Ctrl+F5/F6/F7 narrow an unknown value without alt-tabbing.
     bool autoTrackArmed = false;
     // Game values (health, ammo) live in heap memory, not inside the main module.

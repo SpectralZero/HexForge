@@ -1061,27 +1061,120 @@ static std::string make_signature_from_rip(App& app, uintptr_t rip, int* writerL
     return "";
 }
 
+static void poll_veh_watch_hits(App& app) {
+    if (!app.vehWatchRunning || !app.rt.connected()) return;
+    const double now = (double)GetTickCount64() / 1000.0;
+    if (now < app.vehNextPoll) return;
+    app.vehNextPoll = now + 0.12;
+
+    std::string err;
+    std::string res = app.rt.call("vehWatchPoll", "{\"cursor\":\"0\"}", err);
+    if (res.empty() || res.find("\"hits\":[") == std::string::npos) return;
+
+    auto extract_hex = [](const std::string& obj, const char* key) -> uint64_t {
+        std::string pat = std::string("\"") + key + "\":\"";
+        size_t p = obj.find(pat);
+        if (p == std::string::npos) return 0;
+        p += pat.size();
+        return strtoull(obj.c_str() + p, nullptr, 16);
+    };
+    auto extract_u32 = [](const std::string& obj, const char* key) -> uint32_t {
+        std::string pat = std::string("\"") + key + "\":";
+        size_t p = obj.find(pat);
+        if (p == std::string::npos) return 0;
+        p += pat.size();
+        return (uint32_t)strtoul(obj.c_str() + p, nullptr, 10);
+    };
+
+    size_t dp = res.find("\"dropped\":");
+    if (dp != std::string::npos) app.vehDropped = strtoull(res.c_str() + dp + 10, nullptr, 10);
+
+    size_t arr = res.find("\"hits\":[");
+    if (arr == std::string::npos) return;
+    size_t pos = arr + 8;
+    std::vector<hx::WriteHit> parsed;
+    while (pos < res.size()) {
+        size_t ob = res.find('{', pos);
+        if (ob == std::string::npos) break;
+        size_t oe = res.find('}', ob);
+        if (oe == std::string::npos) break;
+        std::string obj = res.substr(ob, oe - ob + 1);
+        pos = oe + 1;
+
+        hx::WriteHit h{};
+        h.rip = (uintptr_t)extract_hex(obj, "rip");
+        h.tid = extract_u32(obj, "tid");
+        h.count = extract_u32(obj, "count");
+        h.context.Rip = h.rip;
+        h.context.Rcx = extract_hex(obj, "rcx");
+        h.context.Rdx = extract_hex(obj, "rdx");
+        h.context.R8  = extract_hex(obj, "r8");
+        h.context.R9  = extract_hex(obj, "r9");
+        h.context.Rsp = extract_hex(obj, "rsp");
+        h.context.Xmm0.Low = extract_hex(obj, "xmm0");
+        h.context.Xmm1.Low = extract_hex(obj, "xmm1");
+        h.context.Xmm2.Low = extract_hex(obj, "xmm2");
+        h.context.Xmm3.Low = extract_hex(obj, "xmm3");
+        h.stackWords = (uint8_t)(std::min)(extract_u32(obj, "stackCount"), 4u);
+        size_t sp = obj.find("\"stack\":[");
+        if (sp != std::string::npos) {
+            size_t q = sp + 9;
+            for (uint32_t si = 0; si < h.stackWords; ++si) {
+                size_t qs = obj.find('"', q);
+                if (qs == std::string::npos) break;
+                size_t qe = obj.find('"', qs + 1);
+                if (qe == std::string::npos) break;
+                h.stack[si] = strtoull(obj.c_str() + qs + 1, nullptr, 16);
+                q = qe + 1;
+            }
+        }
+        if (h.rip) parsed.push_back(h);
+    }
+    app.vehHits = std::move(parsed);
+}
+
 static void drawFindWrites(App& app) {
     bool attached = app.target.attached();
-    ui_section_header("Find Writes / Reads", "Hardware-breakpoint debugger with full register & stack context");
-    ImGui::TextWrapped("Arms a CPU hardware breakpoint and records the exact instructions that touch this address. "
-                       "This is how you discover shared code (e.g. the ammo-decrement that hits every weapon). "
-                       "The tool becomes the target's debugger while running; click Stop to detach cleanly.");
+    if (app.vehWatchRunning && !app.rt.connected()) {
+        app.vehWatchRunning = false;
+        app.vehStatus = "runtime disconnected";
+    }
+    poll_veh_watch_hits(app);
+
+    ui_section_header("Find Writes / Reads", "Hardware-breakpoint debugger or opt-in in-process VEH+DR0 (ADR-053)");
+
+    const bool rtConnected = app.rt.connected();
+    const bool anyPending = app.watch.pending() || app.vehWatchRunning;
+    if (anyPending) ImGui::BeginDisabled();
+    ImGui::RadioButton("Hardware BP (default - legacy debugger)", &app.watchMode, 0);
+    ImGui::SameLine();
+    if (!rtConnected) ImGui::BeginDisabled();
+    ImGui::RadioButton("VEH+DR0 (in-process, no detach crash)", &app.watchMode, 1);
+    if (!rtConnected) ImGui::EndDisabled();
+    if (!rtConnected) ui_disabled_tooltip("Inject and connect umf_runtime.dll first to use in-process VEH+DR0.");
+    if (anyPending) ImGui::EndDisabled();
+    if (!rtConnected && app.watchMode == 1) app.watchMode = 0;
+
     ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.71f, 0.33f, 1.0f));
-    ImGui::TextWrapped("KNOWN LIMITATION: Find Writes is the only feature that uses Windows hardware breakpoints. "
-                       "In the debug-detach window, under heavy thread churn, Windows can deliver a breakpoint "
-                       "exception after the debugger has detached, which terminates the target process "
-                       "(STATUS_SINGLE_STEP). This is a documented Windows debug-API limitation (LLVM PR #115712, "
-                       "GDB windows-nat.c), not a HexForge defect. HexForge fails closed (no corruption, no forced "
-                       "detach with debt), but the target process can die. Measured: 1/40 native runs on an idle "
-                       "host, 5/40 under CPU contention. Do not point this at a process whose termination is "
-                       "unacceptable.");
-    ImGui::PopStyleColor();
-    // The acknowledgement is what makes risk explicit: clearing it disables Start
-    // again. BeginDisabled is the affordance; the explicit check is a belt-and-
-    // braces guard if a future change drops the disable.
-    ImGui::Checkbox("I understand Find Writes can terminate the target process, and accept that risk", &app.watchRiskAck);
+    if (app.watchMode == 0) {
+        ImGui::TextWrapped("Arms a CPU hardware breakpoint and records the exact instructions that touch this address. "
+                           "The tool becomes the target's debugger while running; click Stop to detach cleanly.");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.71f, 0.33f, 1.0f));
+        ImGui::TextWrapped("KNOWN LIMITATION: Hardware BP mode uses Windows DebugActiveProcess. In the debug-detach "
+                           "window under heavy thread churn, Windows can deliver a queued breakpoint exception after "
+                           "detach and terminate the target (STATUS_SINGLE_STEP, LLVM PR #115712). Measured: 1/40 "
+                           "idle, 5/40 under contention.");
+        ImGui::PopStyleColor();
+        ImGui::Checkbox("I understand Hardware BP Find Writes can terminate the target process, and accept that risk", &app.watchRiskAck);
+    } else {
+        ImGui::TextWrapped("VEH+DR0 in-process watch - no debugger attach - eliminates the A3 detach crash window. "
+                           "Registers a permanent first-chance VEH once and sweeps threads every 15 ms.");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.71f, 0.33f, 1.0f));
+        ImGui::TextWrapped("NOTE: Anti-tamper targets may detect DR0 via GetThreadContext or VEH list enumeration - "
+                           "do not use on anti-cheat targets. Once VEH+DR0 runs in a target, Stage B DLL unload is "
+                           "refused until the game exits (ADR-053).");
+        ImGui::PopStyleColor();
+    }
     ImGui::Separator();
     if (!attached) { ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Attach to a target first."); return; }
 
@@ -1099,40 +1192,77 @@ static void drawFindWrites(App& app) {
         ImGui::SetTooltip("Hardware data breakpoints can trap writes only, or reads and writes.\n"
                           "The second mode is how you find a flag that is read but never written.");
 
-    bool pending = app.watch.pending();
-    if (!pending) {
+    if (!anyPending) {
         const bool staticPe = app.target.is_static_pe();
-        const bool blockStart = !app.watchRiskAck || staticPe;
+        const bool blockStart = staticPe || (app.watchMode == 0 && !app.watchRiskAck) || (app.watchMode == 1 && !rtConnected);
         if (blockStart) ImGui::BeginDisabled();
-        const bool clicked = ImGui::Button("Start watching", ImVec2(140, 0));
+        const bool clicked = ui_primary_button("Start watching", ImVec2(140, 0));
         if (blockStart) ImGui::EndDisabled();
-        if (staticPe && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Static PE - live hardware breakpoints not available");
-        if (clicked && !app.watchRiskAck)
-            app.addlog("watch start refused: acknowledge the documented hardware-breakpoint risk first");
-        else if (clicked && app.watchAddr[0]) {
+        if (staticPe) ui_disabled_tooltip("Static PE - live hardware breakpoints not available");
+        if (clicked && app.watchAddr[0]) {
             uint64_t address = 0;
             std::string err;
-            if (!hx::parse_uint64(app.watchAddr, 16, address) || !address || address > UINTPTR_MAX)
+            if (!hx::parse_uint64(app.watchAddr, 16, address) || !address || address > UINTPTR_MAX) {
                 app.addlog("watch start failed: enter a complete nonzero hexadecimal address");
-            else if (!app.watch.start(app.target, static_cast<uintptr_t>(address), app.watchSize, app.watchWrite, err))
-                app.addlog("watch start failed: " + err);
-            else app.addlog("watch started @ " + std::string(app.watchAddr));
+            } else if (app.watchMode == 0) {
+                if (!app.watchRiskAck)
+                    app.addlog("watch start refused: acknowledge the documented hardware-breakpoint risk first");
+                else if (!app.watch.start(app.target, static_cast<uintptr_t>(address), app.watchSize, app.watchWrite, err))
+                    app.addlog("watch start failed: " + err);
+                else app.addlog("watch started (Hardware BP) @ " + std::string(app.watchAddr));
+            } else {
+                std::string cerr;
+                std::string caps = app.rt.call("caps", "null", cerr);
+                if (caps.find("\"vehWatch\":true") == std::string::npos) {
+                    app.addlog("vehWatchStart refused: connected runtime does not advertise vehWatch capability");
+                    app.toast("runtime does not support VEH+DR0");
+                } else {
+                    char params[160];
+                    snprintf(params, sizeof(params), "{\"address\":\"0x%llX\",\"size\":\"%d\",\"onWrite\":\"%s\"}",
+                             (unsigned long long)address, app.watchSize, app.watchWrite ? "true" : "false");
+                    std::string sres = app.rt.call("vehWatchStart", params, err);
+                    if (sres.find("\"ok\":true") != std::string::npos) {
+                        app.vehHits.clear();
+                        app.vehDropped = 0;
+                        app.vehWatchRunning = true;
+                        app.vehStatus = "watching (VEH+DR0 in-process)";
+                        app.addlog("vehWatchStart: in-process VEH+DR0 (no DebugActiveProcess) @ " + std::string(app.watchAddr));
+                    } else {
+                        app.addlog("vehWatchStart failed: " + (!err.empty() ? err : sres));
+                        app.toast("VEH watch start failed");
+                    }
+                }
+            }
         }
     } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.25f, 0.25f, 1));
-        if (ImGui::Button(app.watch.running() ? "Stop" : "Retry Stop", ImVec2(140, 0))) {
-            std::string error;
-            if (!app.watch.stop(&error)) app.addlog("watch stop retained recovery: " + error);
-            else app.addlog("watch stopped; debugger ownership released");
+        if (app.vehWatchRunning) {
+            if (ui_danger_button("Stop (VEH+DR0)", ImVec2(140, 0))) {
+                poll_veh_watch_hits(app);
+                std::string err;
+                std::string sres = app.rt.call("vehWatchStop", "null", err);
+                app.vehWatchRunning = false;
+                const bool verified = sres.find("\"verified\":true") != std::string::npos;
+                app.vehStatus = verified ? "stopped (DR0 baseline verified)" : "stopped (verify warning - see Log)";
+                app.addlog("vehWatchStop: " + app.vehStatus);
+            }
+        } else {
+            if (ui_danger_button(app.watch.running() ? "Stop" : "Retry Stop", ImVec2(140, 0))) {
+                std::string error;
+                if (!app.watch.stop(&error)) app.addlog("watch stop retained recovery: " + error);
+                else app.addlog("watch stopped; debugger ownership released");
+            }
         }
-        ImGui::PopStyleColor();
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", app.watch.status().c_str());
+    if (app.watchMode == 1 || app.vehWatchRunning)
+        ImGui::TextDisabled("%s%s", app.vehStatus.c_str(),
+                            app.vehDropped ? (" (dropped: " + std::to_string(app.vehDropped) + ")").c_str() : "");
+    else
+        ImGui::TextDisabled("%s", app.watch.status().c_str());
 
     ImGui::Separator();
-    auto hits = app.watch.hits();
+    auto hits = (app.watchMode == 1 || !app.vehHits.empty() && app.watch.hits().empty())
+                    ? app.vehHits : app.watch.hits();
     ImGui::Text("Instructions seen: %zu", hits.size());
     const auto xmm_low = [](const CONTEXT& c, int index) -> uint64_t {
         switch (index) {

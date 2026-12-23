@@ -12,6 +12,7 @@
  */
 
 #include "umf/umf.h"
+#include "core/hooks/umf_veh_watch.h"
 #include <tlhelp32.h>
 
 /* ── Shared runtime state (declared extern in umf.h) ── */
@@ -96,7 +97,7 @@ UMF_API DWORD WINAPI umf_runtime_start(LPVOID param) {
 /* ── Fail-closed runtime deactivate & verified unload (ADR-052) ──────────── */
 
 bool umf_runtime_veh_ever_registered(void) {
-    return false; /* wired to umf_veh_watch in ADR-053 */
+    return umf_veh_watch_ever_registered();
 }
 
 int umf_runtime_armed_summary(char* out_reason, size_t out_size) {
@@ -110,14 +111,15 @@ int umf_runtime_armed_summary(char* out_reason, size_t out_size) {
     int lua_armed = umf_lua_armed_count(lua_detail, sizeof(lua_detail));
     int trace_armed = umf_trace_active() ? 1 : 0;
     int hwbp_armed = umf_hwbp_active_count();
-    int total = installed_hooks + lua_armed + trace_armed + hwbp_armed;
+    int veh_armed = umf_veh_watch_active() ? 1 : 0;
+    int total = installed_hooks + lua_armed + trace_armed + hwbp_armed + veh_armed;
     if (out_reason && out_size > 0) {
         if (total == 0) {
             out_reason[0] = '\0';
         } else {
             snprintf(out_reason, out_size,
-                     "%d armed (%d registry hook(s), %d trace, %d hwbp%s%s)",
-                     total, installed_hooks, trace_armed, hwbp_armed,
+                     "%d armed (%d registry hook(s), %d trace, %d hwbp, %d veh-watch%s%s)",
+                     total, installed_hooks, trace_armed, hwbp_armed, veh_armed,
                      lua_detail[0] ? ", " : "", lua_detail);
         }
     }

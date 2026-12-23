@@ -15,6 +15,7 @@
  */
 
 #include "umf/umf.h"
+#include "../core/hooks/umf_veh_watch.h"
 #include "../overlay/umf_overlay_model.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -462,10 +463,77 @@ static void handle_request(const char* line) {    char id[64];
     } else if (strcmp(method, "caps") == 0) {
         char res[192];
         snprintf(res, sizeof(res),
-                 "{\"version\":\"%s\",\"unload\":true,\"vehWatch\":false,\"vehRegistered\":%s}",
+                 "{\"version\":\"%s\",\"unload\":true,\"vehWatch\":true,\"vehRegistered\":%s}",
                  UMF_VERSION_STRING,
                  umf_runtime_veh_ever_registered() ? "true" : "false");
         send_result(id, res);
+
+    } else if (strcmp(method, "vehWatchStart") == 0) {
+        if (InterlockedCompareExchange(&g_draining, 0, 0) != 0) {
+            send_error(id, -32000, "runtime is deactivating");
+            return;
+        }
+        char addr_s[64] = {0}, size_s[16] = {0}, onw_s[16] = {0};
+        json_get_string(line, "address", addr_s, sizeof(addr_s));
+        json_get_string(line, "size", size_s, sizeof(size_s));
+        json_get_string(line, "onWrite", onw_s, sizeof(onw_s));
+        unsigned long long addr = strtoull(addr_s, NULL, 0);
+        size_t sz = size_s[0] ? (size_t)strtoull(size_s, NULL, 10) : 4;
+        bool on_write = !(strcmp(onw_s, "0") == 0 || strcmp(onw_s, "false") == 0);
+        char verr[192] = {0};
+        if (!umf_veh_watch_start((uintptr_t)addr, sz, on_write, verr, sizeof(verr))) {
+            send_error(id, -32000, verr[0] ? verr : "vehWatchStart failed");
+            return;
+        }
+        send_result(id, "{\"ok\":true,\"mode\":\"veh_dr0\"}");
+
+    } else if (strcmp(method, "vehWatchStop") == 0) {
+        bool verified = false;
+        umf_veh_watch_stop(&verified);
+        size_t total = 0;
+        uint64_t dropped = 0;
+        umf_veh_watch_poll(0, NULL, 0, &total, &dropped);
+        char res[192];
+        snprintf(res, sizeof(res),
+                 "{\"ok\":true,\"verified\":%s,\"total\":%zu,\"dropped\":%llu}",
+                 verified ? "true" : "false", total, (unsigned long long)dropped);
+        send_result(id, res);
+
+    } else if (strcmp(method, "vehWatchPoll") == 0) {
+        char cur_s[32] = {0};
+        json_get_string(line, "cursor", cur_s, sizeof(cur_s));
+        size_t cursor = cur_s[0] ? (size_t)strtoull(cur_s, NULL, 10) : 0;
+        UmfVehHit batch[32];
+        size_t total = 0;
+        uint64_t dropped = 0;
+        size_t n = umf_veh_watch_poll(cursor, batch, 32, &total, &dropped);
+        char* out = (char*)malloc(48 * 1024);
+        if (!out) { send_error(id, -32603, "oom"); return; }
+        size_t pos = 0;
+        pos += (size_t)snprintf(out + pos, 48 * 1024 - pos,
+                                "{\"active\":%s,\"total\":%zu,\"dropped\":%llu,\"nextCursor\":%zu,\"hits\":[",
+                                umf_veh_watch_active() ? "true" : "false",
+                                total, (unsigned long long)dropped, cursor + n);
+        for (size_t i = 0; i < n && pos + 512 < 48 * 1024; ++i) {
+            const UmfVehHit* h = &batch[i];
+            pos += (size_t)snprintf(out + pos, 48 * 1024 - pos,
+                "%s{\"rip\":\"%llX\",\"tid\":%u,\"count\":%u,"
+                "\"rcx\":\"%llX\",\"rdx\":\"%llX\",\"r8\":\"%llX\",\"r9\":\"%llX\",\"rsp\":\"%llX\","
+                "\"xmm0\":\"%llX\",\"xmm1\":\"%llX\",\"xmm2\":\"%llX\",\"xmm3\":\"%llX\","
+                "\"stack\":[\"%llX\",\"%llX\",\"%llX\",\"%llX\"],\"stackCount\":%u}",
+                i ? "," : "",
+                (unsigned long long)h->rip, h->tid, h->count,
+                (unsigned long long)h->rcx, (unsigned long long)h->rdx,
+                (unsigned long long)h->r8, (unsigned long long)h->r9, (unsigned long long)h->rsp,
+                (unsigned long long)h->xmm0, (unsigned long long)h->xmm1,
+                (unsigned long long)h->xmm2, (unsigned long long)h->xmm3,
+                (unsigned long long)h->stack[0], (unsigned long long)h->stack[1],
+                (unsigned long long)h->stack[2], (unsigned long long)h->stack[3],
+                h->stack_count);
+        }
+        snprintf(out + pos, 48 * 1024 - pos, "]}");
+        send_result(id, out);
+        free(out);
 
     } else if (strcmp(method, "runtimeUnload") == 0) {
         if (InterlockedCompareExchange(&g_eval_busy, 0, 0) != 0) {

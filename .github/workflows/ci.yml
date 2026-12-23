@@ -190,6 +190,12 @@ jobs:
       - name: Injection ownership suite
         run: .\build\RelWithDebInfo\hexforge_injection_test.exe
 
+      - name: Runtime unload suite
+        run: .\build\RelWithDebInfo\hexforge_runtime_unload_test.exe
+
+      - name: VEH+DR0 watch stress suite
+        run: .\build\RelWithDebInfo\hexforge_veh_watch_native_test.exe
+
       - name: Code-write probe
         run: .\build\RelWithDebInfo\hexforge_code_write_probe.exe
 

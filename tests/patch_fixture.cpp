@@ -212,9 +212,59 @@ int run_practice() {
 
 } // namespace
 
+// Dedicated target mode for hexforge_veh_watch_native_test (ADR-053):
+// exposes a volatile uint32_t cell hammered by 2 persistent writer threads
+// plus a churn thread that spawns short-lived (70 ms) writer threads.
+static volatile uint32_t g_vehCell = 0;
+static volatile LONG     g_vehStop = 0;
+
+static DWORD WINAPI veh_persistent_writer(LPVOID) {
+    uint32_t v = 1;
+    while (InterlockedCompareExchange(&g_vehStop, 0, 0) == 0) {
+        g_vehCell = ++v;
+        Sleep(1);
+    }
+    return 0;
+}
+
+static DWORD WINAPI veh_short_lived_writer(LPVOID) {
+    ULONGLONG end = GetTickCount64() + 70;
+    uint32_t v = 1000;
+    while (GetTickCount64() < end && InterlockedCompareExchange(&g_vehStop, 0, 0) == 0) {
+        g_vehCell = ++v;
+        Sleep(5);
+    }
+    return 0;
+}
+
+static DWORD WINAPI veh_churn_spawner(LPVOID) {
+    while (InterlockedCompareExchange(&g_vehStop, 0, 0) == 0) {
+        HANDLE t = CreateThread(nullptr, 0, veh_short_lived_writer, nullptr, 0, nullptr);
+        if (t) { WaitForSingleObject(t, 500); CloseHandle(t); }
+        Sleep(30);
+    }
+    return 0;
+}
+
+static int run_veh_target() {
+    std::printf("CELL=0x%llX\n", (unsigned long long)(uintptr_t)&g_vehCell);
+    std::fflush(stdout);
+    HANDLE w1 = CreateThread(nullptr, 0, veh_persistent_writer, nullptr, 0, nullptr);
+    HANDLE w2 = CreateThread(nullptr, 0, veh_persistent_writer, nullptr, 0, nullptr);
+    HANDLE ch = CreateThread(nullptr, 0, veh_churn_spawner, nullptr, 0, nullptr);
+    Sleep(60000);
+    InterlockedExchange(&g_vehStop, 1);
+    if (w1) { WaitForSingleObject(w1, 1000); CloseHandle(w1); }
+    if (w2) { WaitForSingleObject(w2, 1000); CloseHandle(w2); }
+    if (ch) { WaitForSingleObject(ch, 1000); CloseHandle(ch); }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (GetEnvironmentVariableW(L"HX_FIXTURE_STEP_TRACE", nullptr, 0) > 0)
         AddVectoredExceptionHandler(1, step_trace);
+    if (argc == 2 && argv && argv[1] && std::strcmp(argv[1], "--veh-target") == 0)
+        return run_veh_target();
     // No arguments (or --practice) means the disposable practice target, so the
     // manual tester can start it by double-clicking the exe.
     if (argc == 1 || (argc == 2 && argv && argv[1] && std::strcmp(argv[1], "--practice") == 0))

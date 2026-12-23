@@ -20,7 +20,26 @@
  */
 
 #include "umf/umf.h"
+#include "umf/umf_dr_slots.h"
 #include <tlhelp32.h>
+
+/* Shared process-wide DR0-DR3 slot owner table (ADR-053). */
+static volatile LONG g_dr_slot_owners[4] = {0, 0, 0, 0};
+
+bool umf_dr_slot_try_claim(int slot, int owner) {
+    if (slot < 0 || slot >= 4 || owner == UMF_DR_OWNER_NONE) return false;
+    return InterlockedCompareExchange(&g_dr_slot_owners[slot], (LONG)owner, UMF_DR_OWNER_NONE) == UMF_DR_OWNER_NONE;
+}
+
+void umf_dr_slot_release(int slot, int owner) {
+    if (slot < 0 || slot >= 4) return;
+    InterlockedCompareExchange(&g_dr_slot_owners[slot], UMF_DR_OWNER_NONE, (LONG)owner);
+}
+
+int umf_dr_slot_owner(int slot) {
+    if (slot < 0 || slot >= 4) return UMF_DR_OWNER_NONE;
+    return (int)InterlockedCompareExchange(&g_dr_slot_owners[slot], 0, 0);
+}
 
 #define UMF_MAX_HWBP 4
 #define UMF_EFLAGS_RF 0x00010000u   /* Resume Flag */
@@ -159,9 +178,9 @@ bool umf_hook_hwbp(void* target, void* hook, UmfHwbpLocation* out_loc) {
             UMF_WARN("HW breakpoint already set on %p", target);
             return false;
         }
-        if (slot < 0 && !g_hwbp[i].active) slot = i;
+        if (slot < 0 && !g_hwbp[i].active && umf_dr_slot_owner(i) == UMF_DR_OWNER_NONE) slot = i;
     }
-    if (slot < 0) {
+    if (slot < 0 || !umf_dr_slot_try_claim(slot, UMF_DR_OWNER_HWBP)) {
         ReleaseSRWLockExclusive(&g_hwbp_lock);
         UMF_ERROR("All %d hardware breakpoints are in use", UMF_MAX_HWBP);
         return false;
@@ -170,6 +189,7 @@ bool umf_hook_hwbp(void* target, void* hook, UmfHwbpLocation* out_loc) {
     if (!g_veh) {
         g_veh = AddVectoredExceptionHandler(1, umf_hwbp_veh);
         if (!g_veh) {
+            umf_dr_slot_release(slot, UMF_DR_OWNER_HWBP);
             ReleaseSRWLockExclusive(&g_hwbp_lock);
             UMF_ERROR("AddVectoredExceptionHandler failed: %lu", GetLastError());
             return false;
@@ -198,6 +218,7 @@ bool umf_unhook_hwbp(const UmfHwbpLocation* loc) {
     g_hwbp[loc->slot].active = false;
     g_hwbp[loc->slot].target = NULL;
     g_hwbp[loc->slot].hook   = NULL;
+    umf_dr_slot_release(loc->slot, UMF_DR_OWNER_HWBP);
 
     bool any = false;
     for (int i = 0; i < UMF_MAX_HWBP; i++) if (g_hwbp[i].active) any = true;

@@ -120,6 +120,11 @@ bool install_auto_detour(App& app, uintptr_t site) {
     // A live Find Writes watch holds the debugger mutation barrier, so a code
     // patch cannot be installed until it is stopped. Say so plainly instead of
     // letting the allocator fail with an opaque "could not allocate a cave".
+    if (app.vehWatchRunning) {
+        app.addlog("detour refused: an in-process VEH+DR0 Find Writes watch is active; stop the watch first");
+        app.toast("stop VEH+DR0 watch first");
+        return false;
+    }
     if (hx::debugger_process_reserved(app.target.pid())) {
         app.addlog("detour: a Find Writes/debugger session is still active; stop the watch first "
                    "(the target must be free of a live hardware-watch barrier before patching code)");

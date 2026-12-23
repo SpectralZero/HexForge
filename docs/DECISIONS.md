@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-053](#adr-053) | Opt-in in-process VEH + DR0 Find Writes with permanent VEH and shared DR slot arbitration | Accepted |
 | [ADR-052](#adr-052) | Fail-closed runtime deactivate (Stage A) and verified DLL unload (Stage B) | Accepted |
 | [ADR-051](#adr-051) | .hxproj session workspace with reference-only canonical files and hard freeze sanitization | Accepted |
 | [ADR-050](#adr-050) | External symbol import (.map, Ghidra JSON, Il2CppDumper script.json) | Accepted |
@@ -60,6 +61,45 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-053"></a>
+## ADR-053 — Opt-in in-process VEH + DR0 Find Writes with permanent VEH and shared DR slot arbitration
+
+- **Date:** 2026-12-23
+- **Status:** Accepted
+- **Context:** Hardware BP Find Writes (`DebugActiveProcess`) is exposed to the
+  documented Windows debug-detach window (`STATUS_SINGLE_STEP`, LLVM PR #115712)
+  under heavy thread churn. Replacing it naively with `DLL_THREAD_ATTACH` +
+  `RemoveVectoredExceptionHandler` fails because `GetThreadContext` on the
+  current thread returns an invalid context under the loader lock and removing
+  a VEH while a `#DB` is kernel-queued recreates the same crash.
+- **Decision:** Add an explicit **opt-in** in-process VEH + DR0 watch
+  (`src/core/hooks/umf_veh_watch.c`, `include/umf/umf_dr_slots.h`) exposed via
+  IPC (`vehWatchStart` / `vehWatchStop` / `vehWatchPoll`) while keeping
+  Hardware BP as the default fallback:
+  - Shared `DR0`–`DR3` slot-owner table between `umf_hwbp.c` and
+    `umf_veh_watch.c`, plus shared DR7 length/RW encoding.
+  - Dedicated 15 ms sweep worker tracking armed threads by `HANDLE` + `TID`,
+    skipping self, saving/restoring exact per-thread `Dr0`/`Dr7` baselines,
+    refusing threads with `(Dr7 & 3) != 0`, holding zero locks while suspended.
+  - Permanent first-chance VEH registered once (zero locks/allocs/CRT in the
+    handler; owns only `EXCEPTION_SINGLE_STEP` with `Dr6.B0` and owned DR0;
+    captures exact post-instruction `Rip`, registers, `Xmm0..3`, and SEH-guarded
+    4-qword `[Rsp]` stack snapshot into a 256-entry coalesced ring).
+  - Stop restores baselines with readback verification and enters a bounded
+    draining state; once a VEH has been registered in a target, Stage B DLL
+    unload refuses cleanly (staying in Stage A until target exit).
+  - Studio blocks concurrent code patches, trainer ticks, target switches, and
+    de-inject while a VEH watch is active.
+- **Consequences:** 40/40 tight-loop stress iterations survive with zero
+  `STATUS_SINGLE_STEP` deaths and full hit-evidence parity. Short-lived threads
+  created and destroyed within one 15 ms sweep interval may be missed; anti-tamper
+  targets may detect DR0/VEH.
+- **Alternatives:** `DLL_THREAD_ATTACH` arming (rejected: invalid context +
+  loader lock); `RemoveVectoredExceptionHandler` on stop (rejected: late-`#DB`
+  crash); hooking `NtCreateThreadEx` (deferred to its own ADR if ever needed).
 
 ---
 

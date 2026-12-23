@@ -139,7 +139,7 @@ void draw_runtime_tab(App& app) {    if (ImGui::Button("Refresh runtimes")) app.
                 blockReason = std::to_string(studioArmed) + " Studio patch(es)/script(s) still armed - disable them first";
             else if (!app.target.exec_allocations().empty())
                 blockReason = "Studio-owned retained code caves exist (ADR-013 forbids freeing caves before target exit)";
-            else if (app.watch.pending() || app.target.debugger_status().pending())
+            else if (app.watch.pending() || app.vehWatchRunning || app.target.debugger_status().pending())
                 blockReason = "Find Writes / debugger reservation is still active - stop it first";
             else if (app.traceRunning)
                 blockReason = "call tracer is still running - stop trace first";

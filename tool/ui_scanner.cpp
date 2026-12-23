@@ -64,7 +64,7 @@ void draw_targets(App& app) {
             app.addlog("switch refused: current process liveness is unknown - " + err);
         } else if (life != hx::TargetLife::Exited &&
                    ((life == hx::TargetLife::Running && app.target.pid() == app.selectedPid) || ownedCode ||
-                    app.watch.pending() || app.target.debugger_status().pending())) {
+                    app.watch.pending() || app.vehWatchRunning || app.target.debugger_status().pending())) {
             if (app.target.pid() == app.selectedPid) {
                 app.addlog("already attached to this process");
                 app.toast("already attached - no reattach needed");
@@ -145,7 +145,7 @@ void draw_targets(App& app) {
         if (!chosen.empty()) {
             bool ownedCode = !app.aaActive.empty() || !app.patches.empty();
             for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) ownedCode = true;
-            if (ownedCode || app.watch.pending() || app.target.debugger_status().pending()) {
+            if (ownedCode || app.watch.pending() || app.vehWatchRunning || app.target.debugger_status().pending()) {
                 app.addlog("PE open refused: disable active code patches and stop Find Writes first");
                 app.toast("disable active patches first");
             } else {
