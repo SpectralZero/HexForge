@@ -74,8 +74,19 @@ static bool create_rtv() {
     return true;
 }
 
+/* ── Atomic in-flight drain gate for safe teardown (ADR-052) ── */
+static volatile LONG g_overlay_inflight  = 0;
+static volatile LONG g_overlay_quiescing = 0;
+static HWND          g_probe_hwnd        = nullptr;
+
 /* ── WndProc subclass ── */
 static LRESULT CALLBACK hk_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    InterlockedIncrement(&g_overlay_inflight);
+    WNDPROC orig = g_orig_wndproc;
+    if (InterlockedCompareExchange(&g_overlay_quiescing, 0, 0) != 0) {
+        InterlockedDecrement(&g_overlay_inflight);
+        return orig ? CallWindowProcW(orig, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+    }
     if (g_active && g_ready)
         ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp);
 
@@ -85,21 +96,35 @@ static LRESULT CALLBACK hk_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN:
             case WM_RBUTTONUP:   case WM_MBUTTONDOWN: case WM_MBUTTONUP:
             case WM_MOUSEWHEEL:  case WM_MOUSEMOVE:
-                if (io.WantCaptureMouse) return 1;
+                if (io.WantCaptureMouse) {
+                    InterlockedDecrement(&g_overlay_inflight);
+                    return 1;
+                }
                 break;
             case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR:
             case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-                if (io.WantCaptureKeyboard) return 1;
+                if (io.WantCaptureKeyboard) {
+                    InterlockedDecrement(&g_overlay_inflight);
+                    return 1;
+                }
                 break;
             default: break;
         }
     }
-    return CallWindowProcW(g_orig_wndproc, h, msg, wp, lp);
+    LRESULT res = orig ? CallWindowProcW(orig, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+    InterlockedDecrement(&g_overlay_inflight);
+    return res;
 }
 
 /* ── Present hook ── */
 static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
                                             UINT flags) {
+    InterlockedIncrement(&g_overlay_inflight);
+    if (InterlockedCompareExchange(&g_overlay_quiescing, 0, 0) != 0) {
+        HRESULT hr = g_orig_present(sc, sync, flags);
+        InterlockedDecrement(&g_overlay_inflight);
+        return hr;
+    }
     static LONG presentCount = 0;
     if (InterlockedIncrement(&presentCount) == 1)
         UMF_INFO("Overlay: first Present reached the hook");
@@ -180,19 +205,28 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
         }
     }
 
-    return g_orig_present(sc, sync, flags);
+    HRESULT hr = g_orig_present(sc, sync, flags);
+    InterlockedDecrement(&g_overlay_inflight);
+    return hr;
 }
 
 /* ── ResizeBuffers hook ── */
 static HRESULT STDMETHODCALLTYPE hk_resize(IDXGISwapChain* sc, UINT count,
                                            UINT w, UINT h, DXGI_FORMAT fmt,
                                            UINT flags) {
+    InterlockedIncrement(&g_overlay_inflight);
+    if (InterlockedCompareExchange(&g_overlay_quiescing, 0, 0) != 0) {
+        HRESULT hr = g_orig_resize(sc, count, w, h, fmt, flags);
+        InterlockedDecrement(&g_overlay_inflight);
+        return hr;
+    }
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
     HRESULT hr = g_orig_resize(sc, count, w, h, fmt, flags);
     if (g_ready) {
         create_rtv();
         if (w && h) ImGui::GetIO().DisplaySize = ImVec2((float)w, (float)h);
     }
+    InterlockedDecrement(&g_overlay_inflight);
     return hr;
 }
 
@@ -222,36 +256,90 @@ bool umf_overlay_dx11_init(void* swapchain, void* hwnd) {
     }
 
     g_active = true;
+    InterlockedExchange(&g_overlay_quiescing, 0);
     UMF_INFO("DX11 overlay installed (Present/ResizeBuffers hooked)");
     return true;
 }
 
 void umf_overlay_dx11_shutdown(void) {
-    if (!g_active) return;
+    InterlockedExchange(&g_overlay_quiescing, 1);
+    if (g_active) {
+        g_active = false;
 
+        if (g_hwnd && g_orig_wndproc) {
+            SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_orig_wndproc);
+            g_orig_wndproc = nullptr;
+        }
+
+        if (g_ready) {
+            ImGui_ImplDX11_Shutdown();
+            if (g_hwnd) ImGui_ImplWin32_Shutdown();
+            ImGui::DestroyContext();
+            g_ready = false;
+        }
+
+        if (g_rtv)      { g_rtv->Release();      g_rtv = nullptr; }
+        if (g_context)  { g_context->Release();  g_context = nullptr; }
+        if (g_device)   { g_device->Release();   g_device = nullptr; }
+
+        umf_unhook_vtable(&g_loc_resize);
+        umf_unhook_vtable(&g_loc_present);
+
+        g_swapchain = nullptr;
+        g_hwnd = nullptr;
+        UMF_INFO("DX11 overlay removed");
+    }
+    if (g_probe_hwnd) {
+        DestroyWindow(g_probe_hwnd);
+        g_probe_hwnd = nullptr;
+        UnregisterClassW(L"UmfOverlayProbe", GetModuleHandleW(nullptr));
+    }
+}
+
+int umf_overlay_dx11_inflight_count(void) {
+    return (int)InterlockedCompareExchange(&g_overlay_inflight, 0, 0);
+}
+
+bool umf_overlay_dx11_quiesce(uint32_t timeout_ms) {
+    InterlockedExchange(&g_overlay_quiescing, 1);
     g_active = false;
-
+    /* Restore vtable slots and WndProc first so no new calls enter hooks. */
     if (g_hwnd && g_orig_wndproc) {
         SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_orig_wndproc);
         g_orig_wndproc = nullptr;
     }
-
-    if (g_ready) {
-        ImGui_ImplDX11_Shutdown();
-        if (g_hwnd) ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        g_ready = false;
-    }
-
-    if (g_rtv)      { g_rtv->Release();      g_rtv = nullptr; }
-    if (g_context)  { g_context->Release();  g_context = nullptr; }
-    if (g_device)   { g_device->Release();   g_device = nullptr; }
-
     umf_unhook_vtable(&g_loc_resize);
     umf_unhook_vtable(&g_loc_present);
 
-    g_swapchain = nullptr;
-    UMF_INFO("DX11 overlay removed");
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+    while (InterlockedCompareExchange(&g_overlay_inflight, 0, 0) > 0 &&
+           GetTickCount64() < deadline) {
+        Sleep(5);
+    }
+    bool drained = (InterlockedCompareExchange(&g_overlay_inflight, 0, 0) == 0);
+    if (drained) {
+        if (g_ready) {
+            ImGui_ImplDX11_Shutdown();
+            if (g_hwnd) ImGui_ImplWin32_Shutdown();
+            ImGui::DestroyContext();
+            g_ready = false;
+        }
+        if (g_rtv)      { g_rtv->Release();      g_rtv = nullptr; }
+        if (g_context)  { g_context->Release();  g_context = nullptr; }
+        if (g_device)   { g_device->Release();   g_device = nullptr; }
+        g_swapchain = nullptr;
+        g_hwnd = nullptr;
+        if (g_probe_hwnd) {
+            DestroyWindow(g_probe_hwnd);
+            g_probe_hwnd = nullptr;
+            UnregisterClassW(L"UmfOverlayProbe", GetModuleHandleW(nullptr));
+        }
+        UMF_INFO("DX11 overlay quiesced and removed cleanly");
+    } else {
+        UMF_WARN("DX11 overlay quiesce timed out with %d call(s) still in flight",
+                 umf_overlay_dx11_inflight_count());
+    }
+    return drained;
 }
 
 void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn) { g_frame_cb = fn; }
@@ -305,18 +393,17 @@ bool umf_overlay_dx11_auto_init() {
      * the desktop window as a swapchain output with DXGI_ERROR_INVALID_CALL, which
      * made the probe device fail and the overlay never arm. A tiny hidden window
      * of our own is the reliable target for the throwaway swapchain. */
-    static HWND probe = nullptr;
-    if (!probe) {
+    if (!g_probe_hwnd) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = DefWindowProcW;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"UmfOverlayProbe";
         RegisterClassExW(&wc);   // idempotent enough; ignore ERROR_CLASS_ALREADY_EXISTS
-        probe = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
-                                0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+        g_probe_hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                       0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
     }
-    if (!probe) {
+    if (!g_probe_hwnd) {
         UMF_ERROR("Overlay: could not create the probe window (%lu)", GetLastError());
         return false;
     }
@@ -325,7 +412,7 @@ bool umf_overlay_dx11_auto_init() {
     desc.BufferCount = 1;
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.OutputWindow = probe;
+    desc.OutputWindow = g_probe_hwnd;
     desc.SampleDesc.Count = 1;
     desc.Windowed = TRUE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;

@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-052](#adr-052) | Fail-closed runtime deactivate (Stage A) and verified DLL unload (Stage B) | Accepted |
 | [ADR-051](#adr-051) | .hxproj session workspace with reference-only canonical files and hard freeze sanitization | Accepted |
 | [ADR-050](#adr-050) | External symbol import (.map, Ghidra JSON, Il2CppDumper script.json) | Accepted |
 | [ADR-049](#adr-049) | FF 15 / FF 25 indirect-call XREFs for IAT imports | Accepted |
@@ -59,6 +60,38 @@ rediscovering the constraints.
 | [ADR-003](#adr-003) | Lua hooks are observational; force-return is integer-only | Accepted |
 | [ADR-002](#adr-002) | Cave publication admits only a proven leaf body | Superseded in part by ADR-025 |
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
+
+---
+
+<a id="adr-052"></a>
+## ADR-052 — Fail-closed runtime deactivate (Stage A) and verified DLL unload (Stage B)
+
+- **Date:** 2026-12-23
+- **Status:** Accepted
+- **Context:** Previously `umf_runtime.dll` stayed active in a target until
+  process exit, keeping its DX11 overlay and IPC pipe alive. Naive
+  `FreeLibraryAndExitThread` on unload is unsafe when hooks, raw Lua patches,
+  in-flight `Present`/`WndProc` calls, Studio-owned retained caves (ADR-013),
+  or an in-process VEH exist.
+- **Decision:** Split `runtimeUnload` into a strict fail-closed armed gate
+  (checking Studio patches/caves/scripts/watch/trace AND runtime hook registry,
+  Lua hooks, speedhack, trace, HWBP hooks, `umf.nop` undo ring, and a new
+  bounded ledger for `umf.detour`/`umf.protect`) followed by two stages:
+  - **Stage A (always safe):** drain IPC response, stop IPC, destroy the Lua
+    sandbox (`umf_lua_shutdown`), quiesce DX11 `Present`/`ResizeBuffers`/`WndProc`
+    via an atomic in-flight counter (`umf_overlay_dx11_quiesce`), destroy the
+    probe window/class, clear overlay rows, and stop the DLL watchdog.
+  - **Stage B (verified unload):** run `FreeLibraryAndExitThread` (via
+    `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)`) ONLY if zero
+    armed state, zero Studio retained caves, zero VEH ever registered, zero
+    in-flight overlay calls, zero active/pending trampoline slots, and zero
+    other thread RIP inside the runtime image. Otherwise remain cleanly in
+    Stage A and report honestly that the DLL remains mapped until target exit.
+  Studio-owned retained caves are NEVER freed.
+- **Consequences:** Operators can deactivate/unload the runtime and re-inject
+  across sessions without crashing the target or violating ADR-013.
+- **Alternatives:** Unconditional `FreeLibraryAndExitThread` (rejected: races
+  in-flight `Present`/`WndProc` and violates ADR-013 / VEH lifetime safety).
 
 ---
 

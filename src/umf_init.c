@@ -12,6 +12,7 @@
  */
 
 #include "umf/umf.h"
+#include <tlhelp32.h>
 
 /* ── Shared runtime state (declared extern in umf.h) ── */
 UmfTrampolinePool   g_trampoline_pool;
@@ -87,11 +88,155 @@ UMF_API DWORD WINAPI umf_runtime_start(LPVOID param) {
     (void)param;
     umf_log_init(NULL);   /* default log dir (next to this module) */
     umf_init();           /* pre-flight + start the IPC pipe server */
-    /* Arm the in-game overlay now, on this thread, not from the loader lock. It
-     * hooks the shared DXGI Present vtable via a throwaway device and stays inert
-     * until the target actually presents; the row list is pushed by Studio over
-     * IPC. Failing to arm (e.g. a non-D3D target or a protected vtable page) is not
-     * fatal: the runtime is still fully usable for scanning/patching. */
+    if (!umf_ipc_is_running()) umf_ipc_start();
     umf_overlay_dx11_auto_init();
     return 0;
+}
+
+/* ── Fail-closed runtime deactivate & verified unload (ADR-052) ──────────── */
+
+bool umf_runtime_veh_ever_registered(void) {
+    return false; /* wired to umf_veh_watch in ADR-053 */
+}
+
+int umf_runtime_armed_summary(char* out_reason, size_t out_size) {
+    UmfHookInfo hooks[128];
+    int reg_count = umf_hook_list(hooks, 128);
+    int installed_hooks = 0;
+    for (int i = 0; i < reg_count; i++) {
+        if (hooks[i].installed) installed_hooks++;
+    }
+    char lua_detail[160] = {0};
+    int lua_armed = umf_lua_armed_count(lua_detail, sizeof(lua_detail));
+    int trace_armed = umf_trace_active() ? 1 : 0;
+    int hwbp_armed = umf_hwbp_active_count();
+    int total = installed_hooks + lua_armed + trace_armed + hwbp_armed;
+    if (out_reason && out_size > 0) {
+        if (total == 0) {
+            out_reason[0] = '\0';
+        } else {
+            snprintf(out_reason, out_size,
+                     "%d armed (%d registry hook(s), %d trace, %d hwbp%s%s)",
+                     total, installed_hooks, trace_armed, hwbp_armed,
+                     lua_detail[0] ? ", " : "", lua_detail);
+        }
+    }
+    return total;
+}
+
+static bool any_other_thread_rip_in_module(uintptr_t mod_base, size_t mod_size) {
+    DWORD self_pid = GetCurrentProcessId();
+    DWORD self_tid = GetCurrentThreadId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true; /* fail closed */
+
+    bool inside = false;
+    THREADENTRY32 te;
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != self_pid || te.th32ThreadID == self_tid)
+                continue;
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            if (SuspendThread(th) != (DWORD)-1) {
+                CONTEXT ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(th, &ctx)) {
+#if defined(_M_X64) || defined(__x86_64__)
+                    uintptr_t rip = (uintptr_t)ctx.Rip;
+#else
+                    uintptr_t rip = (uintptr_t)ctx.Eip;
+#endif
+                    if (rip >= mod_base && rip - mod_base < mod_size) {
+                        inside = true;
+                    }
+                }
+                ResumeThread(th);
+            }
+            CloseHandle(th);
+        } while (!inside && Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    return inside;
+}
+
+static volatile LONG g_unload_in_progress = 0;
+
+static DWORD WINAPI runtime_deactivate_worker(LPVOID param) {
+    bool allow_stage_b = (param != NULL);
+
+    /* Let the JSON-RPC response drain to Studio before closing the pipe. */
+    Sleep(40);
+
+    /* Stage A (always safe): stop IPC, shut down Lua, quiesce overlay, stop watchdog. */
+    umf_ipc_stop();
+    umf_lua_shutdown();
+    bool overlay_drained = umf_overlay_dx11_quiesce(500);
+    umf_overlay_model_clear();
+    umf_dll_watchdog_stop();
+
+    /* Reclaim any PENDING_FREE trampoline slots (ADR-011 1s grace + RIP check)
+     * before deciding whether Stage B unload is provably safe. */
+    if (allow_stage_b && umf_trampoline_pool_has_live_slots(&g_trampoline_pool)) {
+        for (int gc_try = 0; gc_try < 12; ++gc_try) {
+            umf_trampoline_gc(&g_trampoline_pool);
+            if (!umf_trampoline_pool_has_live_slots(&g_trampoline_pool)) break;
+            Sleep(110);
+        }
+    }
+
+    if (!allow_stage_b || !overlay_drained || umf_runtime_veh_ever_registered() ||
+        umf_runtime_armed_summary(NULL, 0) > 0 ||
+        umf_trampoline_pool_has_live_slots(&g_trampoline_pool)) {
+        UMF_INFO("Runtime deactivated (Stage A complete; DLL remains mapped until process exit)");
+        InterlockedExchange(&g_unload_in_progress, 0);
+        return 0;
+    }
+
+    /* Stage B (verified unload): verify no live thread RIP is inside our image. */
+    HMODULE hMod = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            (LPCWSTR)(const void*)&umf_runtime_start, &hMod) || !hMod) {
+        InterlockedExchange(&g_unload_in_progress, 0);
+        return 0;
+    }
+
+    /* Read SizeOfImage from our own PE header. */
+    uintptr_t mod_base = (uintptr_t)hMod;
+    size_t mod_size = 0;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)mod_base;
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 4096) {
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(mod_base + (size_t)dos->e_lfanew);
+        if (nt->Signature == IMAGE_NT_SIGNATURE) mod_size = nt->OptionalHeader.SizeOfImage;
+    }
+
+    if (!mod_size || any_other_thread_rip_in_module(mod_base, mod_size)) {
+        UMF_WARN("Runtime Stage B unload deferred: another thread RIP is inside module image");
+        FreeLibrary(hMod); /* balance GetModuleHandleExW */
+        InterlockedExchange(&g_unload_in_progress, 0);
+        return 0;
+    }
+
+    umf_trampoline_pool_destroy(&g_trampoline_pool);
+    g_umf_initialized = false;
+    UMF_INFO("Runtime Stage B verified unload executing FreeLibraryAndExitThread");
+
+    /* Drop the extra ref from GetModuleHandleExW (refcount 2 -> 1), then
+     * atomically drop the final ref (1 -> 0) and exit this thread. */
+    FreeLibrary(hMod);
+    FreeLibraryAndExitThread(hMod, 0);
+    return 0;
+}
+
+void umf_runtime_begin_deactivate_and_unload(bool allow_stage_b) {
+    if (InterlockedCompareExchange(&g_unload_in_progress, 1, 0) != 0) return;
+    HANDLE th = CreateThread(NULL, 0, runtime_deactivate_worker,
+                             allow_stage_b ? (LPVOID)(uintptr_t)1 : NULL, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        InterlockedExchange(&g_unload_in_progress, 0);
+    }
 }

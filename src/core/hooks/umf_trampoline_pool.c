@@ -61,6 +61,23 @@ void umf_trampoline_pool_destroy(UmfTrampolinePool* pool) {
     ReleaseSRWLockExclusive(&pool->lock);
 }
 
+bool umf_trampoline_pool_has_live_slots(const UmfTrampolinePool* pool) {
+    if (!pool) return false;
+    bool live = false;
+    AcquireSRWLockShared((PSRWLOCK)&pool->lock);
+    for (const UmfTrampolineBlock* b = pool->head; b && !live; b = b->next) {
+        for (size_t s = 0; s < b->total_slots; s++) {
+            if (b->slots[s].state == UMF_SLOT_ACTIVE ||
+                b->slots[s].state == UMF_SLOT_PENDING_FREE) {
+                live = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared((PSRWLOCK)&pool->lock);
+    return live;
+}
+
 /* ════════════════════════════════════════════════════════════════
  * Allocate Near — find a free slot within ±1GB of target
  * ════════════════════════════════════════════════════════════════ */

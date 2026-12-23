@@ -38,6 +38,7 @@ static wchar_t   g_pipe_name[128];
  * overlayPoll and other short requests while a long Lua scan runs. One eval at a
  * time: a second request while busy is refused rather than silently queued. */
 static volatile LONG g_eval_busy = 0;
+static volatile LONG g_draining  = 0;
 
 extern UmfTrampolinePool   g_trampoline_pool;
 extern UmfMitigationStatus g_mitigations;
@@ -328,6 +329,11 @@ static void handle_request(const char* line) {    char id[64];
             send_error(id, -32602, "missing or oversized 'code'");
             return;
         }
+        if (InterlockedCompareExchange(&g_draining, 0, 0) != 0) {
+            free(code);
+            send_error(id, -32000, "runtime is deactivating");
+            return;
+        }
         if (InterlockedCompareExchange(&g_eval_busy, 1, 0) != 0) {
             free(code);
             send_error(id, -32000, "a Lua eval is already running");
@@ -453,6 +459,41 @@ static void handle_request(const char* line) {    char id[64];
         umf_trace_reset();
         send_result(id, "{\"ok\":true}");
 
+    } else if (strcmp(method, "caps") == 0) {
+        char res[192];
+        snprintf(res, sizeof(res),
+                 "{\"version\":\"%s\",\"unload\":true,\"vehWatch\":false,\"vehRegistered\":%s}",
+                 UMF_VERSION_STRING,
+                 umf_runtime_veh_ever_registered() ? "true" : "false");
+        send_result(id, res);
+
+    } else if (strcmp(method, "runtimeUnload") == 0) {
+        if (InterlockedCompareExchange(&g_eval_busy, 0, 0) != 0) {
+            send_error(id, -32000, "a Lua eval is still running - wait for it to finish before unloading");
+            return;
+        }
+        char armed_reason[256] = {0};
+        int armed = umf_runtime_armed_summary(armed_reason, sizeof(armed_reason));
+        if (armed > 0) {
+            char msg[320];
+            snprintf(msg, sizeof(msg),
+                     "%d hook(s)/patch(es) still armed (%s) - disable them before unloading the runtime",
+                     armed, armed_reason);
+            send_error(id, -32000, msg);
+            return;
+        }
+        bool veh_used = umf_runtime_veh_ever_registered();
+        bool stage_b = !veh_used;
+        const char* reason = veh_used ? "in-process VEH watch was registered - restart game to unload DLL" : "ok";
+        InterlockedExchange(&g_draining, 1);
+        char res[256];
+        snprintf(res, sizeof(res),
+                 "{\"ok\":true,\"phase\":\"deactivating\",\"stageBEligible\":%s,\"reason\":\"%s\"}",
+                 stage_b ? "true" : "false", reason);
+        send_result(id, res);
+        if (g_pipe != INVALID_HANDLE_VALUE) FlushFileBuffers(g_pipe);
+        umf_runtime_begin_deactivate_and_unload(stage_b);
+
     } else if (strcmp(method, "subscribe") == 0) {
         AcquireSRWLockExclusive(&g_sub_lock);
         g_subscribed = true;
@@ -539,6 +580,7 @@ static DWORD WINAPI ipc_thread(LPVOID param) {
 
 bool umf_ipc_start(void) {
     if (InterlockedCompareExchange(&g_running, 1, 0) != 0) return true; /* already */
+    InterlockedExchange(&g_draining, 0);
 
     swprintf(g_pipe_name, 128, L"%s%lu", UMF_IPC_PIPE_PREFIX, GetCurrentProcessId());
 

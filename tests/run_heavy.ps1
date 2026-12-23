@@ -48,6 +48,7 @@ $suite = @(
     @{ Name = 'ui-disabled-stack';      Exe = 'hexforge_ui_stack_test.exe';       Args = @() },
     @{ Name = 'native-debugger';        Exe = 'hexforge_debugger_native_test.exe';Args = @() },
     @{ Name = 'injection-ownership';    Exe = 'hexforge_injection_test.exe';      Args = @() },
+    @{ Name = 'runtime-unload';         Exe = 'hexforge_runtime_unload_test.exe'; Args = @() },
     @{ Name = 'thread-stopped-write';   Exe = 'hexforge_code_write_probe.exe';    Args = @() },
     @{ Name = '32bit-code-path';        Exe = 'hexforge_32bit_probe.exe';         Args = @() }
 )

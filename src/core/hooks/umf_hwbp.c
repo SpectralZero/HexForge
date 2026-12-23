@@ -137,6 +137,16 @@ void umf_hwbp_enter_original(void) {
     t_pass_through = true;
 }
 
+int umf_hwbp_active_count(void) {
+    int count = 0;
+    AcquireSRWLockShared(&g_hwbp_lock);
+    for (int i = 0; i < UMF_MAX_HWBP; i++) {
+        if (g_hwbp[i].active) count++;
+    }
+    ReleaseSRWLockShared(&g_hwbp_lock);
+    return count;
+}
+
 bool umf_hook_hwbp(void* target, void* hook, UmfHwbpLocation* out_loc) {
     if (!target || !hook) return false;
 

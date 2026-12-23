@@ -85,6 +85,7 @@ $env:HX_DATA_TEST_ONLY="native"; .\build\Debug\hexforge_data_test.exe
 | Debug controller ownership | `hexforge_controller_test.exe` | Barrier, orphan recovery, DR0 ownership, no false success. | `.\build\Debug\hexforge_controller_test.exe` |
 | UI stack depth | `hexforge_ui_stack_test.exe` | No `0xC00000FD` in deep Studio paths. | `.\build\Debug\hexforge_ui_stack_test.exe` |
 | Injection ownership | `hexforge_injection_test.exe` | Load path, patch admission glue, string replace, cleanup. | `.\build\Debug\hexforge_injection_test.exe` |
+| Runtime deactivate / unload | `hexforge_runtime_unload_test.exe` | 3-cycle inject -> armed Lua hook refusal -> Stage A/B verified unload -> re-inject into same live process. | `.\build\RelWithDebInfo\hexforge_runtime_unload_test.exe` |
 | Native debugger | `hexforge_debugger_native_test.exe` | Real debug loop, detach window classification. | `.\build\Debug\hexforge_debugger_native_test.exe` |
 | Thread-stopped write | `hexforge_code_write_probe.exe` | Code write under stopped threads, exact restore, and the live Expert cave publish/execute/disable cycle. | `.\build\Debug\hexforge_code_write_probe.exe` |
 | 32-bit detection | `hexforge_32bit_probe.exe` | Architecture refusal path. | `.\build\Debug\hexforge_32bit_probe.exe` |

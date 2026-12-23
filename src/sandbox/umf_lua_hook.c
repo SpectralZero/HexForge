@@ -1370,6 +1370,27 @@ static int l_assemble(lua_State* L) {
     return 1;
 }
 
+/* Bounded runtime ledger for raw umf.detour / umf.protect calls so fail-closed
+ * runtimeUnload detects un-reverted raw Lua patches (ADR-052). */
+#define UMF_LUA_PATCH_LEDGER_MAX 64
+typedef struct {
+    uintptr_t addr;
+    size_t    len;
+    bool      used;
+    bool      is_protect;
+} LuaRawPatchEntry;
+static LuaRawPatchEntry g_raw_patch_ledger[UMF_LUA_PATCH_LEDGER_MAX];
+static unsigned         g_raw_patch_next = 0;
+
+static void raw_patch_ledger_record(uintptr_t addr, size_t len, bool is_protect) {
+    LuaRawPatchEntry* e = &g_raw_patch_ledger[g_raw_patch_next];
+    g_raw_patch_next = (g_raw_patch_next + 1) % UMF_LUA_PATCH_LEDGER_MAX;
+    e->addr = addr;
+    e->len = len;
+    e->used = true;
+    e->is_protect = is_protect;
+}
+
 /* umf.detour(at, dest) -> original bytes (string) or nil.
  * Writes a 5-byte E9 jump when `dest` is within range, else a 14-byte FF/25
  * indirect jump. Keep the returned string to restore the original code. */
@@ -1381,6 +1402,7 @@ static int l_detour(lua_State* L) {
     if (!n) { lua_pushnil(L); return 1; }
     if (!safe_copy(orig, (void*)at, n)) { lua_pushnil(L); return 1; }
     if (!prot_write(at, jmp, n)) { lua_pushnil(L); return 1; }
+    raw_patch_ledger_record(at, n, false);
     lua_pushlstring(L, (const char*)orig, n);
     return 1;
 }
@@ -1394,6 +1416,7 @@ static int l_protect(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
+    raw_patch_ledger_record(a, n, true);
     lua_pushinteger(L, (lua_Integer)old);
     return 1;
 }
@@ -1878,4 +1901,54 @@ bool umf_lua_run_string(lua_State* L, const char* chunk) {
 
     umf_lua_exec_unlock();
     return ok;
+}
+
+int umf_lua_armed_count(char* detail_buf, size_t detail_size) {
+    int lua_hooks = 0, speed = 0, nops = 0, raw_patches = 0;
+    umf_lua_exec_lock();
+    for (int i = 0; i < UMF_MAX_LUA_HOOKS; i++) {
+        if (lh_active(&g_lua_hooks[i]) || g_lua_hooks[i].target != NULL) lua_hooks++;
+    }
+    if (InterlockedCompareExchange(&g_speed_enabled, 0, 0) != 0 ||
+        g_speed_qpc_target || g_speed_gc64_target || g_speed_gc_target) {
+        speed = 1;
+    }
+    for (int i = 0; i < UMF_NOP_UNDO_MAX; i++) {
+        if (g_nop_undo[i].used) nops++;
+    }
+    for (int i = 0; i < UMF_LUA_PATCH_LEDGER_MAX; i++) {
+        if (g_raw_patch_ledger[i].used) raw_patches++;
+    }
+    umf_lua_exec_unlock();
+    int total = lua_hooks + speed + nops + raw_patches;
+    if (detail_buf && detail_size > 0) {
+        if (total == 0) detail_buf[0] = '\0';
+        else snprintf(detail_buf, detail_size,
+                      "%d Lua hook(s), %d speedhack, %d umf.nop, %d raw detour/protect",
+                      lua_hooks, speed, nops, raw_patches);
+    }
+    return total;
+}
+
+void umf_lua_shutdown(void) {
+    umf_lua_exec_lock();
+    for (int i = 0; i < UMF_MAX_FRAME_CALLBACKS; i++) {
+        if (g_frame_cbs[i].used && g_eval_L) {
+            luaL_unref(g_eval_L, LUA_REGISTRYINDEX, g_frame_cbs[i].ref);
+        }
+        g_frame_cbs[i].used = false;
+        g_frame_cbs[i].ref = LUA_NOREF;
+    }
+    InterlockedExchange(&g_frame_count, 0);
+    if (g_eval_L) {
+        lua_State* L = g_eval_L;
+        g_eval_L = NULL;
+        umf_lua_destroy_sandbox(L);
+    }
+    memset(g_nop_undo, 0, sizeof(g_nop_undo));
+    g_nop_undo_next = 0;
+    memset(g_raw_patch_ledger, 0, sizeof(g_raw_patch_ledger));
+    g_raw_patch_next = 0;
+    umf_lua_exec_unlock();
+    UMF_INFO("Lua sandbox shut down cleanly");
 }

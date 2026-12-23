@@ -378,6 +378,7 @@ HexForge/
     test_project.cpp
     test_proxy.c
     test_re_workflows.cpp
+    test_runtime_unload.cpp
     test_scan.c
     test_script_native.hpp
     test_signature.cpp

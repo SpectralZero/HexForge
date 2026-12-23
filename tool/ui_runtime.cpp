@@ -128,6 +128,68 @@ void draw_runtime_tab(App& app) {    if (ImGui::Button("Refresh runtimes")) app.
     } else {
         if (ImGui::Button("Disconnect")) { app.rt.disconnect(); app.luaAutoRan = false; app.addlog("runtime disconnected"); }
         ImGui::SameLine();
+        if (ui_danger_button("De-inject runtime")) {
+            // Studio-side fail-closed gate (ADR-052): refuse if ANY Studio patch,
+            // retained cave, Auto Asm script, watch, trace, or recovery is active.
+            // Studio-owned retained caves are NEVER freed before target exit (ADR-013).
+            std::string blockReason;
+            size_t studioArmed = app.patches.size() + app.aaActive.size();
+            for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) ++studioArmed;
+            if (studioArmed > 0)
+                blockReason = std::to_string(studioArmed) + " Studio patch(es)/script(s) still armed - disable them first";
+            else if (!app.target.exec_allocations().empty())
+                blockReason = "Studio-owned retained code caves exist (ADR-013 forbids freeing caves before target exit)";
+            else if (app.watch.pending() || app.target.debugger_status().pending())
+                blockReason = "Find Writes / debugger reservation is still active - stop it first";
+            else if (app.traceRunning)
+                blockReason = "call tracer is still running - stop trace first";
+
+            if (!blockReason.empty()) {
+                app.addlog("de-inject refused: " + blockReason);
+                app.toast("de-inject refused - see Log");
+            } else {
+                std::string cerr;
+                std::string capsRes = app.rt.call("caps", "null", cerr);
+                if (capsRes.find("\"unload\":true") == std::string::npos) {
+                    app.addlog("de-inject refused: connected runtime version does not support runtimeUnload");
+                    app.toast("runtime version does not support unload");
+                } else {
+                    const uint32_t pid = app.target.pid() ? app.target.pid() : app.selectedPid;
+                    std::string uerr;
+                    std::string ures = app.rt.call("runtimeUnload", "null", uerr);
+                    if (ures.find("\"ok\":true") != std::string::npos) {
+                        app.rt.disconnect();
+                        app.overlayArmed = false;
+                        app.luaAutoRan = false;
+                        // Wait briefly for Stage B unload to finish, then report honest outcome.
+                        std::string modName;
+                        bool unloaded = false;
+                        for (int tries = 0; tries < 10; ++tries) {
+                            Sleep(40);
+                            if (!pid || !hx::find_loaded_runtime_module(pid, modName)) {
+                                unloaded = true;
+                                break;
+                            }
+                        }
+                        if (unloaded) {
+                            app.addlog("runtime unloaded - overlay removed, Lua sandbox closed");
+                            app.toast("runtime unloaded");
+                        } else {
+                            app.addlog("runtime deactivated (overlay & Lua stopped); DLL remains mapped until the game exits");
+                            app.toast("runtime deactivated (DLL remains mapped)");
+                        }
+                    } else {
+                        std::string why = !uerr.empty() ? uerr : ures;
+                        app.addlog("de-inject refused: " + why);
+                        app.toast("de-inject refused - see Log");
+                    }
+                }
+            }
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Fail-closed Stage A deactivate (overlay + Lua + IPC) + Stage B verified unload.\n"
+                              "Refuses if any hook, script, trace, or Studio retained cave is still active (ADR-052).");
+        ImGui::SameLine();
         std::string err;
         if (ImGui::Button("Mitigations")) app.rtOutput = app.rt.call("getMitigations", "null", err);
         ImGui::SameLine();

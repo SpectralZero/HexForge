@@ -606,6 +606,20 @@ target_sources(hexforge_trainer PRIVATE tool/patch_admission.cpp)
 target_sources(hexforge_data_test PRIVATE tool/patch_admission.cpp)
 target_sources(hexforge_injection_test PRIVATE tool/patch_admission.cpp)
 
+add_executable(hexforge_runtime_unload_test
+    tests/test_runtime_unload.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    tool/code_effects.cpp
+    tool/patch_admission.cpp
+    tool/ipc.cpp
+    src/mem/umf_asm.c
+)
+target_include_directories(hexforge_runtime_unload_test PRIVATE include)
+target_link_libraries(hexforge_runtime_unload_test PRIVATE Zydis::Zydis user32 advapi32)
+add_dependencies(hexforge_runtime_unload_test umf_runtime hexforge_patch_fixture)
+
 # ── Install ──
 install(TARGETS umf_runtime umf_launcher RUNTIME DESTINATION bin)
 install(DIRECTORY include/umf DESTINATION include)

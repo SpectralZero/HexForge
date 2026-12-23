@@ -242,6 +242,7 @@ typedef struct {
 
 UMF_API void              umf_trampoline_pool_init(UmfTrampolinePool* pool);
 UMF_API void              umf_trampoline_pool_destroy(UmfTrampolinePool* pool);
+UMF_API bool              umf_trampoline_pool_has_live_slots(const UmfTrampolinePool* pool);
 UMF_API UmfTrampolineSlot* umf_trampoline_pool_allocate_near(
                                UmfTrampolinePool* pool,
                                void* target, size_t size_hint);
@@ -729,6 +730,7 @@ typedef struct {
 UMF_API bool umf_hook_hwbp(void* target, void* hook, UmfHwbpLocation* out_loc);
 UMF_API bool umf_unhook_hwbp(const UmfHwbpLocation* loc);
 UMF_API void umf_hwbp_enter_original(void);  /* arm a one-shot pass-through */
+UMF_API int  umf_hwbp_active_count(void);
 
 /* ════════════════════════════════════════════════════════════════
  * §XFG — eXtended Flow Guard detection + hash handling
@@ -1106,6 +1108,8 @@ UMF_API bool umf_overlay_dx11_init(void* swapchain, void* hwnd);
  * time. Fail-closed if the vtable page cannot be written. */
 UMF_API bool umf_overlay_dx11_auto_init(void);
 UMF_API void umf_overlay_dx11_shutdown(void);
+UMF_API bool umf_overlay_dx11_quiesce(uint32_t timeout_ms);
+UMF_API int  umf_overlay_dx11_inflight_count(void);
 UMF_API void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn);
 UMF_API void umf_overlay_block_input(bool block);   /* 1 = ImGui captures input */
 UMF_API bool umf_overlay_is_active(void);
@@ -1247,6 +1251,13 @@ UMF_API bool        umf_ipc_start(void);
 UMF_API void        umf_ipc_stop(void);
 UMF_API bool        umf_ipc_is_running(void);
 UMF_API const char* umf_ipc_pipe_name(void);   /* \\.\pipe\umf-studio-{pid} */
+
+/* Fail-closed runtime deactivate & verified unload (ADR-052). */
+UMF_API int         umf_lua_armed_count(char* detail_buf, size_t detail_size);
+UMF_API void        umf_lua_shutdown(void);
+UMF_API int         umf_runtime_armed_summary(char* out_reason, size_t out_size);
+UMF_API bool        umf_runtime_veh_ever_registered(void);
+UMF_API void        umf_runtime_begin_deactivate_and_unload(bool allow_stage_b);
 
 /* Called from the logger to stream a line to subscribed IPC clients. Not
  * part of the public modding surface. */
