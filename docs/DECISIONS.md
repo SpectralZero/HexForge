@@ -26,6 +26,17 @@ rediscovering the constraints.
 | [ADR-049](#adr-049) | FF 15 / FF 25 indirect-call XREFs for IAT imports | Accepted |
 | [ADR-048](#adr-048) | Read-only PE Import Table (IAT) enumeration | Accepted |
 | [ADR-047](#adr-047) | Module string discovery and RIP-relative string XREFs | Accepted |
+| [ADR-046](#adr-046--live-evidence-lua-hook-codegen-bridge) | Live-evidence Lua hook codegen bridge | Accepted |
+| [ADR-045](#adr-045--live-struct-diff-and-side-by-side-instance-compare) | Live Struct Diff and side-by-side Instance Compare | Accepted |
+| [ADR-044](#adr-044--differential-function-call-tracer-trace-diff) | Differential function call tracer (Trace Diff) | Accepted |
+| [ADR-043](#adr-043--external-ct-multi-level-pointer-chain-import) | External `.CT` multi-level pointer-chain import | Accepted |
+| [ADR-042](#adr-042--non-destructive-static-pe-byte-patching-and-save-patched-copy) | Non-destructive static PE byte patching and Save Patched Copy | Accepted |
+| [ADR-041](#adr-041--pdata-function-boundaries-and-static-call-tree) | `.pdata` function boundaries and static call tree | Accepted |
+| [ADR-040](#adr-040--local-pdb-symbol-loading-via-dbghelp) | Local PDB symbol loading via dbghelp | Accepted |
+| [ADR-039](#adr-039--read-only-static-pe-file-target-mode) | Read-only static PE file Target mode | Accepted |
+| [ADR-038](#adr-038--memory-mapped-hxsnap01-snapshot-streaming) | Memory-mapped HXSNAP01 snapshot streaming | Accepted |
+| [ADR-037](#adr-037--hardware-aware-dynamic-limits-and-explicit-large-cap-confirmation) | Hardware-aware dynamic limits and explicit large-cap confirmation | Accepted |
+| [ADR-036](#adr-036--x64-encoder-isa-completeness-for-general-reverse-engineering) | x64 encoder ISA completeness for general reverse engineering | Accepted |
 | [ADR-035](#adr-035) | Standalone full-parity trainer with static deps and embedded runtime | Accepted |
 | [ADR-034](#adr-034) | Function call tracer: observation-only detour, lock-free ring, bounded analysis | Accepted |
 | [ADR-033](#adr-033) | Entity clustering from a seed is a read-only weighted field match | Accepted |

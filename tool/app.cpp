@@ -3939,6 +3939,25 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         if (app.hotkeysDirty) { sync_hotkeys(app); app.hotkeysDirty = false; }
 
+        // Event-driven idle pacing: skip DX11 rendering when minimized and cap
+        // background repainting when unfocused, waking immediately on any input.
+        const bool busyWork = app.scanning.load() || app.ptrScanning.load() ||
+                              app.ptrRevalidating.load() || app.aaRunning.load() ||
+                              app.vehWatchRunning || app.watch.pending();
+        if (IsIconic(hwnd)) {
+            if (app.target.attached() && !hx::debugger_process_reserved(app.target.pid())) {
+                tick_trainer(app);
+                for (auto& w : app.watches)
+                    if (w.freeze) apply_freeze(app, w);
+            }
+            if (app.rt.connected()) overlay_poll_toggles(app);
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, busyWork ? 16 : 50, QS_ALLINPUT);
+            continue;
+        }
+        if (!busyWork && GetForegroundWindow() != hwnd) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 33, QS_ALLINPUT);
+        }
+
         if (g_resizeW && g_resizeH) {
             CleanupRTV();
             g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);

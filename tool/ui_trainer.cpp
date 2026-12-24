@@ -613,7 +613,12 @@ void draw_trainer_tab(App& app) {
                           "pointer chains and scripts are reported, not converted.");
     draw_ct_tree(app);
 
-    if (ImGui::Button("Add blank")) { app.cheats.push_back(Cheat{}); app.hotkeysDirty = true; }
+    if (ImGui::Button("Add blank")) {
+        Cheat c;
+        c.value[0] = '\0';
+        app.cheats.push_back(c);
+        app.hotkeysDirty = true;
+    }
     ImGui::SameLine();
     if (ImGui::Button("Add AOB NOP")) {
         Cheat c;
@@ -1247,7 +1252,9 @@ void draw_trainer_tab(App& app) {
             if (c.kind == 2) ImGui::TextDisabled("script");
             else if (c.kind == 5) ImGui::TextDisabled("lua");
             else if (c.kind == 4 && !cheat_declares_dynamic_var(c)) ImGui::TextDisabled("author code");
-            else ImGui::InputText(c.kind == 1 ? "##noplen" : "##v", c.value, sizeof(c.value));
+            else ImGui::InputTextWithHint(c.kind == 1 ? "##noplen" : "##v",
+                                          c.kind == 1 ? "bytes" : "live / value",
+                                          c.value, sizeof(c.value));
             ImGui::TableSetColumnIndex(6);
             if (hx::is_code_cheat(c) || c.kind == 5) {
                 ImGui::TextDisabled("toggle");
@@ -1268,7 +1275,24 @@ void draw_trainer_tab(App& app) {
             if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                 if (ImGui::SmallButton("Retry")) hx::apply_patch_cheat(app.target, c, false, &c.rtError);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Retry exact byte undo. Published caves remain retained until target exit.");
-            } else ImGui::Checkbox("##f", &c.freeze);
+            } else if (ImGui::Checkbox("##f", &c.freeze) && c.freeze && hx::is_value_cheat(c)) {
+                auto is_blank = [](const char* s) {
+                    while (*s) { if (!std::isspace((unsigned char)*s)) return false; ++s; }
+                    return true;
+                };
+                if (is_blank(c.value)) {
+                    std::string live = (attached && valueAddr)
+                        ? fmtValueAt(app.target, valueAddr, scanTypeOf(c.type)) : std::string();
+                    if (!live.empty() && live != "??") {
+                        copy_ui_text(c.value, live);
+                        app.addlog("freeze: captured live value (" + live + ") for '" + std::string(c.label) + "'");
+                    } else {
+                        c.freeze = false;
+                        app.addlog("freeze refused: enter a value first for '" + std::string(c.label) + "'");
+                        app.toast("enter a value before freezing");
+                    }
+                }
+            }
             if (ackRequired) {
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered())
