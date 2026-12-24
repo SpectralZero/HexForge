@@ -1,5 +1,4 @@
-# HexForge
-
+# <picture><source media="(prefers-color-scheme: dark)" srcset="tool/hexforge.png" /><source media="(prefers-color-scheme: light)" srcset="tool/hexforge.png" /><img src="tool/hexforge.png" alt="HexForge" width="101" height="101" align="absmiddle" /></picture> &nbsp;HexForge
 **A native, fail-closed Windows x64 reverse-engineering workbench and standalone trainer framework — AVX2 memory scanner, Zydis-powered Auto Asm & Lua IDEs, relocating trampoline hook engine, hardware Find Writes, struct dissector, snapshots/semantic diff, call tracer, DX11 overlay, and single-file static trainer export.**
 
 [![release](https://img.shields.io/badge/release-v2.4.1-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.4.1)
