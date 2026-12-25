@@ -129,6 +129,28 @@ std::vector<PtrChain> compare_pointer_maps(const std::vector<PtrChain>& mapA,
                                            const std::vector<PtrChain>& mapB,
                                            int64_t maxDeviation = 0,
                                            const std::wstring& onlyModule = {});
+
+// Category parsing & Pre-Flight Readiness Audit (ADR-060).
+void split_cheat_category(std::string_view label,
+                          std::string& categoryOut,
+                          std::string& displayNameOut);
+
+enum class AuditSeverity { Ok, Warning, Error };
+struct AuditFinding {
+    AuditSeverity severity = AuditSeverity::Ok;
+    size_t        cheatIndex = 0;
+    std::string   cheatLabel;
+    std::string   message;
+};
+struct TrainerAuditReport {
+    size_t okCount = 0;
+    size_t warningCount = 0;
+    size_t errorCount = 0;
+    bool   checkedLive = false;
+    std::vector<AuditFinding> findings;
+};
+struct TrainerDoc;
+TrainerAuditReport audit_trainer_readiness(const TrainerDoc& doc, const Target* liveTarget);
 uintptr_t resolve_value_address(const Target& t, Cheat& c);
 // Set once, or apply a locked/floor/cap freeze. Resolves pointer paths afresh
 // before each write; a failed path never falls back to c.addr or a cached address.

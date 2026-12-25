@@ -753,6 +753,30 @@ void draw_trainer_tab(App& app) {
             ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
                                "%zu absolute-address value cheat(s) will not survive a restart - use pointer or AOB cheats.", nAbs);
         }
+        {
+            hx::TrainerDoc previewDoc;
+            if (trainer_doc(app, previewDoc)) {
+                auto audit = hx::audit_trainer_readiness(previewDoc, app.target.attached() ? &app.target : nullptr);
+                ImGui::Separator();
+                ImGui::TextColored(audit.errorCount ? ImVec4(1.0f, 0.4f, 0.4f, 1)
+                                  : audit.warningCount ? ImVec4(1.0f, 0.78f, 0.3f, 1)
+                                                       : ImVec4(0.24f, 0.86f, 0.52f, 1),
+                                   "Pre-Flight Audit (%s): %zu clean, %zu warning(s), %zu error(s)",
+                                   audit.checkedLive ? "live" : "offline - not attached",
+                                   audit.okCount, audit.warningCount, audit.errorCount);
+                if (!audit.findings.empty()) {
+                    ImGui::BeginChild("##preflight", ImVec2(480, 96), ImGuiChildFlags_Borders);
+                    for (const auto& f : audit.findings) {
+                        ImVec4 col = f.severity == hx::AuditSeverity::Error ? ImVec4(1.0f, 0.42f, 0.42f, 1)
+                                   : ImVec4(1.0f, 0.75f, 0.32f, 1);
+                        ImGui::TextColored(col, "[%s] %s: %s",
+                                           f.severity == hx::AuditSeverity::Error ? "ERR" : "WARN",
+                                           f.cheatLabel.c_str(), f.message.c_str());
+                    }
+                    ImGui::EndChild();
+                }
+            }
+        }
         ImGui::Separator();
         ImGui::TextUnformatted("Export options:");
         ImGui::Checkbox("Include Lua cheats (uses embedded runtime)", &app.trainerExportIncludeLua);

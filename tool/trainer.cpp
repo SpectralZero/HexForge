@@ -426,6 +426,70 @@ std::vector<PtrChain> compare_pointer_maps(const std::vector<PtrChain>& mapA,
     return out;
 }
 
+void split_cheat_category(std::string_view label,
+                          std::string& categoryOut,
+                          std::string& displayNameOut) {
+    while (!label.empty() && (label.front() == ' ' || label.front() == '\t')) label.remove_prefix(1);
+    if (label.size() >= 3 && label.front() == '[') {
+        size_t close = label.find(']');
+        if (close != std::string_view::npos && close > 1) {
+            std::string_view cat = label.substr(1, close - 1);
+            std::string_view rest = label.substr(close + 1);
+            while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+            categoryOut.assign(cat.data(), cat.size());
+            displayNameOut.assign(rest.empty() ? label.data() : rest.data(),
+                                  rest.empty() ? label.size() : rest.size());
+            return;
+        }
+    }
+    categoryOut = "General";
+    displayNameOut.assign(label.data(), label.size());
+}
+
+TrainerAuditReport audit_trainer_readiness(const TrainerDoc& doc, const Target* liveTarget) {
+    TrainerAuditReport rep;
+    const bool attached = liveTarget && liveTarget->attached();
+    rep.checkedLive = attached;
+
+    std::vector<int> seenHotkeys;
+    for (size_t i = 0; i < doc.cheats.size(); ++i) {
+        const Cheat& c = doc.cheats[i];
+        std::string lbl(c.label);
+        bool rowError = false;
+        bool rowWarn  = false;
+        auto add = [&](AuditSeverity sev, const std::string& msg) {
+            rep.findings.push_back({sev, i, lbl, msg});
+            if (sev == AuditSeverity::Error) { rowError = true; ++rep.errorCount; }
+            else if (sev == AuditSeverity::Warning) { rowWarn = true; ++rep.warningCount; }
+        };
+
+        if (c.hotkey) {
+            bool dup = false;
+            for (int hk : seenHotkeys) if (hk == c.hotkey) { dup = true; break; }
+            if (dup) add(AuditSeverity::Warning, "duplicate hotkey binding (" + hk_name(c.hotkey) + ")");
+            seenHotkeys.push_back(c.hotkey);
+        }
+
+        if (c.kind == 0) {
+            add(AuditSeverity::Warning, "absolute address will not survive game restart");
+        } else if (c.kind == 1) {
+            if (c.aob[0] == '\0') add(AuditSeverity::Error, "AOB NOP is missing its byte pattern");
+            else if (!attached) add(AuditSeverity::Warning, "AOB unchecked (not attached to target)");
+            if (!c.version.present) add(AuditSeverity::Warning, "no #VERSION health record saved");
+        } else if (c.kind == 4) {
+            if (!c.advanced) add(AuditSeverity::Error, "raw detour is not acknowledged");
+            if (c.aob[0] == '\0') add(AuditSeverity::Error, "raw detour is missing its AOB pattern");
+            else if (!attached) add(AuditSeverity::Warning, "AOB unchecked (not attached to target)");
+        } else if (c.kind == 5) {
+            if (c.script.empty()) add(AuditSeverity::Error, "Lua cheat is missing its ENABLE chunk");
+            if (c.scriptOff.empty()) add(AuditSeverity::Warning, "Lua cheat has empty DISABLE chunk (enable-only)");
+        }
+
+        if (!rowError && !rowWarn) ++rep.okCount;
+    }
+    return rep;
+}
+
 uintptr_t resolve_value_address(const Target& t, Cheat& c) {
     c.rtAddr = 0;
     c.rtError.clear();

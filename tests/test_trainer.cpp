@@ -551,6 +551,20 @@ int main() {
                 check(nfloats.size() == 1 && nfloats[0].offset == 8 &&
                       senums.size() == 1 && senums[0].offset == 16 && senums[0].i32 == 3,
                       "Hard-logic helpers isolate normalized float meters and small state enums");
+
+                // ADR-060: [Category] parsing + honest detached Pre-Flight Audit
+                std::string cat, disp;
+                hx::split_cheat_category("[Combat] God Mode", cat, disp);
+                check(cat == "Combat" && disp == "God Mode", "split_cheat_category parses [Category] Name");
+                hx::split_cheat_category("[] Empty Cat", cat, disp);
+                check(cat == "General" && disp == "[] Empty Cat", "split_cheat_category handles empty [] safely");
+                hx::TrainerDoc adoc;
+                hx::Cheat ac1; ac1.kind = 1; strcpy_s(ac1.label, "AOB"); strcpy_s(ac1.aob, "89 41 20");
+                hx::Cheat ac2; ac2.kind = 5; strcpy_s(ac2.label, "LuaOnly"); ac2.script = "umf.log('hi')";
+                adoc.cheats = {ac1, ac2};
+                auto auditOff = hx::audit_trainer_readiness(adoc, nullptr);
+                check(!auditOff.checkedLive && auditOff.errorCount == 0 && auditOff.warningCount >= 3,
+                      "Pre-Flight Audit reports unchecked-offline and empty-DISABLE warnings honestly");
             }
             test_project(check);
             test_embedded_runtime(check);

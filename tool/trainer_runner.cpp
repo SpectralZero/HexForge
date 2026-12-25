@@ -1227,6 +1227,18 @@ static void draw(Runner& r) {
             };
 
             const auto display = hx::layout_display_order(r.doc.layout, r.doc.cheats.size());
+            // Group into deterministic first-seen [Category] sections (ADR-060).
+            std::vector<std::string> catOrder;
+            std::vector<std::vector<size_t>> catItems;
+            for (size_t idx : display) {
+                std::string cat, disp;
+                hx::split_cheat_category(r.doc.cheats[idx].label, cat, disp);
+                size_t ci = 0;
+                for (; ci < catOrder.size(); ++ci) if (catOrder[ci] == cat) break;
+                if (ci == catOrder.size()) { catOrder.push_back(cat); catItems.emplace_back(); }
+                catItems[ci].push_back(idx);
+            }
+            const bool showCatHeaders = (catOrder.size() > 1 || (catOrder.size() == 1 && catOrder[0] != "General"));
             ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10.0f, 7.0f));
             if (ImGui::BeginTable("cheats_2col", 2,
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
@@ -1234,83 +1246,95 @@ static void draw(Runner& r) {
                 ImGui::TableSetupColumn("Hotkeys   |   Options", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("Hotkeys   |   Options ", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableHeadersRow();
-                const size_t half = (display.size() + 1) / 2;
-                for (size_t row = 0; row < half; ++row) {
-                    ImGui::TableNextRow();
-                    for (int colIdx = 0; colIdx < 2; ++colIdx) {
-                        ImGui::TableSetColumnIndex(colIdx);
-                        const size_t di = (colIdx == 0) ? row : (row + half);
-                        if (di >= display.size()) continue;
-                        const size_t i = display[di];
-                        hx::Cheat& c = r.doc.cheats[i];
-                        ImGui::PushID((int)i);
-                        const bool rowActive = hx::is_lua_cheat(c) ? c.rtLuaOn : (c.freeze && c.mode == 0);
-                        const bool luaReady = hx::is_lua_cheat(c) && r.rt.connected();
-                        const bool dis = !ok || (hx::is_lua_cheat(c) && !luaReady);
+                for (size_t gi = 0; gi < catOrder.size(); ++gi) {
+                    if (showCatHeaders) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(125, 92, 255, 36));
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextColored(ImVec4(0.70f, 0.58f, 1.0f, 1.0f), "| %s", catOrder[gi].c_str());
+                    }
+                    const auto& items = catItems[gi];
+                    const size_t half = (items.size() + 1) / 2;
+                    for (size_t row = 0; row < half; ++row) {
+                        ImGui::TableNextRow();
+                        for (int colIdx = 0; colIdx < 2; ++colIdx) {
+                            ImGui::TableSetColumnIndex(colIdx);
+                            const size_t di = (colIdx == 0) ? row : (row + half);
+                            if (di >= items.size()) continue;
+                            const size_t i = items[di];
+                            hx::Cheat& c = r.doc.cheats[i];
+                            std::string catTmp, cleanLabel;
+                            hx::split_cheat_category(c.label, catTmp, cleanLabel);
+                            ImGui::PushID((int)i);
+                            const bool rowActive = hx::is_lua_cheat(c) ? c.rtLuaOn : (c.freeze && c.mode == 0);
+                            const bool luaReady = hx::is_lua_cheat(c) && r.rt.connected();
+                            const bool dis = !ok || (hx::is_lua_cheat(c) && !luaReady);
 
-                        // Hotkey pill
-                        ImGui::TextColored(ImVec4(0.76f, 0.78f, 0.90f, 1.0f), "%-9s",
-                                           c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
-                        ImGui::SameLine(0, 8);
+                            // Hotkey pill
+                            ImGui::TextColored(ImVec4(0.76f, 0.78f, 0.90f, 1.0f), "%-9s",
+                                               c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
+                            ImGui::SameLine(0, 8);
 
-                        // Control: APPLY button or sliding pill toggle switch
-                        if (c.uiControl == 1 || (c.mode == 1 && hx::is_value_cheat(c))) {
-                            if (dis) ImGui::BeginDisabled();
-                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.49f, 0.36f, 1.0f, 0.90f));
-                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.56f, 0.44f, 1.0f, 1.0f));
-                            if (ImGui::SmallButton(" APPLY ")) {
-                                push_live_param(c);
-                                if (hx::is_value_cheat(c)) fire_set_once(r, (int)i);
-                                else if (hx::is_lua_cheat(c)) c.freeze = true;
+                            // Control: APPLY button or sliding pill toggle switch
+                            if (c.uiControl == 1 || (c.mode == 1 && hx::is_value_cheat(c))) {
+                                if (dis) ImGui::BeginDisabled();
+                                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.49f, 0.36f, 1.0f, 0.90f));
+                                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.56f, 0.44f, 1.0f, 1.0f));
+                                if (ImGui::SmallButton(" APPLY ")) {
+                                    push_live_param(c);
+                                    if (hx::is_value_cheat(c)) fire_set_once(r, (int)i);
+                                    else if (hx::is_lua_cheat(c)) c.freeze = true;
+                                }
+                                ImGui::PopStyleColor(2);
+                                if (dis) ImGui::EndDisabled();
+                            } else {
+                                if (draw_pill_switch("##sw", c.freeze, dis)) {
+                                    push_live_param(c);
+                                    c.freeze = !c.freeze;
+                                }
                             }
-                            ImGui::PopStyleColor(2);
-                            if (dis) ImGui::EndDisabled();
-                        } else {
-                            if (draw_pill_switch("##sw", c.freeze, dis)) {
-                                push_live_param(c);
-                                c.freeze = !c.freeze;
-                            }
-                        }
 
-                        // Feature name
-                        ImGui::SameLine(0, 10);
-                        if (rowActive)
-                            ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", c.label);
-                        else
-                            ImGui::TextUnformatted(c.label);
-
-                        // Optional Stepper (< val >) or inline value box
-                        if (c.uiControl == 2) {
+                            // Feature name (category prefix stripped when grouped)
                             ImGui::SameLine(0, 10);
-                            double curV = std::strtod(c.value, nullptr);
-                            if (ImGui::SmallButton(" < ")) {
-                                curV -= c.paramStep;
-                                if (curV < c.paramMin) curV = c.paramMin;
-                                snprintf(c.value, sizeof(c.value), "%.4g", curV);
-                                push_live_param(c);
-                            }
-                            ImGui::SameLine(0, 4);
-                            ImGui::SetNextItemWidth(52);
-                            if (ImGui::InputText("##sv", c.value, sizeof(c.value))) push_live_param(c);
-                            ImGui::SameLine(0, 4);
-                            if (ImGui::SmallButton(" > ")) {
-                                curV += c.paramStep;
-                                if (curV > c.paramMax) curV = c.paramMax;
-                                snprintf(c.value, sizeof(c.value), "%.4g", curV);
-                                push_live_param(c);
-                            }
-                        } else if (c.uiControl == 1 || (hx::is_value_cheat(c) && c.mode == 1)) {
-                            ImGui::SameLine(0, 10);
-                            ImGui::SetNextItemWidth(76);
-                            if (ImGui::InputText("##av", c.value, sizeof(c.value))) push_live_param(c);
-                        }
+                            const char* showName = showCatHeaders ? cleanLabel.c_str() : c.label;
+                            if (rowActive)
+                                ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", showName);
+                            else
+                                ImGui::TextUnformatted(showName);
 
-                        if (c.note[0]) {
-                            ImGui::SameLine(0, 6);
-                            ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1), "(!)");
-                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.note);
+                            // Optional Stepper (< val >) or inline value box
+                            if (c.uiControl == 2) {
+                                ImGui::SameLine(0, 10);
+                                double curV = std::strtod(c.value, nullptr);
+                                if (ImGui::SmallButton(" < ")) {
+                                    curV -= c.paramStep;
+                                    if (curV < c.paramMin) curV = c.paramMin;
+                                    snprintf(c.value, sizeof(c.value), "%.4g", curV);
+                                    push_live_param(c);
+                                }
+                                ImGui::SameLine(0, 4);
+                                ImGui::SetNextItemWidth(52);
+                                if (ImGui::InputText("##sv", c.value, sizeof(c.value))) push_live_param(c);
+                                ImGui::SameLine(0, 4);
+                                if (ImGui::SmallButton(" > ")) {
+                                    curV += c.paramStep;
+                                    if (curV > c.paramMax) curV = c.paramMax;
+                                    snprintf(c.value, sizeof(c.value), "%.4g", curV);
+                                    push_live_param(c);
+                                }
+                            } else if (c.uiControl == 1 || (hx::is_value_cheat(c) && c.mode == 1)) {
+                                ImGui::SameLine(0, 10);
+                                ImGui::SetNextItemWidth(76);
+                                if (ImGui::InputText("##av", c.value, sizeof(c.value))) push_live_param(c);
+                            }
+
+                            if (c.note[0]) {
+                                ImGui::SameLine(0, 6);
+                                ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1), "(!)");
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.note);
+                            }
+                            ImGui::PopID();
                         }
-                        ImGui::PopID();
                     }
                 }
                 ImGui::EndTable();
