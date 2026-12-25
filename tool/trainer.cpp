@@ -391,6 +391,41 @@ std::string format_pointer_chain(const PtrChain& chain) {
     return s;
 }
 
+std::vector<PtrChain> compare_pointer_maps(const std::vector<PtrChain>& mapA,
+                                           const std::vector<PtrChain>& mapB,
+                                           int64_t maxDeviation,
+                                           const std::wstring& onlyModule) {
+    std::vector<PtrChain> out;
+    if (maxDeviation < 0) maxDeviation = 0;
+    auto eq_ci = [](const std::wstring& a, const std::wstring& b) {
+        return a.size() == b.size() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+    };
+    auto abs_diff = [](int64_t a, int64_t b) -> int64_t {
+        return a >= b ? (a - b) : (b - a);
+    };
+    for (const auto& a : mapA) {
+        if (a.module.empty() || a.offsets.empty()) continue;
+        if (!onlyModule.empty() && !eq_ci(a.module, onlyModule)) continue;
+        bool matched = false;
+        for (const auto& b : mapB) {
+            if (b.offsets.size() != a.offsets.size()) continue;
+            if (!eq_ci(a.module, b.module)) continue;
+            const int64_t rootDiff = abs_diff((int64_t)a.module_offset, (int64_t)b.module_offset);
+            if (rootDiff > maxDeviation) continue;
+            bool offsetsOk = true;
+            for (size_t k = 0; k < a.offsets.size(); ++k) {
+                if (abs_diff(a.offsets[k], b.offsets[k]) > maxDeviation) {
+                    offsetsOk = false;
+                    break;
+                }
+            }
+            if (offsetsOk) { matched = true; break; }
+        }
+        if (matched) out.push_back(a);
+    }
+    return out;
+}
+
 uintptr_t resolve_value_address(const Target& t, Cheat& c) {
     c.rtAddr = 0;
     c.rtError.clear();

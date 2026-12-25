@@ -123,6 +123,12 @@ inline bool code_cheat_owns_memory(const Cheat& c) {
 }
 
 std::string format_pointer_chain(const PtrChain& chain);
+// Pointer Scanner 2 (ADR-056): compare two saved pointer-chain sets across restarts
+// with an optional signed offset deviation tolerance (bytes) and module-only filter.
+std::vector<PtrChain> compare_pointer_maps(const std::vector<PtrChain>& mapA,
+                                           const std::vector<PtrChain>& mapB,
+                                           int64_t maxDeviation = 0,
+                                           const std::wstring& onlyModule = {});
 uintptr_t resolve_value_address(const Target& t, Cheat& c);
 // Set once, or apply a locked/floor/cap freeze. Resolves pointer paths afresh
 // before each write; a failed path never falls back to c.addr or a cached address.

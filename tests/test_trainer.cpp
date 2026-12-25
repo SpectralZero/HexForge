@@ -4,6 +4,8 @@
 #include "test_debugger_native.hpp"
 #include "../tool/trainer.hpp"
 #include "../tool/update_check.hpp"
+#include "../tool/aob_migrator.hpp"
+#include "../tool/region_timeline.hpp"
 
 void test_embedded_runtime(const std::function<void(bool, const std::string&)>& check);
 
@@ -493,6 +495,62 @@ int main() {
                 check(hx::extract_github_release_info(sampleJson, tag, html) &&
                       tag == "v2.5.0" && html.find("v2.5.0") != std::string::npos,
                       "update_check GitHub release JSON parser");
+            }
+            // ADR-055 & ADR-056: C3 Zydis AOB migrator, Pointer Scanner 2 compare, Region Timeline.
+            {
+                // x64: 48 8B 05 11 22 33 44  (mov rax, [rip+0x44332211])
+                //      89 41 20              (mov [rcx+0x20], eax)
+                //      E8 55 66 77 00        (call +0x00776655)
+                const std::vector<uint8_t> orig = {
+                    0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44,
+                    0x89, 0x41, 0x20,
+                    0xE8, 0x55, 0x66, 0x77, 0x00
+                };
+                // Updated build: RIP disp changed (AA BB CC DD) and call target changed (99 88 77 00)
+                std::vector<uint8_t> mod(256, 0x90);
+                const std::vector<uint8_t> shifted = {
+                    0x48, 0x8B, 0x05, 0xAA, 0xBB, 0xCC, 0xDD,
+                    0x89, 0x41, 0x20,
+                    0xE8, 0x99, 0x88, 0x77, 0x00
+                };
+                memcpy(mod.data() + 64, shifted.data(), shifted.size());
+                auto mig = hx::migrate_aob_in_buffer(orig, mod.data(), mod.size(), false);
+                check(mig.status == hx::MigrateStatus::UniqueMatch && mig.matchOffset == 64 && mig.matchCount == 1,
+                      "C3 Zydis AOB migrator finds unique shifted match after RIP/call displacement change");
+                // Duplicate site must refuse as Ambiguous (fail-closed)
+                memcpy(mod.data() + 140, shifted.data(), shifted.size());
+                auto amb = hx::migrate_aob_in_buffer(orig, mod.data(), mod.size(), false);
+                check(amb.status == hx::MigrateStatus::Ambiguous,
+                      "C3 Zydis AOB migrator refuses ambiguous (>1) matches fail-closed");
+
+                // Pointer Scanner 2: multi-map compare with deviation + module filter
+                hx::PtrChain p1{L"game.exe", 0x1000, {0x10, 0x20}};
+                hx::PtrChain p2{L"other.dll", 0x2000, {0x10, 0x20}};
+                hx::PtrChain p1Shifted{L"game.exe", 0x1008, {0x10, 0x24}};
+                auto strictRes = hx::compare_pointer_maps({p1, p2}, {p1Shifted}, 0, L"game.exe");
+                auto devRes    = hx::compare_pointer_maps({p1, p2}, {p1Shifted}, 8, L"game.exe");
+                check(strictRes.empty() && devRes.size() == 1 && devRes[0].module_offset == 0x1000,
+                      "Pointer Scanner 2 multi-map compare honors deviation tolerance and module filter");
+
+                // Bounded Region Timeline + Hard-Logic Float/Enum helpers
+                hx::RegionTimeline tl;
+                check(tl.configure(0x10000, 64), "RegionTimeline configures bounded 64B region");
+                std::vector<uint8_t> f0(64, 0), f1(64, 0);
+                float hp0 = 0.85f, hp1 = 0.60f;
+                int32_t weather = 3;
+                memcpy(f0.data() + 8, &hp0, 4);
+                memcpy(f1.data() + 8, &hp1, 4);
+                memcpy(f1.data() + 16, &weather, 4);
+                check(tl.push_frame(100, f0.data(), f0.size()) && tl.push_frame(300, f1.data(), f1.size()),
+                      "RegionTimeline records two timestamped frames");
+                auto deltas = tl.diff_frames(0, 1);
+                check(deltas.size() == 2 && deltas[0].offset == 8 && deltas[1].offset == 16,
+                      "RegionTimeline diff_frames reports exact changed offsets");
+                auto nfloats = hx::find_normalized_floats(f1.data(), f1.size(), 0.01f, 1.0f);
+                auto senums  = hx::find_small_enums(f1.data(), f1.size(), 1, 20);
+                check(nfloats.size() == 1 && nfloats[0].offset == 8 &&
+                      senums.size() == 1 && senums[0].offset == 16 && senums[0].i32 == 3,
+                      "Hard-logic helpers isolate normalized float meters and small state enums");
             }
             test_project(check);
             test_embedded_runtime(check);

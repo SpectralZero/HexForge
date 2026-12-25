@@ -3,6 +3,7 @@
 // popup shows old AOB/bytes/new bytes/diff offset/suggested AOB and only
 // updates or disables a cheat after an explicit click.
 #include "app_state.hpp"
+#include "aob_migrator.hpp"
 #include "app_utils.hpp"
 #include "cheat_health.hpp"
 #include "ui_tabs.hpp"
@@ -221,12 +222,44 @@ bool health_row_controls(App& app, size_t index) {
         ImGui::TextUnformatted("Suggested AOB:");
         ImGui::TextWrapped("%s", report.suggestedAobText.empty() ? "(no suggestion)" : report.suggestedAobText.c_str());
         ImGui::Separator();
-        if (report.suggestedAobText.empty()) ImGui::BeginDisabled();
+        if (!cheat.version.bytesAtMatch.empty() && app.target.attached()) {
+            if (ImGui::Button("Migrate AOB (C3 Zydis)")) {
+                std::wstring wantMod = cheat.module[0] ? widen(cheat.module) : widen(app.attachedName);
+                const auto mods = app.target.modules();
+                const decltype(mods)::value_type* targetMod = nullptr;
+                for (const auto& m : mods) {
+                    if (_wcsicmp(m.name.c_str(), wantMod.c_str()) == 0) { targetMod = &m; break; }
+                }
+                if (!targetMod && !mods.empty()) targetMod = &mods[0];
+                if (targetMod && targetMod->size > 0 && targetMod->size <= 128u * 1024u * 1024u) {
+                    std::vector<uint8_t> modBuf(targetMod->size);
+                    if (app.target.read(targetMod->base, modBuf.data(), modBuf.size())) {
+                        auto mig = hx::migrate_aob_in_buffer(cheat.version.bytesAtMatch, modBuf.data(),
+                                                             modBuf.size(), false);
+                        if (mig.status == hx::MigrateStatus::UniqueMatch) {
+                            report.suggestedAobText = mig.semanticPattern;
+                            report.detail = "C3 unique match @ +0x" +
+                                            ([&]{ char b[24]; snprintf(b, sizeof(b), "%llX", (unsigned long long)mig.matchOffset); return std::string(b); })();
+                            app.addlog("C3 migrate unique match for '" + std::string(cheat.label) + "': " + mig.semanticPattern);
+                        } else {
+                            report.detail = "C3 refused: " + mig.reason;
+                            app.addlog("C3 migrate refused for '" + std::string(cheat.label) + "': " + mig.reason);
+                        }
+                    }
+                }
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Zydis-semantic update migrator (ADR-055): wildcards volatile displacements/branches\n"
+                                  "and proposes a new AOB ONLY if there is a unique (1-of-1) match.");
+            ImGui::SameLine();
+        }
+        const bool noSug = report.suggestedAobText.empty();
+        if (noSug) ImGui::BeginDisabled();
         if (ImGui::Button("Update AOB")) {
             health_apply_suggestion(app, index);
             ImGui::CloseCurrentPopup();
         }
-        if (report.suggestedAobText.empty()) ImGui::EndDisabled();
+        if (noSug) ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Disable cheat")) {
             health_disable_cheat(app, index);

@@ -292,6 +292,8 @@ endif()
 add_executable(hexforge_tool WIN32
     tool/app.cpp
     tool/update_check.cpp
+    tool/aob_migrator.cpp
+    tool/region_timeline.cpp
     tool/app_patch.cpp
     tool/app_ipc.cpp
     tool/app_utils.cpp
@@ -340,6 +342,8 @@ add_executable(hexforge_tool WIN32
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
     tool/update_check.cpp
+    tool/aob_migrator.cpp
+    tool/region_timeline.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
@@ -398,6 +402,8 @@ set_source_files_properties("${HF_TRAINER_RES_RC}" PROPERTIES
 add_executable(hexforge_trainer WIN32
     tool/trainer_runner.cpp
     tool/update_check.cpp
+    tool/aob_migrator.cpp
+    tool/region_timeline.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
@@ -451,6 +457,8 @@ add_dependencies(hexforge_tool hexforge_trainer hexforge_patch_fixture)
 add_executable(hexforge_data_test
     tests/test_trainer.cpp
     tool/update_check.cpp
+    tool/aob_migrator.cpp
+    tool/region_timeline.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
