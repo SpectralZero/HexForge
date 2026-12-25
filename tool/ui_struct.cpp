@@ -1,6 +1,7 @@
 // ui_struct.cpp — Struct Dissector: helpers and tab (moved verbatim out of app.cpp).
 #include "ui_struct.hpp"
 #include "region_timeline.hpp"
+#include "entity_split.hpp"
 #include "app_utils.hpp"
 #include "struct_codegen.hpp"
 #include "ui_tabs.hpp"
@@ -727,6 +728,106 @@ void draw_struct_tab(App& app) {
             }
             ImGui::SameLine();
             ImGui::Checkbox("Changed only", &app.structChangedOnly);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Split Player vs Enemy...")) ImGui::OpenPopup("Split Player vs Enemy (ADR-062)");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Rank offsets that cleanly distinguish the Player struct from 1..16 Enemy structs\n"
+                              "and generate a team-checked God Mode / Damage Multiplier / One-Hit Kill Lua hook.");
+
+        if (ImGui::BeginPopupModal("Split Player vs Enemy (ADR-062)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            static char spPlayer[32] = "";
+            static char spEnemies[256] = "";
+            static int spSize = 0x400;
+            static int spRecipe = 1;
+            static std::vector<hx::SplitCandidate> spResults;
+            static std::string spStatus;
+            if (!spPlayer[0] && app.structAddr[0]) copy_ui_text(spPlayer, app.structAddr);
+
+            ImGui::SetNextItemWidth(220);
+            ImGui::InputTextWithHint("Player base (hex)", "e.g. 1C37A2AE0E0", spPlayer, sizeof(spPlayer),
+                                     ImGuiInputTextFlags_CharsHexadecimal);
+            ImGui::SetNextItemWidth(360);
+            ImGui::InputTextWithHint("Enemy base(s) (comma hex)", "e.g. 1C37B001000, 1C37B002000",
+                                     spEnemies, sizeof(spEnemies));
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputInt("Scan size (bytes)", &spSize, 64, 256);
+            if (spSize < 16) spSize = 16;
+            if (spSize > (int)hx::kEntitySplitMaxBytes) spSize = (int)hx::kEntitySplitMaxBytes;
+            static const char* recipes[] = { "God Mode (Player=0)", "Damage/Def Multiplier", "One-Hit Kill (Enemy)" };
+            ImGui::SetNextItemWidth(200);
+            ImGui::Combo("Hook recipe", &spRecipe, recipes, 3);
+
+            const bool canSplit = attached && spPlayer[0] && spEnemies[0];
+            if (!canSplit) ImGui::BeginDisabled();
+            if (ImGui::Button("Find Discriminators", ImVec2(160, 0))) {
+                spResults.clear();
+                spStatus.clear();
+                uint64_t pAddr = 0;
+                if (!parse_hex_uint(spPlayer, pAddr) || !pAddr) {
+                    spStatus = "invalid Player hex address";
+                } else {
+                    std::vector<uint8_t> pBuf((size_t)spSize);
+                    if (!app.target.read((uintptr_t)pAddr, pBuf.data(), pBuf.size())) {
+                        spStatus = "Player base is unreadable";
+                    } else {
+                        std::vector<std::vector<uint8_t>> eBufs;
+                        std::string list(spEnemies);
+                        size_t pos = 0;
+                        bool readOk = true;
+                        while (pos < list.size() && eBufs.size() < hx::kEntitySplitMaxEnemies) {
+                            size_t comma = list.find(',', pos);
+                            std::string tok = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                            while (!tok.empty() && std::isspace((unsigned char)tok.front())) tok.erase(tok.begin());
+                            while (!tok.empty() && std::isspace((unsigned char)tok.back())) tok.pop_back();
+                            if (!tok.empty()) {
+                                uint64_t eAddr = 0;
+                                std::vector<uint8_t> eb((size_t)spSize);
+                                if (!parse_hex_uint(tok, eAddr) || !eAddr ||
+                                    !app.target.read((uintptr_t)eAddr, eb.data(), eb.size())) {
+                                    spStatus = "refused: enemy address '" + tok + "' is unreadable";
+                                    readOk = false;
+                                    break;
+                                }
+                                eBufs.push_back(std::move(eb));
+                            }
+                            if (comma == std::string::npos) break;
+                            pos = comma + 1;
+                        }
+                        if (readOk && !eBufs.empty()) {
+                            spResults = hx::find_entity_split_candidates(pBuf, eBufs, 32);
+                            spStatus = "Found " + std::to_string(spResults.size()) + " ranked discriminator(s)";
+                        } else if (readOk) {
+                            spStatus = "enter at least one enemy hex address";
+                        }
+                    }
+                }
+            }
+            if (!canSplit) ImGui::EndDisabled();
+            if (!spStatus.empty()) ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", spStatus.c_str());
+
+            if (!spResults.empty()) {
+                ImGui::BeginChild("##spres", ImVec2(560, 170), ImGuiChildFlags_Borders);
+                for (size_t ri = 0; ri < spResults.size(); ++ri) {
+                    const auto& c = spResults[ri];
+                    ImGui::PushID((int)ri);
+                    ImGui::Text("+0x%zX (%s)  Player=0x%llX  Enemy=0x%llX  [%d%% %s]",
+                                c.offset, c.width == 8 ? "u64" : "i32",
+                                (unsigned long long)c.playerVal, (unsigned long long)c.enemyVal,
+                                c.score > 100 ? 100 : c.score, c.note.c_str());
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Copy Lua Hook")) {
+                        std::string lua = hx::generate_team_hook_lua("", c, spRecipe);
+                        ImGui::SetClipboardText(lua.c_str());
+                        app.toast("team-checked Lua hook copied");
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndChild();
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
         }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(160);

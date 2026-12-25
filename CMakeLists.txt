@@ -294,6 +294,7 @@ add_executable(hexforge_tool WIN32
     tool/update_check.cpp
     tool/aob_migrator.cpp
     tool/region_timeline.cpp
+    tool/entity_split.cpp
     tool/app_patch.cpp
     tool/app_ipc.cpp
     tool/app_utils.cpp
@@ -344,6 +345,7 @@ add_executable(hexforge_tool WIN32
     tool/update_check.cpp
     tool/aob_migrator.cpp
     tool/region_timeline.cpp
+    tool/entity_split.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
@@ -404,6 +406,7 @@ add_executable(hexforge_trainer WIN32
     tool/update_check.cpp
     tool/aob_migrator.cpp
     tool/region_timeline.cpp
+    tool/entity_split.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
@@ -459,6 +462,7 @@ add_executable(hexforge_data_test
     tool/update_check.cpp
     tool/aob_migrator.cpp
     tool/region_timeline.cpp
+    tool/entity_split.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp

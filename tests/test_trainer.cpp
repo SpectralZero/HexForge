@@ -6,6 +6,7 @@
 #include "../tool/update_check.hpp"
 #include "../tool/aob_migrator.hpp"
 #include "../tool/region_timeline.hpp"
+#include "../tool/entity_split.hpp"
 
 void test_embedded_runtime(const std::function<void(bool, const std::string&)>& check);
 
@@ -565,6 +566,21 @@ int main() {
                 auto auditOff = hx::audit_trainer_readiness(adoc, nullptr);
                 check(!auditOff.checkedLive && auditOff.errorCount == 0 && auditOff.warningCount >= 3,
                       "Pre-Flight Audit reports unchecked-offline and empty-DISABLE warnings honestly");
+
+                // ADR-062: Split Player vs Enemy offset finder + team Lua hook codegen
+                std::vector<uint8_t> pObj(64, 0), eObj1(64, 0), eObj2(64, 0);
+                uint64_t pVtbl = 0x7FF600100000ULL, eVtbl = 0x7FF600200000ULL;
+                uint32_t pTeam = 1, eTeam = 2;
+                memcpy(pObj.data(), &pVtbl, 8);  memcpy(eObj1.data(), &eVtbl, 8);  memcpy(eObj2.data(), &eVtbl, 8);
+                memcpy(pObj.data() + 0x20, &pTeam, 4); memcpy(eObj1.data() + 0x20, &eTeam, 4); memcpy(eObj2.data() + 0x20, &eTeam, 4);
+                auto splits = hx::find_entity_split_candidates(pObj, {eObj1, eObj2}, 16);
+                check(splits.size() >= 2 && splits[0].offset == 0 && splits[0].width == 8 &&
+                      splits[1].offset == 0x20 && splits[1].playerVal == 1 && splits[1].enemyVal == 2,
+                      "Split Player vs Enemy ranks vtable (+0x0) and team flag (+0x20) at top");
+                std::string teamLua = hx::generate_team_hook_lua("base + 0x1000", splits[1], 1);
+                check(teamLua.find("umf.read_i32(rcx + 0x20)") != std::string::npos &&
+                      teamLua.find("umf.param('dmg_mult', 2.0)") != std::string::npos,
+                      "generate_team_hook_lua emits parameterized team-checked Lua hook");
             }
             test_project(check);
             test_embedded_runtime(check);
