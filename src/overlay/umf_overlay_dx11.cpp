@@ -95,17 +95,6 @@ static LRESULT CALLBACK hk_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InterlockedDecrement(&g_overlay_inflight);
         return orig ? CallWindowProcW(orig, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
     }
-    /* Pure Insert (no Ctrl/Shift/Alt) toggles total overlay visibility in-game
-     * without interfering with Ctrl+Insert (Trainer) or Ctrl+Shift+Insert (Studio). */
-    if (msg == WM_KEYDOWN && wp == VK_INSERT && ((lp & (1LL << 30)) == 0) &&
-        !(GetKeyState(VK_CONTROL) & 0x8000) &&
-        !(GetKeyState(VK_SHIFT)   & 0x8000) &&
-        !(GetKeyState(VK_MENU)    & 0x8000)) {
-        LONG prev = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0);
-        LONG next = prev ? 0L : 1L;
-        InterlockedExchange(&g_overlay_user_hidden, next);
-        UMF_INFO("Overlay: %s via Insert key", next ? "hidden" : "visible");
-    }
     const bool userHidden = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
     if (g_active && g_ready && !userHidden)
         ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp);

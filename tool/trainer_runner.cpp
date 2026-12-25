@@ -585,6 +585,8 @@ static bool prepare_runner_close() noexcept {
                     c.freeze = false;
                 }
             }
+            std::string oerr;
+            g_run->rt.call("overlayDisable", "null", oerr);
             g_run->rt.disconnect();
         }
         bool undone = hx::disable_code_cheats(g_run->target, g_run->doc.cheats, &error);
@@ -1060,7 +1062,10 @@ static void draw(Runner& r) {
         ImGui::Separator();
         ImGui::TextDisabled("Insert: hide overlay");
         ImGui::TextDisabled("Ctrl+Insert: show/hide UI");
-        if (!r.doc.updateUrl.empty()) {
+        const std::string updTargetUrl = !r.doc.updateUrl.empty()
+            ? r.doc.updateUrl
+            : (r.doc.github.rfind("https://", 0) == 0 ? r.doc.github : std::string());
+        if (!updTargetUrl.empty()) {
             ImGui::Spacing();
             static std::mutex trUpdMu;
             static hx::UpdateCheckResult trUpdRes;
@@ -1069,7 +1074,7 @@ static void draw(Runner& r) {
             if (checking) ImGui::BeginDisabled();
             if (ImGui::Button(checking ? "Checking..." : "Check for update", ImVec2(panelW, 26))) {
                 trUpdBusy = true;
-                std::string url = r.doc.updateUrl;
+                std::string url = updTargetUrl;
                 std::string cur = r.doc.version.empty() ? std::string(hx::kVersion) : r.doc.version;
                 {
                     std::lock_guard<std::mutex> lk(trUpdMu);
@@ -1149,6 +1154,55 @@ static void draw(Runner& r) {
             snprintf(pjson, sizeof(pjson), "{\"name\":\"%s\",\"value\":\"%s\"}", ch.paramName, ch.value);
             std::string perr;
             r.rt.call("setParam", pjson, perr);
+        };
+
+        // Clear, actionable notification banner for the user whenever a runtime
+        // pipe conflict, missing target, or broken health condition occurs.
+        if (!ok) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.24f, 0.18f, 0.06f, 0.90f));
+            ImGui::BeginChild("##notice_wait", ImVec2(0, 34), ImGuiChildFlags_Borders);
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f),
+                               "Waiting for %s - launch the game to activate cheats.",
+                               r.doc.target.empty() ? "target process" : r.doc.target.c_str());
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else if (!r.rt.connected() && runner_has_lua(r.doc)) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.14f, 0.08f, 0.92f));
+            ImGui::BeginChild("##notice_pipe", ImVec2(0, 48), ImGuiChildFlags_Borders);
+            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.30f, 1.0f),
+                               "Runtime pipe busy: another client (e.g. HexForge Studio) is connected to pid %u.",
+                               r.target.pid());
+            ImGui::TextDisabled("Close HexForge Studio so this Trainer can control Lua cheats and the in-game overlay.");
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
+        // Quick 1-Col / 2-Col view switcher so every trainer feels crisp at any option count.
+        {
+            const bool twoCol = r.doc.layout.columns >= 2;
+            ImGui::TextDisabled("Layout:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton(twoCol ? "Switch to 1-Column" : "Switch to 2-Column (Grid)")) {
+                r.doc.layout.columns = twoCol ? 1 : 2;
+            }
+            ImGui::Separator();
+        }
+
+        auto draw_pill_switch_shared = [](const char* id, bool on, bool disabled) -> bool {
+            const float w = 36.0f, h = 18.0f, rRad = h * 0.5f;
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton(id, ImVec2(w, h));
+            const bool clicked = !disabled && ImGui::IsItemClicked();
+            const bool hovered = !disabled && ImGui::IsItemHovered();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImU32 bg = disabled ? IM_COL32(36, 38, 48, 180)
+                     : on       ? (hovered ? IM_COL32(46, 184, 108, 255) : IM_COL32(36, 156, 92, 255))
+                                : (hovered ? IM_COL32(66, 70, 88, 255)  : IM_COL32(48, 52, 66, 255));
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), bg, rRad);
+            const float knobX = on ? (p.x + w - rRad) : (p.x + rRad);
+            dl->AddCircleFilled(ImVec2(knobX, p.y + rRad), rRad - 2.5f,
+                                disabled ? IM_COL32(130, 134, 148, 200) : IM_COL32(242, 245, 255, 255));
+            return clicked;
         };
 
         if (r.doc.cheats.empty()) {
@@ -1352,14 +1406,10 @@ static void draw(Runner& r) {
                         if (c.rtRecoveryPending && hx::is_code_cheat(c)) {
                             if (ImGui::SmallButton("Retry Undo")) hx::apply_patch_cheat(r.target, c, false, &c.rtError);
                         } else {
-                            // A filled ON/OFF pill reads better than a bare checkbox.
-                            const bool on = c.freeze;
-                            ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.16f, 0.55f, 0.34f, 1)
-                                                                      : ImVec4(0.20f, 0.22f, 0.28f, 1));
-                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? ImVec4(0.20f, 0.68f, 0.42f, 1)
-                                                                            : ImVec4(0.26f, 0.29f, 0.36f, 1));
-                            if (ImGui::Button(on ? "ON" : "OFF", ImVec2(-1, 0))) c.freeze = !c.freeze;
-                            ImGui::PopStyleColor(2);
+                            if (draw_pill_switch_shared("##sw1", c.freeze, !ok || (hx::is_lua_cheat(c) && !luaReady))) {
+                                push_live_param(c);
+                                c.freeze = !c.freeze;
+                            }
                         }
                     } else {
                         if (ImGui::SmallButton("Activate")) fire_set_once(r, (int)i);

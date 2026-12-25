@@ -350,6 +350,12 @@ static bool prepare_app_close() noexcept {
             app.addlog("close delayed: retained target recovery " + std::to_string(recovery.recoveryID) + " - " + why);
         }
     }
+    if (app.rt.connected()) {
+        std::string oerr;
+        app.rt.call("overlayDisable", "null", oerr);
+        app.rt.disconnect();
+        app.overlayArmed = false;
+    }
     if (!stopped) {
         app.addlog("close delayed: debugger recovery remains owned - " + debuggerError);
         app.toast("close delayed - retry debugger cleanup");
