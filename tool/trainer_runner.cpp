@@ -401,12 +401,37 @@ static bool runner_ensure_runtime(Runner& r, double now, std::string* why = null
     return true;
 }
 
+// Non-injecting connect for non-Lua trainers: if umf_runtime.dll is already
+// loaded in the target (e.g. injected by Studio), attach to the shared
+// multi-client pipe (ADR-058) for overlay handoff and HUD toasts without ever
+// injecting a DLL on its own.
+static bool runner_try_connect_existing_runtime(Runner& r, double now) {
+    if (!r.attached || !r.target.pid()) return false;
+    const uint32_t pid = r.target.pid();
+    if (r.runtimePid == pid && r.rt.connected()) return true;
+    if (r.runtimePid != pid) {
+        if (r.rt.connected()) r.rt.disconnect();
+        r.runtimeInjected = false;
+        r.runtimePid = 0;
+        r.overlayArmed = false;
+    }
+    if (now < r.nextRuntimeRetry) return false;
+    r.nextRuntimeRetry = now + 2.0;
+    std::string err;
+    if (!r.rt.connect(pid, err)) return false;
+    r.runtimePid = pid;
+    r.overlayNextSync = 0.0;
+    r.overlayArmed = true;
+    return true;
+}
+
 static void runner_overlay_push(Runner& r) {
-    if (!r.rt.connected()) return;
     // Delta check: skip redundant IPC pushes when the cheat list & on/off state
     // are unchanged (also paired with double-buffered staging in the runtime).
     static std::string lastSig;
     static uint32_t lastPid = 0;
+    if (!r.rt.connected()) { lastPid = 0; lastSig.clear(); return; }
+    if (r.overlayNextSync == 0.0) { lastPid = 0; lastSig.clear(); }
     std::string sig;
     for (const auto& c : r.doc.cheats) {
         sig += c.label;
@@ -720,13 +745,57 @@ static void on_hotkey(WPARAM id) {
     }
 }
 
+static bool g_hkRegistered[64] = {};
+static bool g_hkPrevDown[64] = {};
+static double g_nextHkRetry = 0.0;
+
 static void sync_hotkeys(Runner& r) {
     if (!g_hwnd) return;
-    for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
-    for (size_t i = 0; i < r.doc.cheats.size() && i < 64; ++i)
-        if (r.doc.cheats[i].hotkey)
-            RegisterHotKey(g_hwnd, HK_BASE + (int)i, hx::hk_mods_of(r.doc.cheats[i].hotkey),
-                           hx::hk_vk_of(r.doc.cheats[i].hotkey));
+    for (int i = 0; i < 64; ++i) {
+        UnregisterHotKey(g_hwnd, HK_BASE + i);
+        g_hkRegistered[i] = false;
+        g_hkPrevDown[i] = false;
+    }
+    for (size_t i = 0; i < r.doc.cheats.size() && i < 64; ++i) {
+        if (r.doc.cheats[i].hotkey) {
+            g_hkRegistered[i] = RegisterHotKey(g_hwnd, HK_BASE + (int)i,
+                                               hx::hk_mods_of(r.doc.cheats[i].hotkey),
+                                               hx::hk_vk_of(r.doc.cheats[i].hotkey)) != 0;
+        }
+    }
+}
+
+// Fallback for hotkeys whose RegisterHotKey failed (e.g. Studio also open and
+// holding F1/F2): retries OS registration every 1s and polls edge-triggered
+// GetAsyncKeyState in the meantime so trainer hotkeys always work in-game.
+static void poll_unregistered_hotkeys(Runner& r, double now) {
+    if (!g_hwnd) return;
+    const bool retryOs = (now >= g_nextHkRetry);
+    if (retryOs) g_nextHkRetry = now + 1.0;
+    const bool ctrlDown  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool altDown   = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
+    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
+    for (size_t i = 0; i < r.doc.cheats.size() && i < 64; ++i) {
+        const int hk = r.doc.cheats[i].hotkey;
+        if (!hk || g_hkRegistered[i]) continue;
+        const UINT mods = hx::hk_mods_of(hk);
+        const UINT vk   = hx::hk_vk_of(hk);
+        if (retryOs) {
+            if (RegisterHotKey(g_hwnd, HK_BASE + (int)i, mods, vk)) {
+                g_hkRegistered[i] = true;
+                g_hkPrevDown[i] = false;
+                continue;
+            }
+        }
+        const bool modsMatch = (((mods & MOD_CONTROL) != 0) == ctrlDown) &&
+                               (((mods & MOD_ALT)     != 0) == altDown) &&
+                               (((mods & MOD_SHIFT)   != 0) == shiftDown);
+        const bool down = modsMatch && ((GetAsyncKeyState((int)vk) & 0x8000) != 0);
+        if (down && !g_hkPrevDown[i]) {
+            on_hotkey((WPARAM)(HK_BASE + (int)i));
+        }
+        g_hkPrevDown[i] = down;
+    }
 }
 
 static uint32_t find_pid_by_name(const std::string& name) {
@@ -772,6 +841,13 @@ static void maintain_attach(Runner& r, double now) {
                 r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) +
                            ") - runtime: " + why;
             }
+        } else if (!runner_has_lua(r.doc)) {
+            if (runner_try_connect_existing_runtime(r, now)) {
+                r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) +
+                           ", shared runtime connected)";
+            } else {
+                r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) + ")";
+            }
         } else {
             r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(r.target.pid()) + ")";
         }
@@ -806,6 +882,9 @@ static void maintain_attach(Runner& r, double now) {
                 r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) +
                            ") - runtime: " + why;
             }
+        } else if (runner_try_connect_existing_runtime(r, now)) {
+            r.status = "attached to " + r.doc.target + "  (pid " + std::to_string(pid) +
+                       ", shared runtime connected)";
         }
     } else {
         r.attached = r.target.attached();
@@ -1632,6 +1711,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (!running) break;
 
         double now = (double)GetTickCount64() / 1000.0;
+        poll_unregistered_hotkeys(run, now);
         maintain_attach(run, now);
         runner_tick_lua(run, now);
 

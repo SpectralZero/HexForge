@@ -100,11 +100,17 @@ void draw_help_tab(App& app) {
              "and OFL licenses.");
         item("Runtime",
              "In-process Lua IDE (syntax highlighting, autocomplete, umf.* API browser, RE cookbook, snippet library, "
-             "persisted REPL history) over \\\\.\\pipe\\umf-studio-<pid>. Supports up to 128 hooks, opt-in {mutate=true} "
-             "register mutation, umf.unhook verification, mitigations, live log, and fail-closed De-inject runtime "
-             "(ADR-052: refuses while any patch, cave, hook, trace, watch, or overlay callback is armed; performs Stage A "
-             "deactivate and, only when proven quiescent with zero retained trampolines/VEH, Stage B verified DLL unload). "
-             "Exported trainers embed this runtime as RCDATA 201 and extract/inject it to %TEMP%\\hexforge-runtime-<hash>.dll.");
+             "persisted REPL history) over \\\\.\\pipe\\umf-studio-<pid> (supports up to 4 concurrent clients with "
+             "overlay ownership handoff so Studio and an exported Trainer share one runtime, ADR-058). Supports up to "
+             "128 hooks, opt-in {mutate=true} register mutation, umf.param/capture_ptr, umf.unhook verification, "
+             "mitigations, live log, and fail-closed De-inject runtime (ADR-052: refuses while any patch, cave, hook, "
+             "trace, watch, overlay callback, or second IPC client is active). Exported trainers embed this runtime "
+             "as RCDATA 201 and extract/inject it to %TEMP%\\hexforge-runtime-<hash>.dll.");
+        item("v2.6.0 Highlights",
+             "Multi-client IPC with overlay handoff (ADR-058); Pointer Scanner 2 Compare maps (.ptrmap) with deviation "
+             "slider & module filter (ADR-059); [Category] 2-column trainer grid & Pre-Flight Readiness Audit (ADR-060); "
+             "in-game 1.8s HUD toasts & live < val > overlay steppers (ADR-061); Struct Split Player vs Enemy finder & "
+             "team hook codegen (ADR-062); Watch 10 Hz sparklines & Find Writes 1-click +Promote to Trainer (ADR-063).");
         item("Log",
              "Chronological action log mirrored to hexforge.log next to the exe. Unhandled crashes write hexforge-crash.dmp.");
     }

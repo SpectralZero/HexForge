@@ -19,9 +19,10 @@ using hx::Cheat;
 // so the overlay reflects changes made in the tool. Skips redundant pushes when
 // the visible row signature is unchanged (BUG F5).
 void overlay_push_rows(App& app) {
-    if (!app.rt.connected()) return;
     static std::string lastSig;
     static uint32_t lastPid = 0;
+    if (!app.rt.connected()) { lastPid = 0; lastSig.clear(); return; }
+    if (app.overlayNextSync == 0.0) { lastPid = 0; lastSig.clear(); }
     const uint32_t curPid = app.target.pid();
     std::string sig;
     sig.reserve(app.cheats.size() * 40 + 16);

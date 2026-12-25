@@ -964,11 +964,31 @@ void draw_trainer_tab(App& app) {
     health_draw_banner(app);
     {
         size_t absValueCount = 0;
-        for (const auto& c : app.cheats) if (c.kind == 0) ++absValueCount;
+        std::unordered_map<int, int> liveKeyCounts;
+        std::vector<int> liveKeyOrder;
+        for (const auto& c : app.cheats) {
+            if (c.kind == 0) ++absValueCount;
+            if (c.hotkey) {
+                if (liveKeyCounts[c.hotkey] == 0) liveKeyOrder.push_back(c.hotkey);
+                ++liveKeyCounts[c.hotkey];
+            }
+        }
         if (absValueCount > 0) {
             ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f),
                                "Note: %zu absolute-address value cheat(s) will not survive a game restart - use pointer or AOB cheats for exported trainers.",
                                absValueCount);
+        }
+        std::string dupSummary;
+        for (int hk : liveKeyOrder) {
+            if (liveKeyCounts[hk] > 1) {
+                if (!dupSummary.empty()) dupSummary += ", ";
+                dupSummary += hx::hk_name(hk) + " (" + std::to_string(liveKeyCounts[hk]) + " rows)";
+            }
+        }
+        if (!dupSummary.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.32f, 0.36f, 1.0f),
+                               "Warning: duplicate hotkey binding(s): %s - pressing a shared key triggers all bound rows together.",
+                               dupSummary.c_str());
         }
     }
     // Hotkey map panel (Area 4.5): lists assigned hotkeys, detects conflicts,

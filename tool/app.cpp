@@ -1396,7 +1396,7 @@ static void drawFindWrites(App& app) {
     ImGui::BeginChild("hits", ImVec2(0, -detailsHeight), true, ImGuiWindowFlags_HorizontalScrollbar);
     const float moduleOffsetWidth =
         (std::max)(205.0f, ImGui::CalcTextSize("module.exe+00000000").x + 24.0f);
-    if (ImGui::BeginTable("fw", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+    if (ImGui::BeginTable("fw_v26", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
                                       ImGuiTableFlags_Resizable)) {
         ImGui::TableSetupColumn("Instruction (RIP)", ImGuiTableColumnFlags_WidthFixed, 152);
@@ -1405,7 +1405,7 @@ static void drawFindWrites(App& app) {
         ImGui::TableSetupColumn("RCX", ImGuiTableColumnFlags_WidthFixed, 152);
         ImGui::TableSetupColumn("RDX", ImGuiTableColumnFlags_WidthFixed, 152);
         ImGui::TableSetupColumn("RSP", ImGuiTableColumnFlags_WidthFixed, 152);
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 325);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 345);
         ImGui::TableHeadersRow();
         for (size_t i = 0; i < hits.size(); ++i) {
             ImGui::TableNextRow();
@@ -1516,6 +1516,22 @@ static void drawFindWrites(App& app) {
                     std::snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX",
                                   (unsigned long long)wstart);
                     app.pendingTab = "Disasm";
+                }
+                if (ImGui::MenuItem("Promote to Trainer Option...")) {
+                    int wlen = 0;
+                    std::string aob = make_aob_from_rip(app, hits[i].rip, &wlen);
+                    app.promoteRip = hits[i].rip;
+                    app.promoteInstLen = wlen;
+                    app.promoteAob = aob;
+                    app.promoteModOff = modOff;
+                    app.promoteRecipe = 0;
+                    snprintf(app.promoteLabel, sizeof(app.promoteLabel), "[Combat] %s",
+                             modOff.empty() ? "Option" : modOff.c_str());
+                    snprintf(app.promoteParam, sizeof(app.promoteParam), "mult_%llx",
+                             (unsigned long long)(hits[i].rip & 0xFFFF));
+                    snprintf(app.promoteValue, sizeof(app.promoteValue), "2.0");
+                    app.promoteNote[0] = '\0';
+                    app.promoteOpenReq = true;
                 }
                 ImGui::EndPopup();
             }
@@ -1635,7 +1651,7 @@ static void drawFindWrites(App& app) {
                          (unsigned long long)(hits[i].rip & 0xFFFF));
                 snprintf(app.promoteValue, sizeof(app.promoteValue), "2.0");
                 app.promoteNote[0] = '\0';
-                ImGui::OpenPopup("Promote to Trainer Option##adr063");
+                app.promoteOpenReq = true;
             }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Promote this writer site into a categorized Trainer option (AOB NOP, Lua Stepper, or Lua Capture Ptr) - always added OFF (ADR-063).");
@@ -1703,6 +1719,10 @@ static void drawFindWrites(App& app) {
     }
 
     // ADR-063: 1-click "Promote to Trainer Option..." modal from Find Writes.
+    if (app.promoteOpenReq) {
+        app.promoteOpenReq = false;
+        ImGui::OpenPopup("Promote to Trainer Option##adr063");
+    }
     if (ImGui::BeginPopupModal("Promote to Trainer Option##adr063", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Promote Find Writes Hit -> Trainer Option");
         ImGui::TextDisabled("Site: 0x%016llX (%s)  |  inst len: %d B  |  always added OFF",
@@ -1766,12 +1786,22 @@ static void drawFindWrites(App& app) {
             }
             std::string hidVar = "_hx_prom_" + std::string(app.promoteParam[0] ? app.promoteParam : "hook");
 
+            bool promoteRefused = false;
             if (app.promoteRecipe == 0) {
                 c.kind = 1;
                 c.mode = 0;
                 c.uiControl = 0;
                 snprintf(c.aob, sizeof(c.aob), "%s", app.promoteAob.c_str());
                 snprintf(c.value, sizeof(c.value), "%d", app.promoteInstLen);
+                hx::CheatVersion ver;
+                std::string verErr;
+                if (!hx::capture_cheat_version(app.target, c, ver, &verErr)) {
+                    app.addlog("promote AOB NOP refused: " + (verErr.empty() ? std::string("non-unique or invalid AOB") : verErr));
+                    app.toast("promote refused: AOB is not unique (use Lua recipe or widen AOB)");
+                    promoteRefused = true;
+                } else {
+                    c.version = std::move(ver);
+                }
             } else if (app.promoteRecipe == 1) {
                 c.kind = 5;
                 c.mode = 0;
@@ -1814,11 +1844,13 @@ static void drawFindWrites(App& app) {
                               + ptrVar + " = nil\n";
             }
 
-            app.cheats.push_back(std::move(c));
-            app.hotkeysDirty = true;
-            app.gotoTrainer = true;
-            app.addlog("promoted Find Writes hit (" + app.promoteModOff + ") to Trainer (OFF)");
-            app.toast("promoted to Trainer (OFF)");
+            if (!promoteRefused) {
+                app.cheats.push_back(std::move(c));
+                app.hotkeysDirty = true;
+                app.gotoTrainer = true;
+                app.addlog("promoted Find Writes hit (" + app.promoteModOff + ") to Trainer (OFF)");
+                app.toast("promoted to Trainer (OFF)");
+            }
             ImGui::CloseCurrentPopup();
         }
         if (!canAdd) ImGui::EndDisabled();
@@ -4147,8 +4179,17 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.lpszClassName = L"HexforgeToolWnd";
     RegisterClassExW(&wc);
 
+    RECT wa = {0, 0, 1920, 1080};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int workW = (int)(wa.right - wa.left);
+    const int workH = (int)(wa.bottom - wa.top);
+    const int initW = (std::min)(1560, (std::max)(1100, workW - 40));
+    const int initH = (std::min)(920,  (std::max)(740,  workH - 40));
+    const int initX = (int)wa.left + (std::max)(0, (workW - initW) / 2);
+    const int initY = (int)wa.top  + (std::max)(0, (workH - initH) / 2);
+
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Hexforge", WS_OVERLAPPEDWINDOW,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 1240, 820, nullptr, nullptr, hInst, nullptr);
+                                initX, initY, initW, initH, nullptr, nullptr, hInst, nullptr);
     g_hwnd = hwnd;
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();

@@ -19,7 +19,13 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
-| [ADR-057](#adr-057) | Headless CLI and opt-in read-only stdio MCP server (`hexforge_cli.exe`) | Accepted |
+| [ADR-063](#adr-063) | Watch 10 Hz sparklines and 1-click Promote to Trainer Option | Accepted |
+| [ADR-062](#adr-062) | One-click Split Player vs Enemy offset finder and team hook codegen | Accepted |
+| [ADR-061](#adr-061) | In-game transient HUD toasts and live `< val >` overlay steppers | Accepted |
+| [ADR-060](#adr-060) | Categorized 2-column trainer grid and honest Pre-Flight Readiness Audit | Accepted |
+| [ADR-059](#adr-059) | Pointer Scanner 2 `.ptrmap` compare modal with deviation slider and module filter | Accepted |
+| [ADR-058](#adr-058) | Multi-client concurrent named pipe (max 4) with overlay ownership handoff | Accepted |
+| [ADR-057](#adr-057) | Headless read-only CLI (`hexforge_cli.exe`; `--mcp` removed in v2.6.0) | Accepted |
 | [ADR-056](#adr-056) | Pointer Scanner 2 multi-map compare and bounded Region Timeline | Accepted |
 | [ADR-055](#adr-055) | C3 Zydis-semantic AOB update migrator (unique-match-only) | Accepted |
 | [ADR-054](#adr-054) | Parameterized standalone trainer controls and live runtime `umf.param` / `umf.capture_ptr` | Accepted |
@@ -79,10 +85,40 @@ rediscovering the constraints.
 
 ---
 
-<a id="adr-057"></a>
-## ADR-057 — Headless CLI and opt-in read-only stdio MCP server (`hexforge_cli.exe`)
+<a id="adr-063"></a>
+## ADR-063 — Watch 10 Hz sparklines and 1-click Promote to Trainer Option
 - **Date:** 2026-12-25 · **Status:** Accepted
-- **Decision:** Ship `hexforge_cli.exe` (`tool/cli_main.cpp`) exposing strictly read-only PE inspection (`pe-info`) and C3 Zydis-semantic AOB tools (`build-aob`, `migrate-aob`) over both CLI and an opt-in stdio JSON-RPC 2.0 MCP server (`--mcp`, 64 KiB line cap). Zero write/patch/inject tools exist in the MCP surface.
+- **Decision:** Add a zero-allocation 60-sample 10 Hz sparkline column (`ImGui::PlotLines`, capped at 64 watch rows) to `tool/ui_watch.cpp` and a `+Promote` button + modal in `Find Writes` (`tool/app.cpp`) that converts a writer site into a categorized Trainer option (`AOB NOP`, `Lua Multiplier < val >`, or `Lua Capture Ptr APPLY`) always inserted sanitized OFF.
+
+<a id="adr-062"></a>
+## ADR-062 — One-click Split Player vs Enemy offset finder and team hook codegen
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Add `tool/entity_split.hpp` and `tool/entity_split.cpp` providing strictly read-only Player-vs-Enemy discriminator ranking (aligned vtable/u64 + int32 exact splits) and team-checked Lua hook generation (God Mode / Damage Multiplier / One-Hit Kill) surfaced in `tool/ui_struct.cpp`.
+
+<a id="adr-061"></a>
+## ADR-061 — In-game transient HUD toasts and live `< val >` overlay steppers
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Extend `src/overlay/umf_overlay_model.h`, `src/overlay/umf_overlay_model.c`, `src/overlay/umf_overlay_dx11.cpp`, `src/ipc/umf_ipc.c`, and `tool/trainer_runner.cpp` with a bounded 4-slot SRWLOCK-guarded 1.8s non-interactive HUD toast ring (visible even when `Insert` hides the main overlay panel) and live in-overlay `< val >` steppers mutating `umf_param_set` directly.
+
+<a id="adr-060"></a>
+## ADR-060 — Categorized 2-column trainer grid and honest Pre-Flight Readiness Audit
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Add `hx::split_cheat_category` (parsing `[Category] Name` into deterministic first-seen section dividers in `tool/trainer_runner.cpp`) and `hx::audit_trainer_readiness` in `tool/trainer.hpp` and `tool/trainer.cpp`, surfaced in `tool/ui_trainer.cpp` Export Preparation with honest offline reporting (`"unchecked (not attached)"`), empty Lua DISABLE warnings, duplicate hotkey detection, and raw-address advisories.
+
+<a id="adr-059"></a>
+## ADR-059 — Pointer Scanner 2 `.ptrmap` compare modal with deviation slider and module filter
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Wire `Compare maps...` in `tool/app.cpp` (Pointer Scan tab) reusing `HEXPTR1` `.ptrmap` files and `hx::compare_pointer_maps` with a 0..256 B deviation slider, module-only filter, live preview, and one-click `Apply to Results`.
+
+<a id="adr-058"></a>
+## ADR-058 — Multi-client concurrent named pipe (max 4) with overlay ownership handoff
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Refactor `src/ipc/umf_ipc.c` to support up to `UMF_IPC_MAX_CLIENTS = 4` concurrent pipe clients (enabling Studio + exported Trainer to share one injected runtime without double-injecting), with strict lock ordering (`g_dispatch_lock` -> `g_clients_lock` -> `client->write_lock`; `g_dispatch_lock` always before `umf_lua_exec_lock`), overlay ownership handoff (`handoffPreserved:true` on non-owner disable), and atomic `active_clients > 1` refusal inside `runtimeUnload`.
+
+<a id="adr-057"></a>
+## ADR-057 — Headless read-only CLI (`hexforge_cli.exe`; `--mcp` removed in v2.6.0)
+- **Date:** 2026-12-25 · **Status:** Accepted (updated in v2.6.0)
+- **Decision:** Ship `hexforge_cli.exe` (`tool/cli_main.cpp`) as a strictly read-only, pure scriptable JSON CLI (`pe-info`, `disasm`, `strings`, `imports`, `build-aob`, `migrate-aob`, `snapshot-diff`) with defined exit codes (0 ok, 1 error/refusal, 2 usage). In v2.6.0 the experimental `--mcp` stdio server was removed to keep the CLI zero-AI and strictly scriptable; zero write/patch/inject tools exist.
 
 <a id="adr-056"></a>
 ## ADR-056 — Pointer Scanner 2 multi-map compare and bounded Region Timeline

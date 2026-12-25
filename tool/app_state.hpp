@@ -545,6 +545,7 @@ struct App {
     char promoteParam[32] = "";
     char promoteValue[32] = "";
     char promoteNote[128] = "";
+    bool promoteOpenReq = false;
 
     std::vector<std::string> log;
     char logFilter[96] = "";

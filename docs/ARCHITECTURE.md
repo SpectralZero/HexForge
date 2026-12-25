@@ -248,6 +248,8 @@ HexForge/
     debug_controller.hpp
     embedded_runtime.cpp
     embedded_runtime.hpp
+    entity_split.cpp
+    entity_split.hpp
     fonts.cpp
     fonts.hpp
     hexforge.rc
@@ -432,6 +434,7 @@ HexForge/
       v2.4.0.md
       v2.4.1.md
       v2.5.0.md
+      v2.6.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md

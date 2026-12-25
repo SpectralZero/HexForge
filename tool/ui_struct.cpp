@@ -807,23 +807,40 @@ void draw_struct_tab(App& app) {
             if (!spStatus.empty()) ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", spStatus.c_str());
 
             if (!spResults.empty()) {
-                ImGui::BeginChild("##spres", ImVec2(560, 170), ImGuiChildFlags_Borders);
-                for (size_t ri = 0; ri < spResults.size(); ++ri) {
-                    const auto& c = spResults[ri];
-                    ImGui::PushID((int)ri);
-                    ImGui::Text("+0x%zX (%s)  Player=0x%llX  Enemy=0x%llX  [%d%% %s]",
-                                c.offset, c.width == 8 ? "u64" : "i32",
-                                (unsigned long long)c.playerVal, (unsigned long long)c.enemyVal,
-                                c.score > 100 ? 100 : c.score, c.note.c_str());
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Copy Lua Hook")) {
-                        std::string lua = hx::generate_team_hook_lua("", c, spRecipe);
-                        ImGui::SetClipboardText(lua.c_str());
-                        app.toast("team-checked Lua hook copied");
+                if (ImGui::BeginTable("##spres_tbl", 5,
+                                      ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                      ImGuiTableFlags_SizingFixedFit,
+                                      ImVec2(830, 260))) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 95);
+                    ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthFixed, 155);
+                    ImGui::TableSetupColumn("Enemy", ImGuiTableColumnFlags_WidthFixed, 155);
+                    ImGui::TableSetupColumn("Score / Match", ImGuiTableColumnFlags_WidthFixed, 235);
+                    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 115);
+                    ImGui::TableHeadersRow();
+                    for (size_t ri = 0; ri < spResults.size(); ++ri) {
+                        const auto& c = spResults[ri];
+                        ImGui::TableNextRow();
+                        ImGui::PushID((int)ri);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::Text("+0x%zX (%s)", c.offset, c.width == 8 ? "u64" : "i32");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("0x%llX", (unsigned long long)c.playerVal);
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("0x%llX", (unsigned long long)c.enemyVal);
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::Text("%d%% %s", c.score > 100 ? 100 : c.score, c.note.c_str());
+                        ImGui::TableSetColumnIndex(4);
+                        if (ImGui::SmallButton("Copy Lua Hook")) {
+                            std::string lua = hx::generate_team_hook_lua("", c, spRecipe);
+                            ImGui::SetClipboardText(lua.c_str());
+                            app.toast("team-checked Lua hook copied");
+                        }
+                        ImGui::PopID();
                     }
-                    ImGui::PopID();
+                    ImGui::EndTable();
                 }
-                ImGui::EndChild();
             }
             ImGui::Separator();
             if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
