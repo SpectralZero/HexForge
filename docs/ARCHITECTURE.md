@@ -210,6 +210,8 @@ HexForge/
       umf_platform.c
     umf_init.c
   tool/
+    aob_migrator.cpp
+    aob_migrator.hpp
     app.cpp
     app_ipc.cpp
     app_ipc.hpp
@@ -231,6 +233,7 @@ HexForge/
     call_graph.hpp
     cheat_health.cpp
     cheat_health.hpp
+    cli_main.cpp
     cluster.cpp
     cluster.hpp
     code_editor.cpp
@@ -271,6 +274,8 @@ HexForge/
     re_workflows.hpp
     recipe.cpp
     recipe.hpp
+    region_timeline.cpp
+    region_timeline.hpp
     signature.cpp
     signature.hpp
     snapshot.cpp
@@ -310,6 +315,8 @@ HexForge/
     ui_trainer.cpp
     ui_trainer.hpp
     ui_watch.cpp
+    update_check.cpp
+    update_check.hpp
     xref_index.cpp
     xref_index.hpp
   tests/
@@ -424,6 +431,7 @@ HexForge/
       v2.3.1.md
       v2.4.0.md
       v2.4.1.md
+      v2.5.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md

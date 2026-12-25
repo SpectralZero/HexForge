@@ -19,6 +19,10 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-057](#adr-057) | Headless CLI and opt-in read-only stdio MCP server (`hexforge_cli.exe`) | Accepted |
+| [ADR-056](#adr-056) | Pointer Scanner 2 multi-map compare and bounded Region Timeline | Accepted |
+| [ADR-055](#adr-055) | C3 Zydis-semantic AOB update migrator (unique-match-only) | Accepted |
+| [ADR-054](#adr-054) | Parameterized standalone trainer controls and live runtime `umf.param` / `umf.capture_ptr` | Accepted |
 | [ADR-053](#adr-053) | Opt-in in-process VEH + DR0 Find Writes with permanent VEH and shared DR slot arbitration | Accepted |
 | [ADR-052](#adr-052) | Fail-closed runtime deactivate (Stage A) and verified DLL unload (Stage B) | Accepted |
 | [ADR-051](#adr-051) | .hxproj session workspace with reference-only canonical files and hard freeze sanitization | Accepted |
@@ -74,6 +78,26 @@ rediscovering the constraints.
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
 
 ---
+
+<a id="adr-057"></a>
+## ADR-057 — Headless CLI and opt-in read-only stdio MCP server (`hexforge_cli.exe`)
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Ship `hexforge_cli.exe` (`tool/cli_main.cpp`) exposing strictly read-only PE inspection (`pe-info`) and C3 Zydis-semantic AOB tools (`build-aob`, `migrate-aob`) over both CLI and an opt-in stdio JSON-RPC 2.0 MCP server (`--mcp`, 64 KiB line cap). Zero write/patch/inject tools exist in the MCP surface.
+
+<a id="adr-056"></a>
+## ADR-056 — Pointer Scanner 2 multi-map compare and bounded Region Timeline
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Add `hx::compare_pointer_maps` (deviation tolerance + module filter) in `tool/trainer.cpp` and a bounded read-only `hx::RegionTimeline` (64 frames × 4 MiB max) plus normalized float (`0..1`) and small-enum (`0..20`) hard-logic discovery helpers (`tool/region_timeline.hpp`, `tool/region_timeline.cpp`) surfaced in the Struct Dissector.
+
+<a id="adr-055"></a>
+## ADR-055 — C3 Zydis-semantic AOB update migrator (unique-match-only)
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Add `tool/aob_migrator.hpp` and `tool/aob_migrator.cpp` decoding recorded bytes with Zydis, wildcarding volatile 32-bit displacements and relative branch/call immediates (preserving opcodes and small struct offsets), and proposing an AOB update in `tool/ui_health.cpp` **only** when a unique (1-of-1) match exists with explicit user review.
+
+<a id="adr-054"></a>
+## ADR-054 — Parameterized standalone trainer controls and live runtime `umf.param` / `umf.capture_ptr`
+- **Date:** 2026-12-25 · **Status:** Accepted
+- **Decision:** Extend `.hexforge` (`#PARAM`, `#UPDATE_URL`) and `hexforge_trainer.exe` with 2-column grid layout, `Toggle`, `Apply + Value`, and `Stepper (< val >)` controls, `(!)` tooltips, optional WinHTTP `Check for update` (`tool/update_check.cpp`), `Insert` overlay hide/show, `Ctrl+Insert` (Trainer) / `Ctrl+Shift+Insert` (Studio) window-priority hotkeys, and a bounded thread-safe runtime parameter/pointer store (`umf.param`, `umf.set_param`, `umf.capture_ptr`, `umf.get_ptr`, IPC `setParam`/`getParam`/`getCapturedPtr`).
 
 <a id="adr-053"></a>
 ## ADR-053 — Opt-in in-process VEH + DR0 Find Writes with permanent VEH and shared DR slot arbitration

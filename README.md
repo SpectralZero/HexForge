@@ -2,13 +2,13 @@
 
 **A native, fail-closed Windows x64 reverse-engineering workbench and single-file standalone trainer studio.**
 
-[![release](https://img.shields.io/badge/release-v2.4.1-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.4.1)
+[![release](https://img.shields.io/badge/release-v2.5.0-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.5.0)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)
 ![language](https://img.shields.io/badge/language-C17%20%2F%20C%2B%2B20-00599C?style=flat-square)
 ![runtime](https://img.shields.io/badge/runtime-DirectX%2011-107C10?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)
 
-**[Download Latest Release (v2.4.1)](https://github.com/SpectralZero/HexForge/releases/latest)** · **[Read the Wiki](https://github.com/SpectralZero/HexForge/wiki)** · **[Hard-Logic Playbook](https://github.com/SpectralZero/HexForge/wiki/Hard-Logic-Playbook)** · **[Release Notes](docs/releases/v2.4.1.md)** · **[ADR Log](docs/DECISIONS.md)**
+**[Download Latest Release (v2.5.0)](https://github.com/SpectralZero/HexForge/releases/latest)** · **[Read the Wiki](https://github.com/SpectralZero/HexForge/wiki)** · **[Hard-Logic Playbook](https://github.com/SpectralZero/HexForge/wiki/Hard-Logic-Playbook)** · **[Release Notes](docs/releases/v2.5.0.md)** · **[ADR Log](docs/DECISIONS.md)**
 
 ---
 
