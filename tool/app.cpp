@@ -827,6 +827,101 @@ static void drawPointerScan(App& app) {
                           "scan -> Save map -> restart the target -> Load map -> Revalidate.\n"
                           "Whatever still resolves is a genuinely static path.");
     ImGui::SameLine();
+    ImGui::BeginDisabled(scanning || revalidating);
+    if (ImGui::Button("Compare maps...")) ImGui::OpenPopup("Compare Pointer Maps (.ptrmap)");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Pointer Scanner 2 (ADR-059): compare two .ptrmap files (or current results vs a saved map)\n"
+                          "with an offset deviation slider and optional module filter.");
+
+    if (ImGui::BeginPopupModal("Compare Pointer Maps (.ptrmap)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static std::vector<hx::PtrChain> cmpA, cmpB, cmpMatched;
+        static std::string cmpLabelA = "(none)", cmpLabelB = "(none)", cmpStatus;
+        static int cmpDev = 0;
+        static char cmpMod[128] = "";
+
+        if (ImGui::Button("Use current results as Map A")) {
+            cmpA = app.ptrChains;
+            cmpLabelA = "current scan (" + std::to_string(cmpA.size()) + " chains)";
+            cmpMatched.clear(); cmpStatus.clear();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load Map A (.ptrmap)...")) {
+            std::string p = pick_file(false, L"Hexforge pointer map\0*.ptrmap\0All files\0*.*\0", L"ptrmap");
+            if (!p.empty()) {
+                std::string raw, err;
+                PtrMapText parsed;
+                if (hx::read_file(u2w(p), kMaxPtrMapText, raw, &err) &&
+                    parse_ptrmap_text(raw, parsed, &err)) {
+                    cmpA = std::move(parsed.chains);
+                    cmpLabelA = p + " (" + std::to_string(cmpA.size()) + " chains)";
+                    cmpMatched.clear(); cmpStatus.clear();
+                } else {
+                    cmpStatus = "Map A load failed: " + err;
+                }
+            }
+        }
+        ImGui::TextDisabled("Map A: %s", cmpLabelA.c_str());
+
+        if (ImGui::Button("Load Map B (.ptrmap)...")) {
+            std::string p = pick_file(false, L"Hexforge pointer map\0*.ptrmap\0All files\0*.*\0", L"ptrmap");
+            if (!p.empty()) {
+                std::string raw, err;
+                PtrMapText parsed;
+                if (hx::read_file(u2w(p), kMaxPtrMapText, raw, &err) &&
+                    parse_ptrmap_text(raw, parsed, &err)) {
+                    cmpB = std::move(parsed.chains);
+                    cmpLabelB = p + " (" + std::to_string(cmpB.size()) + " chains)";
+                    cmpMatched.clear(); cmpStatus.clear();
+                } else {
+                    cmpStatus = "Map B load failed: " + err;
+                }
+            }
+        }
+        ImGui::TextDisabled("Map B: %s", cmpLabelB.c_str());
+        ImGui::Separator();
+
+        ImGui::SetNextItemWidth(220);
+        ImGui::SliderInt("Max deviation (bytes)", &cmpDev, 0, 256);
+        ImGui::SetNextItemWidth(220);
+        ImGui::InputTextWithHint("Module filter", "optional, e.g. re3.exe", cmpMod, sizeof(cmpMod));
+
+        const bool canCmp = !cmpA.empty() && !cmpB.empty();
+        if (!canCmp) ImGui::BeginDisabled();
+        if (ImGui::Button("Run Compare", ImVec2(120, 0))) {
+            std::wstring onlyMod = cmpMod[0] ? widen(cmpMod) : std::wstring();
+            cmpMatched = hx::compare_pointer_maps(cmpA, cmpB, (int64_t)cmpDev, onlyMod);
+            cmpStatus = "Matched " + std::to_string(cmpMatched.size()) + " resilient chain(s) (deviation <= " +
+                        std::to_string(cmpDev) + " B)";
+        }
+        if (!canCmp) ImGui::EndDisabled();
+
+        if (!cmpStatus.empty()) ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", cmpStatus.c_str());
+        if (!cmpMatched.empty()) {
+            ImGui::BeginChild("##ptrcmpprev", ImVec2(520, 140), ImGuiChildFlags_Borders);
+            const size_t showN = cmpMatched.size() < 200 ? cmpMatched.size() : 200;
+            for (size_t k = 0; k < showN; ++k)
+                ImGui::TextUnformatted(hx::format_pointer_chain(cmpMatched[k]).c_str());
+            if (cmpMatched.size() > showN)
+                ImGui::TextDisabled("... and %zu more", cmpMatched.size() - showN);
+            ImGui::EndChild();
+        }
+        ImGui::Separator();
+        const bool canApply = !cmpMatched.empty();
+        if (!canApply) ImGui::BeginDisabled();
+        if (ui_primary_button("Apply to Results", ImVec2(140, 0))) {
+            app.ptrChains = cmpMatched;
+            prepare_ptr_cache(app.target, app.ptrChains, app.ptrResolved, app.ptrStatus);
+            app.addlog("pointer compare applied: " + std::to_string(app.ptrChains.size()) + " chain(s)");
+            ImGui::CloseCurrentPopup();
+        }
+        if (!canApply) ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    ImGui::SameLine();
     ImGui::Checkbox("only working", &app.ptrOnlyWorking);
     const char* valueTypes[] = { "int8", "int16", "int32", "int64", "float", "double" };
     ImGui::SetNextItemWidth(110);
