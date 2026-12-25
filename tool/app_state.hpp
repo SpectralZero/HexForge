@@ -535,6 +535,17 @@ struct App {
     std::string projectBuildNotice;
     std::wstring projectCliPath;       // optional --project <path> argument
 
+    // ── Find Writes -> Promote to Trainer modal (ADR-063) ──────────────────
+    uint64_t promoteRip = 0;
+    int promoteInstLen = 0;
+    std::string promoteAob;
+    std::string promoteModOff;
+    int promoteRecipe = 0;             // 0 AOB NOP, 1 Lua Multiplier, 2 Lua Capture Ptr
+    char promoteLabel[48] = "";
+    char promoteParam[32] = "";
+    char promoteValue[32] = "";
+    char promoteNote[128] = "";
+
     std::vector<std::string> log;
     char logFilter[96] = "";
 

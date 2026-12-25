@@ -1619,6 +1619,26 @@ static void drawFindWrites(App& app) {
             }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Add a restart-proof AOB NOP cheat for this instruction to the Trainer tab.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+Promote")) {
+                int wlen = 0;
+                std::string aob = make_aob_from_rip(app, hits[i].rip, &wlen);
+                std::string modOff = addr_to_module(app, hits[i].rip);
+                app.promoteRip = hits[i].rip;
+                app.promoteInstLen = wlen;
+                app.promoteAob = aob;
+                app.promoteModOff = modOff;
+                app.promoteRecipe = 0;
+                snprintf(app.promoteLabel, sizeof(app.promoteLabel), "[Combat] %s",
+                         modOff.empty() ? "Option" : modOff.c_str());
+                snprintf(app.promoteParam, sizeof(app.promoteParam), "mult_%llx",
+                         (unsigned long long)(hits[i].rip & 0xFFFF));
+                snprintf(app.promoteValue, sizeof(app.promoteValue), "2.0");
+                app.promoteNote[0] = '\0';
+                ImGui::OpenPopup("Promote to Trainer Option##adr063");
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Promote this writer site into a categorized Trainer option (AOB NOP, Lua Stepper, or Lua Capture Ptr) - always added OFF (ADR-063).");
             ImGui::PopID();
         }
         ImGui::EndTable();
@@ -1680,6 +1700,131 @@ static void drawFindWrites(App& app) {
         }
         hx::pop_code_font();
         ImGui::EndChild();
+    }
+
+    // ADR-063: 1-click "Promote to Trainer Option..." modal from Find Writes.
+    if (ImGui::BeginPopupModal("Promote to Trainer Option##adr063", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "Promote Find Writes Hit -> Trainer Option");
+        ImGui::TextDisabled("Site: 0x%016llX (%s)  |  inst len: %d B  |  always added OFF",
+                            (unsigned long long)app.promoteRip,
+                            app.promoteModOff.c_str(), app.promoteInstLen);
+        if (!app.promoteAob.empty()) {
+            ImGui::TextDisabled("AOB: %s", app.promoteAob.c_str());
+        } else {
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                               "AOB unavailable at site - Lua recipes will fall back to module_base + RVA.");
+        }
+        ImGui::Separator();
+
+        static const char* kPromoteRecipes[] = {
+            "AOB NOP (Toggle)",
+            "Lua Multiplier (< val > Stepper)",
+            "Lua Capture Ptr (APPLY + Value)"
+        };
+        ImGui::SetNextItemWidth(300);
+        ImGui::Combo("Recipe", &app.promoteRecipe, kPromoteRecipes, 3);
+        ImGui::SetNextItemWidth(300);
+        ImGui::InputText("Option name", app.promoteLabel, sizeof(app.promoteLabel));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Prefix with [Category] (e.g. [Combat] Damage Multiplier) to group in the exported Trainer.");
+
+        if (app.promoteRecipe == 1 || app.promoteRecipe == 2) {
+            ImGui::SetNextItemWidth(220);
+            ImGui::InputText("Lua param name", app.promoteParam, sizeof(app.promoteParam));
+            ImGui::SetNextItemWidth(140);
+            ImGui::InputText("Default value", app.promoteValue, sizeof(app.promoteValue));
+        }
+        ImGui::SetNextItemWidth(300);
+        ImGui::InputText("Note (!)", app.promoteNote, sizeof(app.promoteNote));
+
+        ImGui::Spacing();
+        bool canAdd = (app.promoteLabel[0] != '\0') &&
+                      (app.promoteRecipe != 0 || (!app.promoteAob.empty() && app.promoteInstLen > 0));
+        if (!canAdd) ImGui::BeginDisabled();
+        if (ImGui::Button("Add to Trainer (OFF)")) {
+            Cheat c;
+            c.freeze = false; // ADR-063: never auto-enable on promotion
+            snprintf(c.label, sizeof(c.label), "%s", app.promoteLabel);
+            snprintf(c.note, sizeof(c.note), "%s", app.promoteNote);
+
+            // Split module+offset for Lua module_base fallback.
+            std::string modName, rvaHex;
+            size_t plus = app.promoteModOff.find('+');
+            if (plus != std::string::npos) {
+                modName = app.promoteModOff.substr(0, plus);
+                rvaHex = app.promoteModOff.substr(plus + 1);
+            }
+            std::string resolveLua;
+            if (!modName.empty() && !rvaHex.empty()) {
+                resolveLua = "local base = umf.module_base(\"" + modName + "\")\n"
+                             "if not base or base == 0 then umf.log(\"module not found\") return end\n"
+                             "local target = base + 0x" + rvaHex + "\n";
+            } else {
+                char abuf[64];
+                snprintf(abuf, sizeof(abuf), "local target = 0x%llX\n", (unsigned long long)app.promoteRip);
+                resolveLua = abuf;
+            }
+            std::string hidVar = "_hx_prom_" + std::string(app.promoteParam[0] ? app.promoteParam : "hook");
+
+            if (app.promoteRecipe == 0) {
+                c.kind = 1;
+                c.mode = 0;
+                c.uiControl = 0;
+                snprintf(c.aob, sizeof(c.aob), "%s", app.promoteAob.c_str());
+                snprintf(c.value, sizeof(c.value), "%d", app.promoteInstLen);
+            } else if (app.promoteRecipe == 1) {
+                c.kind = 5;
+                c.mode = 0;
+                c.uiControl = 2; // Toggle + Stepper (< val >)
+                snprintf(c.paramName, sizeof(c.paramName), "%s", app.promoteParam[0] ? app.promoteParam : "mult");
+                snprintf(c.value, sizeof(c.value), "%s", app.promoteValue[0] ? app.promoteValue : "2.0");
+                c.paramMin = 0.1f;
+                c.paramMax = 100.0f;
+                c.paramStep = 0.5f;
+                c.script = "-- Promoted Lua Multiplier (ADR-063): " + app.promoteModOff + "\n" +
+                           resolveLua +
+                           hidVar + " = umf.hook(target, function(ctx)\n"
+                           "  local mult = umf.param(\"" + std::string(c.paramName) + "\", " + std::string(c.value) + ")\n"
+                           "  -- Adjust the target register/XMM here (ctx.rdx, ctx.xmm0, etc.):\n"
+                           "  -- ctx.rdx = math.floor(ctx.rdx * mult)\n"
+                           "  local _ = mult\n"
+                           "end, {mutate = true})\n";
+                c.scriptOff = "if " + hidVar + " then umf.unhook(" + hidVar + "); " + hidVar + " = nil end\n";
+            } else {
+                c.kind = 5;
+                c.mode = 1;      // APPLY once
+                c.uiControl = 1; // APPLY + Value box
+                snprintf(c.paramName, sizeof(c.paramName), "%s", app.promoteParam[0] ? app.promoteParam : "edit_val");
+                snprintf(c.value, sizeof(c.value), "%s", app.promoteValue[0] ? app.promoteValue : "999");
+                std::string ptrVar = hidVar + "_ptr";
+                c.script = "-- Promoted Lua Capture Ptr + APPLY (ADR-063): " + app.promoteModOff + "\n" +
+                           resolveLua +
+                           "if not " + hidVar + " then\n"
+                           "  " + hidVar + " = umf.hook(target, function(rcx, rdx, r8, r9)\n"
+                           "    if rcx and rcx ~= 0 then " + ptrVar + " = rcx end\n"
+                           "  end)\n"
+                           "  umf.log(\"capture hook armed - trigger once in-game, then click APPLY\")\n"
+                           "elseif " + ptrVar + " then\n"
+                           "  local v = math.floor(umf.param(\"" + std::string(c.paramName) + "\", " + std::string(c.value) + "))\n"
+                           "  -- Replace +0x0 with the struct field offset:\n"
+                           "  umf.write_i32(" + ptrVar + " + 0x0, v)\n"
+                           "  umf.log(string.format(\"applied %d to 0x%X\", v, " + ptrVar + "))\n"
+                           "end\n";
+                c.scriptOff = "if " + hidVar + " then umf.unhook(" + hidVar + "); " + hidVar + " = nil end\n"
+                              + ptrVar + " = nil\n";
+            }
+
+            app.cheats.push_back(std::move(c));
+            app.hotkeysDirty = true;
+            app.gotoTrainer = true;
+            app.addlog("promoted Find Writes hit (" + app.promoteModOff + ") to Trainer (OFF)");
+            app.toast("promoted to Trainer (OFF)");
+            ImGui::CloseCurrentPopup();
+        }
+        if (!canAdd) ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
 }
 
