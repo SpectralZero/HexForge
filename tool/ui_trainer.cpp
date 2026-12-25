@@ -997,6 +997,11 @@ void draw_trainer_tab(App& app) {
         if (ImGui::SmallButton(("Delete selected (" + std::to_string(app.trainerSelected.size()) + ")").c_str())) {
             ImGui::OpenPopup("Delete Selected Cheats?");
         }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear selection")) {
+            app.trainerSelected.clear();
+            app.trainerLastSelected = -1;
+        }
     }
     if (ImGui::BeginPopupModal("Delete Selected Cheats?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "Delete %zu selected cheat(s)?", app.trainerSelected.size());
@@ -1121,8 +1126,9 @@ void draw_trainer_tab(App& app) {
                     if (app.trainerSelected.count(i)) app.trainerSelected.erase(i);
                     else app.trainerSelected.insert(i);
                 } else {
+                    const bool wasOnlySelected = (app.trainerSelected.size() == 1 && app.trainerSelected.count(i) != 0);
                     app.trainerSelected.clear();
-                    app.trainerSelected.insert(i);
+                    if (!wasOnlySelected) app.trainerSelected.insert(i);
                 }
                 app.trainerLastSelected = (int)rowPos;
             }
@@ -1256,10 +1262,10 @@ void draw_trainer_tab(App& app) {
             ImGui::TableSetColumnIndex(5);
             ImGui::SetNextItemWidth(-1);
             if (c.kind == 2) ImGui::TextDisabled("script");
-            else if (c.kind == 5) ImGui::TextDisabled("lua");
+            else if (c.kind == 5 && c.uiControl == 0 && c.paramName[0] == '\0') ImGui::TextDisabled("lua");
             else if (c.kind == 4 && !cheat_declares_dynamic_var(c)) ImGui::TextDisabled("author code");
             else ImGui::InputTextWithHint(c.kind == 1 ? "##noplen" : "##v",
-                                          c.kind == 1 ? "bytes" : "live / value",
+                                          c.kind == 1 ? "bytes" : (c.kind == 5 ? "default param" : "live / value"),
                                           c.value, sizeof(c.value));
             ImGui::TableSetColumnIndex(6);
             if (hx::is_code_cheat(c) || c.kind == 5) {

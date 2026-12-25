@@ -369,24 +369,31 @@ static bool runner_ensure_runtime(Runner& r, double now, std::string* why = null
         r.overlayArmed = false;
     }
     if (now < r.nextRuntimeRetry) return false;
-    r.nextRuntimeRetry = now + 3.0;
+    r.nextRuntimeRetry = now + 5.0;
+    const bool firstAttempt = !r.runtimeAttempted;
     r.runtimeAttempted = true;
     std::string error;
-    if (!hx::inject_runtime(pid, &error)) {
-        if (why) *why = error;
-        r.status = "runtime injection failed: " + error;
-        return false;
+    if (!r.runtimeInjected) {
+        if (!hx::inject_runtime(pid, &error)) {
+            if (why) *why = error;
+            r.status = "runtime injection failed: " + error;
+            return false;
+        }
+        r.runtimeInjected = true;
+        r.runtimePid = pid;
     }
-    r.runtimeInjected = true;
-    r.runtimePid = pid;
     bool connected = false;
-    for (int i = 0; i < 40; ++i) {
+    // Never stall the UI thread: allow up to 3 brief polls (60 ms total) on the
+    // very first inject, and a single non-blocking attempt on subsequent retries
+    // (e.g. if Studio currently holds the pipe).
+    const int attempts = firstAttempt ? 3 : 1;
+    for (int i = 0; i < attempts; ++i) {
         if (r.rt.connect(pid, error)) { connected = true; break; }
-        Sleep(50);
+        if (i + 1 < attempts) Sleep(20);
     }
     if (!connected) {
-        if (why) *why = error.empty() ? "runtime pipe did not accept a connection" : error;
-        r.status = "runtime injected but IPC connect failed: " + (why ? *why : error);
+        if (why) *why = error.empty() ? "runtime pipe busy (close Studio if connected)" : error;
+        r.status = "runtime pipe busy - close Studio or wait (" + (why ? *why : error) + ")";
         return false;
     }
     r.overlayNextSync = 0.0;

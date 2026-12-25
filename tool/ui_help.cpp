@@ -35,10 +35,10 @@ void draw_help_tab(App& app) {
              "Watch / Hex / Disasm.");
         item("Trainer",
              "Manages value, pointer-chain, AOB NOP, code-cave, and Lua entries. Supports multi-select, column sorting, "
-             "search/health filtering, Ctrl+Z undo, hotkey map, and Health validation (OK / Changed / Broken / Paused / "
-             "Unknown) with #VERSION build records. Export Trainer / Export As produces a single self-contained .exe "
-             "carrying the embedded runtime, fonts, #THEME, and #LAYOUT — all five cheat kinds, overlay, and speedhack "
-             "work standalone with no Studio installed.");
+             "search/health filtering, Ctrl+Z undo, hotkey map, Health validation with C3 Zydis AOB Migrator (ADR-055), "
+             "and parameterized FLiNG-style controls (Toggle, Apply + Value, Stepper < val >, 2-column layout, live "
+             "umf.param bindings, optional Update URL, ADR-054). Export produces a single self-contained .exe carrying "
+             "the embedded runtime, fonts, #THEME, and #LAYOUT.");
         item("Snapshots",
              "Read-only memory-mapped streaming capture (4 MiB buffer) and sliding-window diff (64 KiB-aligned "
              "MapViewOfFile, peak RAM ~40 MiB even for multi-GB snapshots, ADR-038). Pick A and B, click Diff, switch "
@@ -79,8 +79,9 @@ void draw_help_tab(App& app) {
              "module+offset Go, inline byte editing, search, and Copy as hex / C array.");
         item("Struct",
              "Live struct dissector with RTTI class detection, editable struct/field names and types, + field modal, "
-             "Capture Baseline + Changed only diff, side-by-side Compare B instance view (ADR-045), pointer Follow / "
-             "< Back, save/load .hxs layouts, and C++ header export with static_assert sizeof/offsetof.");
+             "Capture Baseline + Changed only diff, side-by-side Compare B instance view (ADR-045), bounded Region "
+             "Timeline & Hard-Logic Finder (0..1 floats / small enums, ADR-056), pointer Follow / < Back, save/load "
+             ".hxs layouts, and C++ header export with static_assert sizeof/offsetof.");
         item("Watch",
              "Pin arbitrary addresses for live monitoring and optional freezing without adding them to a trainer document.");
         item("Memory Map",
@@ -95,7 +96,8 @@ void draw_help_tab(App& app) {
              "Nine curated dark RE-tool themes (Obsidian default, Dracula, Catppuccin Mocha, One Dark Pro, Midnight "
              "Disasm, Phosphor Dark, Cobalt Navy, Nord, Monokai Pro; fixed brand violet #7D5CFF; per-theme syntax "
              "tokens), hardware-aware limits (snapshot cap, trace ring, scan candidate cap), Expert mode "
-             "acknowledgement, experimental speedhack, elevation status, and OFL licenses.");
+             "acknowledgement, experimental speedhack, elevation status, opt-in Check for Update (GitHub Releases), "
+             "and OFL licenses.");
         item("Runtime",
              "In-process Lua IDE (syntax highlighting, autocomplete, umf.* API browser, RE cookbook, snippet library, "
              "persisted REPL history) over \\\\.\\pipe\\umf-studio-<pid>. Supports up to 128 hooks, opt-in {mutate=true} "
@@ -146,7 +148,10 @@ void draw_help_tab(App& app) {
                 {"Up / Down", "Runtime REPL", "Browse persisted command history"},
                 {"Double-click", "Disasm", "Follow branch/call target"},
                 {"F1 - F12", "Trainer / Exported", "Trigger bound cheat hotkeys (toggle freeze or set once)"},
-                {"Ctrl+Click / Shift+Click", "Trainer", "Multi-select rows for bulk Enable / Disable / Delete"},
+                {"Insert", "In-Game / Studio / Trainer", "Hide or show the injected DX11 in-game overlay completely"},
+                {"Ctrl+Insert", "Global (Exported Trainer)", "Bring the exported Trainer window to front (topmost toggle)"},
+                {"Ctrl+Shift+Insert", "Global (Studio)", "Bring HexForge Studio to front (topmost toggle, zero conflict with Trainer)"},
+                {"Ctrl+Click / Shift+Click", "Trainer", "Multi-select rows for bulk Enable / Disable / Delete (click selected row again to unselect)"},
             };
             for (const auto& r : rows) {
                 ImGui::TableNextRow();

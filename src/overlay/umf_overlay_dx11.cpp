@@ -202,6 +202,26 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
      * a script's tick does not depend on the overlay toggle. */
     umf_lua_frame_tick();
 
+    /* Rising-edge Insert poll inside Present: works even in Raw Input / DirectInput
+     * games (e.g. RE Engine) that bypass WM_KEYDOWN in WndProc. Only fires when
+     * the game window is foreground and no Ctrl/Shift/Alt modifier is held. */
+    {
+        static bool prevInsDown = false;
+        const bool fgOk = (!g_hwnd || GetForegroundWindow() == g_hwnd);
+        const bool insDown = fgOk &&
+            ((GetAsyncKeyState(VK_INSERT)  & 0x8000) != 0) &&
+            ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0) &&
+            ((GetAsyncKeyState(VK_SHIFT)   & 0x8000) == 0) &&
+            ((GetAsyncKeyState(VK_MENU)    & 0x8000) == 0);
+        if (insDown && !prevInsDown) {
+            LONG prev = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0);
+            LONG next = prev ? 0L : 1L;
+            InterlockedExchange(&g_overlay_user_hidden, next);
+            UMF_INFO("Overlay: %s via Insert key (Present poll)", next ? "hidden" : "visible");
+        }
+        prevInsDown = insDown;
+    }
+
     const bool userHidden = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
     if (g_active && g_ready && g_context && !userHidden) {
         ImGui_ImplDX11_NewFrame();
