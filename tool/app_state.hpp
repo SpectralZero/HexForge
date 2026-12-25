@@ -402,6 +402,7 @@ struct App {
     char trainerDiscord[160] = "";
     char trainerAuthor[64] = "SpectralZero";
     char trainerVersion[24] = "1.0";
+    char trainerUpdateUrl[192] = "";
     char trainerImage[300] = "";   // path to a cover image (png/jpg) to embed
     std::string exportStatus;
     // Trainer file/export feedback: the last action, whether it failed, and the

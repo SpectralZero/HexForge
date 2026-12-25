@@ -75,6 +75,13 @@ struct Cheat {
     bool advanced = false;   // kind 4: the author explicitly accepted unproven injection
     PtrChain pointer;        // kind 3: module-relative root and signed dereference offsets
     CheatVersion version;    // optional #VERSION block record (ADR-032); absent in old docs
+    // Parameterized trainer UI control (ADR-054):
+    // 0 = Toggle (default), 1 = Apply + Value box, 2 = Toggle + Stepper (< val >)
+    int uiControl = 0;
+    char paramName[32] = ""; // optional live Lua runtime param name for umf.param()
+    float paramMin = 0.1f;
+    float paramMax = 100.0f;
+    float paramStep = 0.5f;
 
     // transient runtime state for code patches (never serialized)
     uintptr_t rtAddr = 0;
@@ -129,6 +136,7 @@ struct TrainerDoc {
     std::string discord;             // optional community link
     std::string author;              // optional author/credit
     std::string version;             // optional version string
+    std::string updateUrl;           // optional HTTPS GitHub Releases URL for Trainer 'Check for update'
     std::string imageName;           // original cover-image filename (info only)
     std::vector<uint8_t> image;      // optional cover image bytes (PNG/JPG), embedded
     std::vector<Cheat> cheats;

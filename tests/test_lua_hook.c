@@ -702,6 +702,21 @@ void run_lua_hook_tests(void) {
         }
     }
 
+    /* ADR-054: live trainer parameter & captured pointer store */
+    umf_param_clear_all();
+    CHECK(umf_param_set("dmg_mult", 2.5), "umf_param_set stores live multiplier");
+    CHECK(umf_capture_ptr_set("player", 0x12345678ULL), "umf_capture_ptr_set stores pointer");
+    CHECK(umf_lua_run_string(L,
+          "assert(umf.param('dmg_mult', 1.0) == 2.5)\n"
+          "assert(umf.param('missing_param', 3.5) == 3.5)\n"
+          "assert(umf.set_param('dmg_mult', 4.0) == true)\n"
+          "assert(umf.param('dmg_mult', 1.0) == 4.0)\n"
+          "assert(umf.get_ptr('player') == 0x12345678)\n"
+          "assert(umf.capture_ptr('enemy', 0xCAFEBABE) == true)\n"
+          "assert(umf.get_ptr('enemy') == 0xCAFEBABE)\n"),
+          "Lua umf.param / set_param / capture_ptr / get_ptr round-trip");
+    umf_param_clear_all();
+
     umf_lua_destroy_sandbox(L);
     umf_shutdown();
     CHECK(1, "umf_shutdown after Lua hook tests");

@@ -1117,6 +1117,13 @@ UMF_API void umf_overlay_set_hidden(bool hidden); /* Insert key: hide overlay co
 UMF_API bool umf_overlay_is_hidden(void);
 UMF_API void umf_overlay_apply_modern_theme(void);
 
+/* ── Live Trainer Parameters & Captured Pointers (ADR-054) ── */
+UMF_API bool     umf_param_set(const char* name, double value);
+UMF_API double   umf_param_get(const char* name, double default_val, bool* found);
+UMF_API bool     umf_capture_ptr_set(const char* name, uint64_t addr);
+UMF_API uint64_t umf_capture_ptr_get(const char* name, bool* found);
+UMF_API void     umf_param_clear_all(void);
+
 /* Minimal draw helpers so callers never touch ImGui directly (ImGui's context
  * is a per-module global; with a static DLL-linked ImGui, out-of-module ImGui
  * calls would see a null context). The frame callback runs inside the runtime,

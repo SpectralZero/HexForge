@@ -690,7 +690,6 @@ static void on_hotkey(WPARAM id) {
 static void sync_hotkeys(Runner& r) {
     if (!g_hwnd) return;
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
-    UnregisterHotKey(g_hwnd, HK_TRAINER_FRONT);
     for (size_t i = 0; i < r.doc.cheats.size() && i < 64; ++i)
         if (r.doc.cheats[i].hotkey)
             RegisterHotKey(g_hwnd, HK_BASE + (int)i, hx::hk_mods_of(r.doc.cheats[i].hotkey),
@@ -1043,7 +1042,54 @@ static void draw(Runner& r) {
         ImGui::EndChild();
 
         // Push buttons to bottom of left panel
-        float btnH = 36.0f;
+        ImGui::Spacing();
+        ImGui::TextDisabled("Insert: hide overlay");
+        ImGui::TextDisabled("Ctrl+Insert: show/hide UI");
+        if (!r.doc.updateUrl.empty()) {
+            ImGui::Spacing();
+            static std::mutex trUpdMu;
+            static hx::UpdateCheckResult trUpdRes;
+            static std::atomic<bool> trUpdBusy{false};
+            const bool checking = trUpdBusy.load();
+            if (checking) ImGui::BeginDisabled();
+            if (ImGui::Button(checking ? "Checking..." : "Check for update", ImVec2(panelW, 26))) {
+                trUpdBusy = true;
+                std::string url = r.doc.updateUrl;
+                std::string cur = r.doc.version.empty() ? std::string(hx::kVersion) : r.doc.version;
+                {
+                    std::lock_guard<std::mutex> lk(trUpdMu);
+                    trUpdRes = {};
+                    trUpdRes.state = hx::UpdateState::Checking;
+                    trUpdRes.message = "Checking...";
+                }
+                std::thread([url, cur]() {
+                    auto res = hx::check_for_update_https(url, cur);
+                    {
+                        std::lock_guard<std::mutex> lk(trUpdMu);
+                        trUpdRes = std::move(res);
+                    }
+                    trUpdBusy = false;
+                }).detach();
+            }
+            if (checking) ImGui::EndDisabled();
+            hx::UpdateCheckResult snap;
+            {
+                std::lock_guard<std::mutex> lk(trUpdMu);
+                snap = trUpdRes;
+            }
+            if (snap.state != hx::UpdateState::Idle) {
+                ImVec4 col = snap.state == hx::UpdateState::UpToDate ? ImVec4(0.24f, 0.86f, 0.52f, 1)
+                           : snap.state == hx::UpdateState::UpdateAvailable ? ImVec4(1.0f, 0.78f, 0.25f, 1)
+                           : snap.state == hx::UpdateState::Error ? ImVec4(1.0f, 0.45f, 0.35f, 1)
+                           : ImVec4(0.65f, 0.70f, 0.78f, 1);
+                ImGui::TextColored(col, "%s", snap.message.c_str());
+                if (snap.state == hx::UpdateState::UpdateAvailable && !snap.releaseUrl.empty()) {
+                    if (ImGui::SmallButton("Open Update Page")) hx::open_https_url(snap.releaseUrl);
+                }
+            }
+        }
+
+        float btnH = 34.0f;
         float btnSpacing = 6.0f;
         float totalBtnH = btnH * 2 + btnSpacing;
         float remainH = ImGui::GetContentRegionAvail().y;
@@ -1074,8 +1120,116 @@ static void draw(Runner& r) {
     // ── Right panel: trainer controls ────────────────────────────────────────
     ImGui::BeginChild("##right_panel", ImVec2(0, availH), ImGuiChildFlags_Borders);
     {
+        // Pure Insert while trainer window is focused toggles the in-game DX11 overlay.
+        if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Insert, false) &&
+            !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift && !ImGui::GetIO().KeyAlt &&
+            r.rt.connected()) {
+            std::string oerr;
+            r.rt.call("overlayToggle", "null", oerr);
+        }
+
+        auto push_live_param = [&](const hx::Cheat& ch) {
+            if (!r.rt.connected() || ch.paramName[0] == '\0') return;
+            char pjson[160];
+            snprintf(pjson, sizeof(pjson), "{\"name\":\"%s\",\"value\":\"%s\"}", ch.paramName, ch.value);
+            std::string perr;
+            r.rt.call("setParam", pjson, perr);
+        };
+
         if (r.doc.cheats.empty()) {
             ImGui::TextWrapped("This trainer has no cheats embedded.");
+        } else if (r.doc.layout.columns >= 2) {
+            // ── 2-Column FLiNG-grade option grid (ADR-054) ───────────────────
+            const auto display = hx::layout_display_order(r.doc.layout, r.doc.cheats.size());
+            if (ImGui::BeginTable("cheats_2col", 2,
+                                  ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchSame |
+                                      ImGuiTableFlags_PadOuterX)) {
+                ImGui::TableSetupColumn("Col1", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Col2", ImGuiTableColumnFlags_WidthStretch);
+                const size_t half = (display.size() + 1) / 2;
+                for (size_t row = 0; row < half; ++row) {
+                    ImGui::TableNextRow();
+                    for (int colIdx = 0; colIdx < 2; ++colIdx) {
+                        ImGui::TableSetColumnIndex(colIdx);
+                        const size_t di = (colIdx == 0) ? row : (row + half);
+                        if (di >= display.size()) continue;
+                        const size_t i = display[di];
+                        hx::Cheat& c = r.doc.cheats[i];
+                        ImGui::PushID((int)i);
+                        const bool rowActive = hx::is_lua_cheat(c) ? c.rtLuaOn : (c.freeze && c.mode == 0);
+                        const bool luaReady = hx::is_lua_cheat(c) && r.rt.connected();
+                        const bool dis = !ok || (hx::is_lua_cheat(c) && !luaReady);
+
+                        // Hotkey column (fixed width)
+                        ImGui::TextColored(ImVec4(0.68f, 0.72f, 0.85f, 1.0f), "%-9s",
+                                           c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
+                        ImGui::SameLine(0, 6);
+
+                        // Control: APPLY button or ON/OFF switch pill
+                        if (dis) ImGui::BeginDisabled();
+                        if (c.uiControl == 1 || (c.mode == 1 && hx::is_value_cheat(c))) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.24f, 0.48f, 1.0f));
+                            if (ImGui::SmallButton("APPLY")) {
+                                push_live_param(c);
+                                if (hx::is_value_cheat(c)) fire_set_once(r, (int)i);
+                                else if (hx::is_lua_cheat(c)) c.freeze = true;
+                            }
+                            ImGui::PopStyleColor();
+                        } else {
+                            const bool on = c.freeze;
+                            ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.18f, 0.62f, 0.38f, 1)
+                                                                      : ImVec4(0.20f, 0.22f, 0.28f, 1));
+                            if (ImGui::SmallButton(on ? " ON " : " OFF ")) {
+                                push_live_param(c);
+                                c.freeze = !c.freeze;
+                            }
+                            ImGui::PopStyleColor();
+                        }
+                        if (dis) ImGui::EndDisabled();
+
+                        // Feature name
+                        ImGui::SameLine(0, 8);
+                        if (rowActive)
+                            ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", c.label);
+                        else
+                            ImGui::TextUnformatted(c.label);
+
+                        // Optional Stepper (< val >) or inline value box
+                        if (c.uiControl == 2) {
+                            ImGui::SameLine(0, 8);
+                            double curV = std::strtod(c.value, nullptr);
+                            if (ImGui::SmallButton("<")) {
+                                curV -= c.paramStep;
+                                if (curV < c.paramMin) curV = c.paramMin;
+                                snprintf(c.value, sizeof(c.value), "%.4g", curV);
+                                push_live_param(c);
+                            }
+                            ImGui::SameLine(0, 3);
+                            ImGui::SetNextItemWidth(48);
+                            if (ImGui::InputText("##sv", c.value, sizeof(c.value))) push_live_param(c);
+                            ImGui::SameLine(0, 3);
+                            if (ImGui::SmallButton(">")) {
+                                curV += c.paramStep;
+                                if (curV > c.paramMax) curV = c.paramMax;
+                                snprintf(c.value, sizeof(c.value), "%.4g", curV);
+                                push_live_param(c);
+                            }
+                        } else if (c.uiControl == 1 || (hx::is_value_cheat(c) && c.mode == 1)) {
+                            ImGui::SameLine(0, 8);
+                            ImGui::SetNextItemWidth(68);
+                            if (ImGui::InputText("##av", c.value, sizeof(c.value))) push_live_param(c);
+                        }
+
+                        if (c.note[0]) {
+                            ImGui::SameLine(0, 5);
+                            ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1), "(!)");
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.note);
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndTable();
+            }
         } else {
             if (ImGui::BeginTable("cheats", 6,
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |

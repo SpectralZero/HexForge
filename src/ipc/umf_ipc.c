@@ -397,6 +397,42 @@ static void handle_request(const char* line) {    char id[64];
         umf_overlay_set_hidden(next);
         send_result(id, next ? "{\"hidden\":true}" : "{\"hidden\":false}");
 
+    } else if (strcmp(method, "setParam") == 0) {
+        char pname[32] = {0}, pval[64] = {0};
+        if (!json_get_string(line, "name", pname, sizeof(pname)) || !pname[0]) {
+            send_error(id, -32602, "missing 'name'");
+        } else {
+            double v = 0.0;
+            if (json_get_string(line, "value", pval, sizeof(pval))) v = strtod(pval, NULL);
+            bool ok = umf_param_set(pname, v);
+            send_result(id, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"param table full\"}");
+        }
+
+    } else if (strcmp(method, "getParam") == 0) {
+        char pname[32] = {0};
+        if (!json_get_string(line, "name", pname, sizeof(pname)) || !pname[0]) {
+            send_error(id, -32602, "missing 'name'");
+        } else {
+            bool found = false;
+            double v = umf_param_get(pname, 0.0, &found);
+            char res[128];
+            snprintf(res, sizeof(res), "{\"found\":%s,\"value\":%.6g}", found ? "true" : "false", v);
+            send_result(id, res);
+        }
+
+    } else if (strcmp(method, "getCapturedPtr") == 0) {
+        char pname[32] = {0};
+        if (!json_get_string(line, "name", pname, sizeof(pname)) || !pname[0]) {
+            send_error(id, -32602, "missing 'name'");
+        } else {
+            bool found = false;
+            uint64_t addr = umf_capture_ptr_get(pname, &found);
+            char res[128];
+            snprintf(res, sizeof(res), "{\"found\":%s,\"addr\":\"0x%llX\"}",
+                     found ? "true" : "false", (unsigned long long)addr);
+            send_result(id, res);
+        }
+
     } else if (strcmp(method, "overlayPoll") == 0) {
         int idx = umf_overlay_model_poll_toggled();
         int on = 0;

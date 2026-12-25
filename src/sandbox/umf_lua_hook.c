@@ -1735,6 +1735,143 @@ static int l_speed(lua_State* L) {
     return 1;
 }
 
+/* ── Live Trainer Parameter & Captured Pointer Store (ADR-054) ── */
+#define UMF_MAX_PARAMS        64
+#define UMF_MAX_CAPTURED_PTRS 32
+#define UMF_PARAM_NAME_MAX    32
+
+typedef struct {
+    bool   used;
+    char   name[UMF_PARAM_NAME_MAX];
+    double value;
+} UmfParamSlot;
+
+typedef struct {
+    bool     used;
+    char     name[UMF_PARAM_NAME_MAX];
+    uint64_t addr;
+} UmfPtrSlot;
+
+static SRWLOCK      g_param_lock = SRWLOCK_INIT;
+static UmfParamSlot g_params[UMF_MAX_PARAMS];
+static UmfPtrSlot   g_ptrs[UMF_MAX_CAPTURED_PTRS];
+
+bool umf_param_set(const char* name, double value) {
+    if (!name || !name[0]) return false;
+    AcquireSRWLockExclusive(&g_param_lock);
+    int freeIdx = -1;
+    for (int i = 0; i < UMF_MAX_PARAMS; ++i) {
+        if (g_params[i].used && _stricmp(g_params[i].name, name) == 0) {
+            g_params[i].value = value;
+            ReleaseSRWLockExclusive(&g_param_lock);
+            return true;
+        }
+        if (!g_params[i].used && freeIdx < 0) freeIdx = i;
+    }
+    if (freeIdx >= 0) {
+        g_params[freeIdx].used = true;
+        strncpy_s(g_params[freeIdx].name, sizeof(g_params[freeIdx].name), name, _TRUNCATE);
+        g_params[freeIdx].value = value;
+        ReleaseSRWLockExclusive(&g_param_lock);
+        return true;
+    }
+    ReleaseSRWLockExclusive(&g_param_lock);
+    return false;
+}
+
+double umf_param_get(const char* name, double default_val, bool* found) {
+    if (found) *found = false;
+    if (!name || !name[0]) return default_val;
+    AcquireSRWLockShared(&g_param_lock);
+    for (int i = 0; i < UMF_MAX_PARAMS; ++i) {
+        if (g_params[i].used && _stricmp(g_params[i].name, name) == 0) {
+            double v = g_params[i].value;
+            if (found) *found = true;
+            ReleaseSRWLockShared(&g_param_lock);
+            return v;
+        }
+    }
+    ReleaseSRWLockShared(&g_param_lock);
+    return default_val;
+}
+
+bool umf_capture_ptr_set(const char* name, uint64_t addr) {
+    if (!name || !name[0]) return false;
+    AcquireSRWLockExclusive(&g_param_lock);
+    int freeIdx = -1;
+    for (int i = 0; i < UMF_MAX_CAPTURED_PTRS; ++i) {
+        if (g_ptrs[i].used && _stricmp(g_ptrs[i].name, name) == 0) {
+            g_ptrs[i].addr = addr;
+            ReleaseSRWLockExclusive(&g_param_lock);
+            return true;
+        }
+        if (!g_ptrs[i].used && freeIdx < 0) freeIdx = i;
+    }
+    if (freeIdx >= 0) {
+        g_ptrs[freeIdx].used = true;
+        strncpy_s(g_ptrs[freeIdx].name, sizeof(g_ptrs[freeIdx].name), name, _TRUNCATE);
+        g_ptrs[freeIdx].addr = addr;
+        ReleaseSRWLockExclusive(&g_param_lock);
+        return true;
+    }
+    ReleaseSRWLockExclusive(&g_param_lock);
+    return false;
+}
+
+uint64_t umf_capture_ptr_get(const char* name, bool* found) {
+    if (found) *found = false;
+    if (!name || !name[0]) return 0;
+    AcquireSRWLockShared(&g_param_lock);
+    for (int i = 0; i < UMF_MAX_CAPTURED_PTRS; ++i) {
+        if (g_ptrs[i].used && _stricmp(g_ptrs[i].name, name) == 0) {
+            uint64_t a = g_ptrs[i].addr;
+            if (found) *found = true;
+            ReleaseSRWLockShared(&g_param_lock);
+            return a;
+        }
+    }
+    ReleaseSRWLockShared(&g_param_lock);
+    return 0;
+}
+
+void umf_param_clear_all(void) {
+    AcquireSRWLockExclusive(&g_param_lock);
+    memset(g_params, 0, sizeof(g_params));
+    memset(g_ptrs, 0, sizeof(g_ptrs));
+    ReleaseSRWLockExclusive(&g_param_lock);
+}
+
+/* umf.param(name [, default]) -> number */
+static int l_param_get(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    double def = luaL_optnumber(L, 2, 0.0);
+    lua_pushnumber(L, umf_param_get(name, def, NULL));
+    return 1;
+}
+
+/* umf.set_param(name, value) -> bool */
+static int l_param_set(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    double val = luaL_checknumber(L, 2);
+    lua_pushboolean(L, umf_param_set(name, val) ? 1 : 0);
+    return 1;
+}
+
+/* umf.capture_ptr(name, addr) -> bool */
+static int l_capture_ptr(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    uint64_t addr = (uint64_t)luaL_checkinteger(L, 2);
+    lua_pushboolean(L, umf_capture_ptr_set(name, addr) ? 1 : 0);
+    return 1;
+}
+
+/* umf.get_ptr(name) -> integer (0 if not captured) */
+static int l_get_ptr(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    lua_pushinteger(L, (lua_Integer)umf_capture_ptr_get(name, NULL));
+    return 1;
+}
+
 /* umf.speed_off() -> bool : revert to a real clock. */
 static int l_speed_off(lua_State* L) {
     InterlockedExchange(&g_speed_enabled, 0);
@@ -1857,6 +1994,12 @@ void umf_lua_setup_api(lua_State* L, UmfMod* mod) {
     /* experimental clock scaling (Phase D spike) */
     lua_pushcfunction(L, l_speed);        lua_setfield(L, -2, "speed");
     lua_pushcfunction(L, l_speed_off);    lua_setfield(L, -2, "speed_off");
+
+    /* live trainer parameters & captured pointers (ADR-054) */
+    lua_pushcfunction(L, l_param_get);    lua_setfield(L, -2, "param");
+    lua_pushcfunction(L, l_param_set);    lua_setfield(L, -2, "set_param");
+    lua_pushcfunction(L, l_capture_ptr);  lua_setfield(L, -2, "capture_ptr");
+    lua_pushcfunction(L, l_get_ptr);      lua_setfield(L, -2, "get_ptr");
 
     /* metatable with a finalizer so a dropped handle frees its session */
     luaL_newmetatable(L, "umf.scan");

@@ -444,7 +444,7 @@ bool apply_value_cheat(const Target& t, Cheat& c, bool freezing) {
 std::string serialize_trainer(const TrainerDoc& doc) {
     auto valid_text = [](std::string_view s, size_t limit) { return s.size() <= limit && s.find('\0') == s.npos; };
     if (doc.cheats.size() > kMaxTrainerEntries || doc.image.size() > kMaxTrainerImage) return {};
-    for (const auto* s : {&doc.title, &doc.target, &doc.github, &doc.discord, &doc.author, &doc.version, &doc.imageName})
+    for (const auto* s : {&doc.title, &doc.target, &doc.github, &doc.discord, &doc.author, &doc.version, &doc.updateUrl, &doc.imageName})
         if (!valid_text(*s, kMaxTrainerMetadata)) return {};
     for (const auto& c : doc.cheats) {
         if (!memchr(c.label, 0, sizeof(c.label)) || !memchr(c.value, 0, sizeof(c.value)) ||
@@ -469,6 +469,7 @@ std::string serialize_trainer(const TrainerDoc& doc) {
     if (!doc.discord.empty())   o += "#DISCORD=" + sanitize(doc.discord) + "\n";
     if (!doc.author.empty())    o += "#AUTHOR=" + sanitize(doc.author) + "\n";
     if (!doc.version.empty())   o += "#VERSION=" + sanitize(doc.version) + "\n";
+    if (!doc.updateUrl.empty()) o += "#UPDATE_URL=" + sanitize(doc.updateUrl) + "\n";
     if (!doc.imageName.empty()) o += "#IMAGE=" + sanitize(doc.imageName) + "\n";
     // Always embed the palette so the exported runner matches the Studio. Older
     // documents without this block fall back to Obsidian when parsed.
@@ -529,6 +530,17 @@ std::string serialize_trainer(const TrainerDoc& doc) {
         o += '\n';
         if (o.size() > kMaxTrainerText) return {};
     }
+    for (size_t i = 0; i < doc.cheats.size(); ++i) {
+        const Cheat& pc = doc.cheats[i];
+        if (pc.uiControl == 0 && pc.paramName[0] == '\0') continue;
+        if (pc.uiControl < 0 || pc.uiControl > 2 || !memchr(pc.paramName, 0, sizeof(pc.paramName))) return {};
+        char pbuf[160];
+        snprintf(pbuf, sizeof(pbuf), "#PARAM=%zu|%d|%s|%.4g|%.4g|%.4g\n",
+                 i, pc.uiControl, sanitize(pc.paramName).c_str(),
+                 (double)pc.paramMin, (double)pc.paramMax, (double)pc.paramStep);
+        o += pbuf;
+        if (o.size() > kMaxTrainerText) return {};
+    }
     for (const auto& c : doc.cheats) {
         // Built with std::string, not a fixed buffer: field 12 can hold a
         // multi-kilobyte cave script.
@@ -573,6 +585,13 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
         TrainerDoc parsed;
         struct PendingVersion { size_t index; CheatVersion version; };
         std::vector<PendingVersion> pendingVersions;
+        struct PendingParam {
+            size_t index = 0;
+            int uiControl = 0;
+            std::string paramName;
+            float pmin = 0.1f, pmax = 100.0f, pstep = 0.5f;
+        };
+        std::vector<PendingParam> pendingParams;
         bool sawHeader = false;
         std::string_view input(text);
         while (!input.empty()) {
@@ -594,11 +613,37 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
                 std::string* dest = key == "TITLE" ? &parsed.title : key == "TARGET" ? &parsed.target
                     : key == "GITHUB" ? &parsed.github : key == "DISCORD" ? &parsed.discord
                     : key == "AUTHOR" ? &parsed.author
+                    : key == "UPDATE_URL" ? &parsed.updateUrl
                     : key == "VERSION" && value.find('|') == value.npos ? &parsed.version
                     : key == "IMAGE" ? &parsed.imageName : nullptr;
                 if (dest) {
                     if (value.size() > kMaxTrainerMetadata || value.find('\r') != value.npos) return fail("invalid metadata");
                     dest->assign(value);
+                } else if (key == "PARAM") {
+                    std::string s(value);
+                    std::vector<std::string> parts;
+                    size_t start = 0;
+                    for (;;) {
+                        size_t bar = s.find('|', start);
+                        parts.push_back(s.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+                        if (bar == std::string::npos) break;
+                        start = bar + 1;
+                    }
+                    if (parts.size() != 6) return fail("malformed param record");
+                    uint64_t idx = 0, ctrl = 0;
+                    if (!parse_uint64(parts[0], 10, idx) || idx > kMaxTrainerEntries ||
+                        !parse_uint64(parts[1], 10, ctrl) || ctrl > 2 || parts[2].size() >= 32)
+                        return fail("invalid param record");
+                    PendingParam pp;
+                    pp.index = (size_t)idx;
+                    pp.uiControl = (int)ctrl;
+                    pp.paramName = parts[2];
+                    pp.pmin  = (float)std::strtod(parts[3].c_str(), nullptr);
+                    pp.pmax  = (float)std::strtod(parts[4].c_str(), nullptr);
+                    pp.pstep = (float)std::strtod(parts[5].c_str(), nullptr);
+                    if (pp.pstep <= 0.0f) pp.pstep = 0.5f;
+                    if (pp.pmax < pp.pmin) pp.pmax = pp.pmin + 1.0f;
+                    pendingParams.push_back(std::move(pp));
                 } else if (key == "THEME") {
                     if (value.size() > 32 || value.find('\r') != value.npos) return fail("invalid theme");
                     parsed.theme = theme_from_slug(value);
@@ -779,6 +824,15 @@ bool parse_trainer(const std::string& text, TrainerDoc& out, std::string* error)
         for (auto& pv : pendingVersions) {
             if (pv.index >= parsed.cheats.size()) return fail("version record references a missing cheat");
             parsed.cheats[pv.index].version = std::move(pv.version);
+        }
+        for (auto& pp : pendingParams) {
+            if (pp.index >= parsed.cheats.size()) return fail("param record references a missing cheat");
+            Cheat& tc = parsed.cheats[pp.index];
+            tc.uiControl = pp.uiControl;
+            strncpy_s(tc.paramName, sizeof(tc.paramName), pp.paramName.c_str(), _TRUNCATE);
+            tc.paramMin = pp.pmin;
+            tc.paramMax = pp.pmax;
+            tc.paramStep = pp.pstep;
         }
         out = std::move(parsed);
         return true;

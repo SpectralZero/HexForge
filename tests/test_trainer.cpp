@@ -3,6 +3,7 @@
 #include "test_debug_controller.hpp"
 #include "test_debugger_native.hpp"
 #include "../tool/trainer.hpp"
+#include "../tool/update_check.hpp"
 
 void test_embedded_runtime(const std::function<void(bool, const std::string&)>& check);
 
@@ -461,6 +462,38 @@ int main() {
             test_symbols(directory.substr(0, slash + 1), check);
             test_call_graph(directory.substr(0, slash + 1), check);
             test_re_workflows(check);
+            // ADR-054: #PARAM + #UPDATE_URL round-trip and semver/GitHub release parsing.
+            {
+                hx::TrainerDoc pdoc;
+                pdoc.title = "ParamTest";
+                pdoc.target = "game.exe";
+                pdoc.updateUrl = "https://github.com/SpectralZero/HexForge";
+                hx::Cheat c;
+                c.kind = 5;
+                strcpy_s(c.label, "Damage Mult");
+                strcpy_s(c.value, "2.0");
+                c.script = "umf.log(tostring(umf.param('dmg_mult', 1.0)))";
+                c.uiControl = 2;
+                strcpy_s(c.paramName, "dmg_mult");
+                c.paramMin = 0.5f; c.paramMax = 10.0f; c.paramStep = 0.5f;
+                pdoc.cheats.push_back(c);
+                std::string ser = hx::serialize_trainer(pdoc);
+                hx::TrainerDoc back;
+                std::string perr;
+                check(!ser.empty() && hx::parse_trainer(ser, back, &perr), "ADR-054 #PARAM + #UPDATE_URL round-trip");
+                check(back.updateUrl == pdoc.updateUrl && back.cheats.size() == 1 &&
+                      back.cheats[0].uiControl == 2 && std::string(back.cheats[0].paramName) == "dmg_mult" &&
+                      back.cheats[0].paramStep == 0.5f, "ADR-054 parsed uiControl, paramName, step, and updateUrl");
+
+                check(hx::compare_semver("2.4.1", "v2.5.0") < 0 &&
+                      hx::compare_semver("v2.5.0", "2.5.0") == 0 &&
+                      hx::compare_semver("2.6.0", "v2.5.9") > 0, "update_check semver comparison");
+                std::string tag, html;
+                const std::string sampleJson = R"({"tag_name":"v2.5.0","html_url":"https://github.com/SpectralZero/HexForge/releases/tag/v2.5.0"})";
+                check(hx::extract_github_release_info(sampleJson, tag, html) &&
+                      tag == "v2.5.0" && html.find("v2.5.0") != std::string::npos,
+                      "update_check GitHub release JSON parser");
+            }
             test_project(check);
             test_embedded_runtime(check);
             test_overlay_model(check);

@@ -100,12 +100,13 @@ static int hk_vk(int index) { return hx::hk_key_vk(index); }
 
 // Build a shareable trainer document from the current table.
 bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error) {
-    std::string_view title, github, discord, author, version;
+    std::string_view title, github, discord, author, version, updateUrl;
     if (!ui_buffer_text(app.trainerTitle, sizeof(app.trainerTitle), title) ||
         !ui_buffer_text(app.trainerGithub, sizeof(app.trainerGithub), github) ||
         !ui_buffer_text(app.trainerDiscord, sizeof(app.trainerDiscord), discord) ||
         !ui_buffer_text(app.trainerAuthor, sizeof(app.trainerAuthor), author) ||
-        !ui_buffer_text(app.trainerVersion, sizeof(app.trainerVersion), version))
+        !ui_buffer_text(app.trainerVersion, sizeof(app.trainerVersion), version) ||
+        !ui_buffer_text(app.trainerUpdateUrl, sizeof(app.trainerUpdateUrl), updateUrl))
         return input_error(error, "unterminated trainer UI metadata");
     if (app.cheats.size() > hx::kMaxTrainerEntries) return input_error(error, "too many trainer entries");
     try {
@@ -120,6 +121,7 @@ bool trainer_doc(const App& app, hx::TrainerDoc& out, std::string* error) {
         staged.discord.assign(discord);
         staged.author = au.empty() ? std::string(hx::kAuthor) : au;
         staged.version = av.empty() ? std::string(hx::kVersion) : av;
+        staged.updateUrl.assign(updateUrl);
         staged.cheats = app.cheats;
         // Attach the window layout only if it is valid for this cheat list; an
         // invalid layout is saved as default rather than baked broken into an .exe.
@@ -164,7 +166,8 @@ static bool publish_trainer_doc(App& app, hx::TrainerDoc&& doc, std::string* err
         !fits_ui_text(doc.github, sizeof(app.trainerGithub)) ||
         !fits_ui_text(doc.discord, sizeof(app.trainerDiscord)) ||
         !fits_ui_text(doc.author, sizeof(app.trainerAuthor)) ||
-        !fits_ui_text(doc.version, sizeof(app.trainerVersion)))
+        !fits_ui_text(doc.version, sizeof(app.trainerVersion)) ||
+        !fits_ui_text(doc.updateUrl, sizeof(app.trainerUpdateUrl)))
         return input_error(error, "trainer metadata does not fit the UI (title/author 63, links 159, version 23 bytes)");
     for (const auto& c : app.cheats) if (hx::code_cheat_owns_memory(c)) {
         return input_error(error, "disable active code cheats before replacing the table");
@@ -183,6 +186,7 @@ static bool publish_trainer_doc(App& app, hx::TrainerDoc&& doc, std::string* err
         copy_ui_text(app.trainerDiscord, doc.discord);
         copy_ui_text(app.trainerAuthor, doc.author);
         copy_ui_text(app.trainerVersion, doc.version);
+        copy_ui_text(app.trainerUpdateUrl, doc.updateUrl);
         if (hx::validate_layout(doc.layout, app.cheats.size()).ok) app.layout = doc.layout;
         if (doc.theme != app.theme) {
             app.trainerLoadedTheme = doc.theme;
@@ -813,6 +817,8 @@ void draw_trainer_tab(App& app) {
 
     // Branding that gets baked into the exported trainer.
     ImGui::SetNextItemWidth(150); ImGui::InputTextWithHint("##gh", "GitHub URL", app.trainerGithub, sizeof(app.trainerGithub));
+    ImGui::SameLine(); ImGui::SetNextItemWidth(170); ImGui::InputTextWithHint("##updurl", "Update URL (optional https)", app.trainerUpdateUrl, sizeof(app.trainerUpdateUrl));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Optional HTTPS GitHub Releases URL for the Trainer 'Check for update' button (hidden if blank).");
     ImGui::SameLine(); ImGui::SetNextItemWidth(150); ImGui::InputTextWithHint("##dc", "Discord URL", app.trainerDiscord, sizeof(app.trainerDiscord));
     ImGui::SameLine(); ImGui::SetNextItemWidth(120); ImGui::InputTextWithHint("##au", "author", app.trainerAuthor, sizeof(app.trainerAuthor));
     ImGui::SameLine(); ImGui::SetNextItemWidth(70); ImGui::InputTextWithHint("##ver", "ver", app.trainerVersion, sizeof(app.trainerVersion));
@@ -1378,6 +1384,22 @@ void draw_trainer_tab(App& app) {
                 ImGui::TextDisabled("Tip shown in the trainer (e.g. the target caps this at 60):");
                 ImGui::SetNextItemWidth(340);
                 ImGui::InputText("##note", c.note, sizeof(c.note));
+                ImGui::Separator();
+                ImGui::TextDisabled("Exported Trainer UI control (ADR-054):");
+                static const char* uiCtrls[] = { "Toggle (ON/OFF)", "Apply + Value", "Stepper (< val >)" };
+                ImGui::SetNextItemWidth(160);
+                ImGui::Combo("Control##uic", &c.uiControl, uiCtrls, 3);
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(140);
+                ImGui::InputTextWithHint("##pname", "Lua param (umf.param)", c.paramName, sizeof(c.paramName));
+                if (c.uiControl == 2) {
+                    ImGui::SetNextItemWidth(80); ImGui::InputFloat("Min", &c.paramMin, 0, 0, "%.3g");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(80); ImGui::InputFloat("Max", &c.paramMax, 0, 0, "%.3g");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(80); ImGui::InputFloat("Step", &c.paramStep, 0, 0, "%.3g");
+                }
+                ImGui::Separator();
                 if (c.kind == 2) {
                     ImGui::TextDisabled("Auto-assembler script cheat (%zu chars).", c.script.size());
                     ImGui::TextDisabled("Re-applied from source each session, so it survives restarts.");
