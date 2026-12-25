@@ -1048,8 +1048,16 @@ static void draw(Runner& r) {
         }
         ImGui::EndChild();
 
-        // Push buttons to bottom of left panel
+        // Game metadata & shortcut legend in sidebar
         ImGui::Spacing();
+        ImGui::TextDisabled("Process: %s", r.doc.target.empty() ? "(any)" : r.doc.target.c_str());
+        if (r.attached && r.target.pid())
+            ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "PID: %u (attached)", r.target.pid());
+        else
+            ImGui::TextDisabled("PID: waiting...");
+        if (!r.doc.author.empty()) ImGui::TextDisabled("Credit: %s", r.doc.author.c_str());
+        if (!r.doc.version.empty()) ImGui::TextDisabled("Version: %s", r.doc.version.c_str());
+        ImGui::Separator();
         ImGui::TextDisabled("Insert: hide overlay");
         ImGui::TextDisabled("Ctrl+Insert: show/hide UI");
         if (!r.doc.updateUrl.empty()) {
@@ -1147,12 +1155,31 @@ static void draw(Runner& r) {
             ImGui::TextWrapped("This trainer has no cheats embedded.");
         } else if (r.doc.layout.columns >= 2) {
             // ── 2-Column FLiNG-grade option grid (ADR-054) ───────────────────
+            auto draw_pill_switch = [](const char* id, bool on, bool disabled) -> bool {
+                const float w = 36.0f, h = 18.0f, rRad = h * 0.5f;
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                ImGui::InvisibleButton(id, ImVec2(w, h));
+                const bool clicked = !disabled && ImGui::IsItemClicked();
+                const bool hovered = !disabled && ImGui::IsItemHovered();
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImU32 bg = disabled ? IM_COL32(36, 38, 48, 180)
+                         : on       ? (hovered ? IM_COL32(46, 184, 108, 255) : IM_COL32(36, 156, 92, 255))
+                                    : (hovered ? IM_COL32(66, 70, 88, 255)  : IM_COL32(48, 52, 66, 255));
+                dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), bg, rRad);
+                const float knobX = on ? (p.x + w - rRad) : (p.x + rRad);
+                dl->AddCircleFilled(ImVec2(knobX, p.y + rRad), rRad - 2.5f,
+                                    disabled ? IM_COL32(130, 134, 148, 200) : IM_COL32(242, 245, 255, 255));
+                return clicked;
+            };
+
             const auto display = hx::layout_display_order(r.doc.layout, r.doc.cheats.size());
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10.0f, 7.0f));
             if (ImGui::BeginTable("cheats_2col", 2,
-                                  ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchSame |
-                                      ImGuiTableFlags_PadOuterX)) {
-                ImGui::TableSetupColumn("Col1", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Col2", ImGuiTableColumnFlags_WidthStretch);
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                                      ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_PadOuterX)) {
+                ImGui::TableSetupColumn("Hotkeys   |   Options", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Hotkeys   |   Options ", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
                 const size_t half = (display.size() + 1) / 2;
                 for (size_t row = 0; row < half; ++row) {
                     ImGui::TableNextRow();
@@ -1167,35 +1194,32 @@ static void draw(Runner& r) {
                         const bool luaReady = hx::is_lua_cheat(c) && r.rt.connected();
                         const bool dis = !ok || (hx::is_lua_cheat(c) && !luaReady);
 
-                        // Hotkey column (fixed width)
-                        ImGui::TextColored(ImVec4(0.68f, 0.72f, 0.85f, 1.0f), "%-9s",
+                        // Hotkey pill
+                        ImGui::TextColored(ImVec4(0.76f, 0.78f, 0.90f, 1.0f), "%-9s",
                                            c.hotkey ? hx::hk_name(c.hotkey).c_str() : "-");
-                        ImGui::SameLine(0, 6);
+                        ImGui::SameLine(0, 8);
 
-                        // Control: APPLY button or ON/OFF switch pill
-                        if (dis) ImGui::BeginDisabled();
+                        // Control: APPLY button or sliding pill toggle switch
                         if (c.uiControl == 1 || (c.mode == 1 && hx::is_value_cheat(c))) {
-                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.24f, 0.48f, 1.0f));
-                            if (ImGui::SmallButton("APPLY")) {
+                            if (dis) ImGui::BeginDisabled();
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.49f, 0.36f, 1.0f, 0.90f));
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.56f, 0.44f, 1.0f, 1.0f));
+                            if (ImGui::SmallButton(" APPLY ")) {
                                 push_live_param(c);
                                 if (hx::is_value_cheat(c)) fire_set_once(r, (int)i);
                                 else if (hx::is_lua_cheat(c)) c.freeze = true;
                             }
-                            ImGui::PopStyleColor();
+                            ImGui::PopStyleColor(2);
+                            if (dis) ImGui::EndDisabled();
                         } else {
-                            const bool on = c.freeze;
-                            ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.18f, 0.62f, 0.38f, 1)
-                                                                      : ImVec4(0.20f, 0.22f, 0.28f, 1));
-                            if (ImGui::SmallButton(on ? " ON " : " OFF ")) {
+                            if (draw_pill_switch("##sw", c.freeze, dis)) {
                                 push_live_param(c);
                                 c.freeze = !c.freeze;
                             }
-                            ImGui::PopStyleColor();
                         }
-                        if (dis) ImGui::EndDisabled();
 
                         // Feature name
-                        ImGui::SameLine(0, 8);
+                        ImGui::SameLine(0, 10);
                         if (rowActive)
                             ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1), "%s", c.label);
                         else
@@ -1203,32 +1227,32 @@ static void draw(Runner& r) {
 
                         // Optional Stepper (< val >) or inline value box
                         if (c.uiControl == 2) {
-                            ImGui::SameLine(0, 8);
+                            ImGui::SameLine(0, 10);
                             double curV = std::strtod(c.value, nullptr);
-                            if (ImGui::SmallButton("<")) {
+                            if (ImGui::SmallButton(" < ")) {
                                 curV -= c.paramStep;
                                 if (curV < c.paramMin) curV = c.paramMin;
                                 snprintf(c.value, sizeof(c.value), "%.4g", curV);
                                 push_live_param(c);
                             }
-                            ImGui::SameLine(0, 3);
-                            ImGui::SetNextItemWidth(48);
+                            ImGui::SameLine(0, 4);
+                            ImGui::SetNextItemWidth(52);
                             if (ImGui::InputText("##sv", c.value, sizeof(c.value))) push_live_param(c);
-                            ImGui::SameLine(0, 3);
-                            if (ImGui::SmallButton(">")) {
+                            ImGui::SameLine(0, 4);
+                            if (ImGui::SmallButton(" > ")) {
                                 curV += c.paramStep;
                                 if (curV > c.paramMax) curV = c.paramMax;
                                 snprintf(c.value, sizeof(c.value), "%.4g", curV);
                                 push_live_param(c);
                             }
                         } else if (c.uiControl == 1 || (hx::is_value_cheat(c) && c.mode == 1)) {
-                            ImGui::SameLine(0, 8);
-                            ImGui::SetNextItemWidth(68);
+                            ImGui::SameLine(0, 10);
+                            ImGui::SetNextItemWidth(76);
                             if (ImGui::InputText("##av", c.value, sizeof(c.value))) push_live_param(c);
                         }
 
                         if (c.note[0]) {
-                            ImGui::SameLine(0, 5);
+                            ImGui::SameLine(0, 6);
                             ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1), "(!)");
                             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.note);
                         }
@@ -1237,6 +1261,7 @@ static void draw(Runner& r) {
                 }
                 ImGui::EndTable();
             }
+            ImGui::PopStyleVar();
         } else {
             if (ImGui::BeginTable("cheats", 6,
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |

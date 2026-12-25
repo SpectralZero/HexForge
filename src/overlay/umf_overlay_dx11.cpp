@@ -41,10 +41,10 @@ static UmfVtableLocation g_loc_resize;
 static PresentFn         g_orig_present  = nullptr;
 static ResizeBuffersFn   g_orig_resize   = nullptr;
 
-static bool            g_ready      = false;
-static bool            g_active     = false;
-static bool            g_in_frame   = false;
-static bool            g_block_input = false;
+static bool            g_ready       = false;
+static bool            g_active      = false;
+static bool            g_in_frame    = false;
+static bool            g_block_input = true;  /* consume clicks over the overlay window so game buttons behind it don't trigger */
 static UmfOverlayFrameFn g_frame_cb = nullptr;
 
 /* Create the RTV from the swapchain's buffer 0. Returns false (and logs the exact

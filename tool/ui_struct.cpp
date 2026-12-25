@@ -757,6 +757,70 @@ void draw_struct_tab(App& app) {
         return;
     }
 
+    // ── Bounded Region Timeline & Hard-Logic Discovery (ADR-056) ─────────────
+    if (ImGui::CollapsingHeader("Region Timeline & Hard-Logic Finder (0..1 floats / small enums)")) {
+        static hx::RegionTimeline tl;
+        static int tlSize = 512;
+        static int tlFrameSel = 0;
+        static bool tlAuto = false;
+        static uint64_t tlNextMs = 0;
+        ImGui::BeginChild("##tlbox", ImVec2(0, 150), ImGuiChildFlags_Borders);
+        ImGui::SetNextItemWidth(110);
+        ImGui::InputInt("Bytes##tl", &tlSize, 64, 256);
+        if (tlSize < 16) tlSize = 16;
+        if (tlSize > (int)hx::kTimelineMaxRegionBytes) tlSize = (int)hx::kTimelineMaxRegionBytes;
+        ImGui::SameLine();
+        const bool canCap = attached && base != 0;
+        if (!canCap) ImGui::BeginDisabled();
+        auto capture_tl_frame = [&]() {
+            if (tl.base() != base || tl.region_size() != (size_t)tlSize)
+                tl.configure(base, (size_t)tlSize);
+            std::vector<uint8_t> buf((size_t)tlSize);
+            if (app.target.read(base, buf.data(), buf.size())) {
+                tl.push_frame(GetTickCount64(), buf.data(), buf.size());
+                tlFrameSel = (int)tl.frame_count() - 1;
+            }
+        };
+        if (ImGui::SmallButton("Record Frame")) capture_tl_frame();
+        ImGui::SameLine();
+        ImGui::Checkbox("Auto 5 Hz", &tlAuto);
+        if (tlAuto && GetTickCount64() >= tlNextMs) {
+            tlNextMs = GetTickCount64() + 200;
+            capture_tl_frame();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear##tl")) { tl.clear(); tlFrameSel = 0; tlAuto = false; }
+        if (!canCap) ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled("Frames: %zu / %zu", tl.frame_count(), hx::kTimelineMaxFrames);
+        if (tl.frame_count() >= 2) {
+            if (tlFrameSel < 1) tlFrameSel = 1;
+            if (tlFrameSel >= (int)tl.frame_count()) tlFrameSel = (int)tl.frame_count() - 1;
+            ImGui::SetNextItemWidth(260);
+            ImGui::SliderInt("Scrub Frame (vs prev)", &tlFrameSel, 1, (int)tl.frame_count() - 1);
+            auto deltas = tl.diff_frames((size_t)(tlFrameSel - 1), (size_t)tlFrameSel, 32);
+            if (deltas.empty()) {
+                ImGui::TextDisabled("No 4-byte changes between frame %d and %d.", tlFrameSel - 1, tlFrameSel);
+            } else {
+                for (const auto& d : deltas) {
+                    ImGui::BulletText("+0x%zX: u32 %u -> %u  |  f32 %.4g -> %.4g",
+                                      d.offset, d.oldU32, d.newU32, d.oldF32, d.newF32);
+                }
+            }
+        } else if (tl.frame_count() == 1) {
+            const auto* f0 = tl.frame(0);
+            if (f0) {
+                auto nf = hx::find_normalized_floats(f0->bytes.data(), f0->bytes.size(), 0.001f, 1.0f, 12);
+                auto se = hx::find_small_enums(f0->bytes.data(), f0->bytes.size(), 1, 20, 12);
+                ImGui::TextDisabled("Hard-logic candidates in frame 0: %zu normalized floats (0..1), %zu small enums (1..20)",
+                                    nf.size(), se.size());
+            }
+        } else {
+            ImGui::TextDisabled("Click Record Frame (or tick Auto 5 Hz) to capture live struct deltas without a debugger.");
+        }
+        ImGui::EndChild();
+    }
+
     ImGui::BeginChild("struct", ImVec2(0, 0), true);
     if (ImGui::BeginTable("st", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
@@ -928,63 +992,4 @@ void draw_struct_tab(App& app) {
         if (!followed && removeIdx >= 0) struct_remove_field(app, (size_t)removeIdx);
     }
     ImGui::EndChild();
-
-    // ── Bounded Region Timeline & Hard-Logic Discovery (ADR-056) ─────────────
-    if (ImGui::CollapsingHeader("Region Timeline & Hard-Logic Finder (0..1 floats / small enums)")) {
-        static hx::RegionTimeline tl;
-        static int tlSize = 512;
-        static int tlFrameSel = 0;
-        static bool tlAuto = false;
-        static uint64_t tlNextMs = 0;
-        ImGui::SetNextItemWidth(100);
-        ImGui::InputInt("Bytes##tl", &tlSize, 64, 256);
-        if (tlSize < 16) tlSize = 16;
-        if (tlSize > (int)hx::kTimelineMaxRegionBytes) tlSize = (int)hx::kTimelineMaxRegionBytes;
-        ImGui::SameLine();
-        const bool canCap = attached && base != 0;
-        if (!canCap) ImGui::BeginDisabled();
-        auto capture_tl_frame = [&]() {
-            if (tl.base() != base || tl.region_size() != (size_t)tlSize)
-                tl.configure(base, (size_t)tlSize);
-            std::vector<uint8_t> buf((size_t)tlSize);
-            if (app.target.read(base, buf.data(), buf.size())) {
-                tl.push_frame(GetTickCount64(), buf.data(), buf.size());
-                tlFrameSel = (int)tl.frame_count() - 1;
-            }
-        };
-        if (ImGui::SmallButton("Record Frame")) capture_tl_frame();
-        ImGui::SameLine();
-        ImGui::Checkbox("Auto 5 Hz", &tlAuto);
-        if (tlAuto && GetTickCount64() >= tlNextMs) {
-            tlNextMs = GetTickCount64() + 200;
-            capture_tl_frame();
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Clear##tl")) { tl.clear(); tlFrameSel = 0; tlAuto = false; }
-        if (!canCap) ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::TextDisabled("Frames: %zu / %zu", tl.frame_count(), hx::kTimelineMaxFrames);
-        if (tl.frame_count() >= 2) {
-            if (tlFrameSel < 1) tlFrameSel = 1;
-            if (tlFrameSel >= (int)tl.frame_count()) tlFrameSel = (int)tl.frame_count() - 1;
-            ImGui::SliderInt("Scrub Frame (vs prev)", &tlFrameSel, 1, (int)tl.frame_count() - 1);
-            auto deltas = tl.diff_frames((size_t)(tlFrameSel - 1), (size_t)tlFrameSel, 32);
-            if (deltas.empty()) {
-                ImGui::TextDisabled("No 4-byte changes between frame %d and %d.", tlFrameSel - 1, tlFrameSel);
-            } else {
-                for (const auto& d : deltas) {
-                    ImGui::BulletText("+0x%zX: u32 %u -> %u  |  f32 %.4g -> %.4g",
-                                      d.offset, d.oldU32, d.newU32, d.oldF32, d.newF32);
-                }
-            }
-        } else if (tl.frame_count() == 1) {
-            const auto* f0 = tl.frame(0);
-            if (f0) {
-                auto nf = hx::find_normalized_floats(f0->bytes.data(), f0->bytes.size(), 0.001f, 1.0f, 12);
-                auto se = hx::find_small_enums(f0->bytes.data(), f0->bytes.size(), 1, 20, 12);
-                ImGui::TextDisabled("Hard-logic candidates in frame 0: %zu normalized floats (0..1), %zu small enums (1..20)",
-                                    nf.size(), se.size());
-            }
-        }
-    }
 }
