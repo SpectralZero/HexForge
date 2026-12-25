@@ -173,6 +173,54 @@ void run_ipc_tests(void) {
         CHECK(q_wait_for("-32601", resp, sizeof(resp), 2000),
               "unknown method returns -32601");
 
+        /* ADR-058: multi-client concurrent IPC, overlay ownership handoff,
+         * runtimeUnload refusal with 2 clients, and 5th-client refusal. */
+        HANDLE c2 = connect_client(name);
+        CHECK(c2 != INVALID_HANDLE_VALUE, "ADR-058: 2nd concurrent client connects cleanly");
+        if (c2 != INVALID_HANDLE_VALUE) {
+            Sleep(40);
+            send_line("{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"caps\"}");
+            CHECK(q_wait_for("\"clients\":2", resp, sizeof(resp), 2000),
+                  "ADR-058: caps reports 2 concurrent clients");
+
+            /* c2 claims overlay ownership via overlayBegin */
+            const char* ob = "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"overlayBegin\"}\n";
+            DWORD w2 = 0;
+            WriteFile(c2, ob, (DWORD)strlen(ob), &w2, NULL);
+            char c2buf[256] = {0};
+            DWORD r2 = 0;
+            ReadFile(c2, c2buf, sizeof(c2buf) - 1, &r2, NULL);
+            CHECK(strstr(c2buf, "\"ok\":true") != NULL,
+                  "ADR-058: 2nd client claims overlay ownership via overlayBegin");
+
+            /* client 1 calls overlayDisable -> must preserve c2's overlay */
+            send_line("{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"overlayDisable\"}");
+            CHECK(q_wait_for("\"handoffPreserved\":true", resp, sizeof(resp), 2000),
+                  "ADR-058: non-owner overlayDisable preserves active owner overlay");
+
+            /* runtimeUnload must refuse atomically while 2 clients are connected */
+            send_line("{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"runtimeUnload\"}");
+            CHECK(q_wait_for("another client is still connected", resp, sizeof(resp), 2000),
+                  "ADR-058: runtimeUnload refuses while 2nd client is connected");
+
+            /* 3rd and 4th clients connect; 5th client is refused cleanly */
+            HANDLE c3 = connect_client(name);
+            HANDLE c4 = connect_client(name);
+            CHECK(c3 != INVALID_HANDLE_VALUE && c4 != INVALID_HANDLE_VALUE,
+                  "ADR-058: 3rd and 4th clients connect up to max 4");
+            Sleep(40);
+            HANDLE c5 = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(c5 == INVALID_HANDLE_VALUE, "ADR-058: 5th client refused when 4 slots are full");
+            if (c5 != INVALID_HANDLE_VALUE) CloseHandle(c5);
+            if (c4 != INVALID_HANDLE_VALUE) CloseHandle(c4);
+            if (c3 != INVALID_HANDLE_VALUE) CloseHandle(c3);
+            CloseHandle(c2);
+            Sleep(60);
+            send_line("{\"jsonrpc\":\"2.0\",\"id\":84,\"method\":\"caps\"}");
+            CHECK(q_wait_for("\"clients\":1", resp, sizeof(resp), 2000),
+                  "ADR-058: disconnecting clients 2..4 restores active client count to 1");
+        }
+
         InterlockedExchange(&g_reader_stop, 1);
         CancelSynchronousIo(g_reader);
         WaitForSingleObject(g_reader, 2000);

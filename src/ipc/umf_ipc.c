@@ -20,20 +20,54 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
-#define UMF_IPC_BUF      8192
-#define UMF_IPC_LINE_MAX (1024u * 1024u)   /* full request line, including Lua code */
-#define UMF_IPC_MAX_RESP 65536
-#define UMF_IPC_MAX_WIRE (256u * 1024u)    /* full framed response ceiling (covers 128 KiB traceJson) */
+#define UMF_IPC_BUF         8192
+#define UMF_IPC_LINE_MAX    (1024u * 1024u)   /* full request line, including Lua code */
+#define UMF_IPC_MAX_RESP    65536
+#define UMF_IPC_MAX_WIRE    (256u * 1024u)    /* full framed response ceiling (covers 128 KiB traceJson) */
+#define UMF_IPC_MAX_CLIENTS 4                 /* ADR-058: bounded concurrent clients (Studio + Trainers) */
 #define UMF_IPC_PIPE_PREFIX L"\\\\.\\pipe\\umf-studio-"
 
-static HANDLE    g_pipe      = INVALID_HANDLE_VALUE;
-static HANDLE    g_thread    = NULL;
-static DWORD     g_thread_id = 0;
-static volatile LONG g_running = 0;
-static SRWLOCK   g_write_lock = SRWLOCK_INIT;
-static SRWLOCK   g_sub_lock   = SRWLOCK_INIT;
-static bool      g_subscribed = false;
+/* Lock ordering (ADR-058):
+ *   1. g_dispatch_lock  (serializes mutating IPC calls & runtimeUnload checks;
+ *                        ALWAYS acquired BEFORE umf_lua_exec_lock, never reverse)
+ *   2. g_clients_lock   (short lock for g_clients[] & g_overlay_owner_id;
+ *                        NEVER held across I/O or Lua execution)
+ *   3. client->write_lock (leaf lock around WriteFile on one client pipe) */
+typedef struct {
+    HANDLE  pipe;
+    HANDLE  thread;
+    DWORD   thread_id;
+    int     client_id;
+    bool    active;
+    bool    subscribed;
+    SRWLOCK write_lock;
+} IpcClient;
+
+static IpcClient g_clients[UMF_IPC_MAX_CLIENTS];
+static SRWLOCK   g_clients_lock  = SRWLOCK_INIT;
+static SRWLOCK   g_dispatch_lock = SRWLOCK_INIT;
+static LONG      g_next_client_id = 0;
+static int       g_overlay_owner_id = 0;
+static __declspec(thread) IpcClient* t_cur_client = NULL;
+
+static HANDLE    g_accept_thread = NULL;
+static DWORD     g_accept_tid    = 0;
+static volatile LONG g_running   = 0;
 static wchar_t   g_pipe_name[128];
+
+static int ipc_active_client_count_locked(void) {
+    int n = 0;
+    for (int i = 0; i < UMF_IPC_MAX_CLIENTS; ++i)
+        if (g_clients[i].active) ++n;
+    return n;
+}
+
+static int ipc_active_client_count(void) {
+    AcquireSRWLockShared(&g_clients_lock);
+    int n = ipc_active_client_count_locked();
+    ReleaseSRWLockShared(&g_clients_lock);
+    return n;
+}
 
 /* evalLua runs on its own thread so the pipe thread stays free to answer
  * overlayPoll and other short requests while a long Lua scan runs. One eval at a
@@ -118,16 +152,21 @@ static void json_escape(const char* in, char* out, size_t outlen) {
     out[j] = '\0';
 }
 
-/* ── serialized pipe write ── */
-static bool pipe_write(const char* s) {
-    AcquireSRWLockExclusive(&g_write_lock);
+/* ── serialized pipe write (per-client leaf lock) ── */
+static bool pipe_write_client(IpcClient* cl, const char* s) {
+    if (!cl) return false;
+    AcquireSRWLockExclusive(&cl->write_lock);
     bool ok = false;
-    if (g_pipe != INVALID_HANDLE_VALUE) {
+    if (cl->pipe != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
-        ok = WriteFile(g_pipe, s, (DWORD)strlen(s), &written, NULL) != 0;
+        ok = WriteFile(cl->pipe, s, (DWORD)strlen(s), &written, NULL) != 0;
     }
-    ReleaseSRWLockExclusive(&g_write_lock);
+    ReleaseSRWLockExclusive(&cl->write_lock);
     return ok;
+}
+
+static bool pipe_write(const char* s) {
+    return pipe_write_client(t_cur_client, s);
 }
 
 /* ── method dispatch ── */
@@ -170,12 +209,20 @@ static void send_error(const char* id, int code, const char* msg) {
  * thread keeps serving other methods, and the reply is sent when the chunk
  * finishes. */
 typedef struct {
-    char  id[64];
-    char* code;
+    char       id[64];
+    char*      code;
+    IpcClient* client;
+    int        client_id;
 } EvalJob;
 
 static DWORD WINAPI eval_worker(LPVOID param) {
     EvalJob* job = (EvalJob*)param;
+    /* Only route replies back if this client slot still belongs to the same client_id. */
+    AcquireSRWLockShared(&g_clients_lock);
+    bool alive = job->client && job->client->active && job->client->client_id == job->client_id;
+    ReleaseSRWLockShared(&g_clients_lock);
+    t_cur_client = alive ? job->client : NULL;
+
     struct lua_State* L = umf_lua_eval_state();
     if (!L) {
         send_error(job->id, -32603, "cannot create sandbox");
@@ -350,6 +397,8 @@ static void handle_request(const char* line) {    char id[64];
         strncpy(job->id, id, sizeof(job->id) - 1);
         job->id[sizeof(job->id) - 1] = '\0';
         job->code = code;
+        job->client = t_cur_client;
+        job->client_id = t_cur_client ? t_cur_client->client_id : 0;
         HANDLE th = CreateThread(NULL, 0, eval_worker, job, 0, NULL);
         if (!th) {
             InterlockedExchange(&g_eval_busy, 0);
@@ -361,6 +410,9 @@ static void handle_request(const char* line) {    char id[64];
         CloseHandle(th);   /* detached: the worker owns job memory */
 
     } else if (strcmp(method, "overlayBegin") == 0) {
+        AcquireSRWLockExclusive(&g_clients_lock);
+        if (t_cur_client) g_overlay_owner_id = t_cur_client->client_id;
+        ReleaseSRWLockExclusive(&g_clients_lock);
         umf_overlay_model_begin_batch();
         send_result(id, "{\"ok\":true}");
 
@@ -388,9 +440,21 @@ static void handle_request(const char* line) {    char id[64];
         send_result(id, "{\"enabled\":true}");
 
     } else if (strcmp(method, "overlayDisable") == 0) {
-        umf_overlay_model_set_enabled(false);
-        umf_overlay_model_clear();
-        send_result(id, "{\"enabled\":false}");
+        bool mayDisable = true;
+        AcquireSRWLockExclusive(&g_clients_lock);
+        int cid = t_cur_client ? t_cur_client->client_id : 0;
+        if (g_overlay_owner_id != 0 && cid != 0 && g_overlay_owner_id != cid) {
+            mayDisable = false;
+        } else {
+            g_overlay_owner_id = 0;
+        }
+        ReleaseSRWLockExclusive(&g_clients_lock);
+        if (mayDisable) {
+            umf_overlay_model_set_enabled(false);
+            umf_overlay_model_clear();
+        }
+        send_result(id, mayDisable ? "{\"enabled\":false,\"handoffPreserved\":false}"
+                                   : "{\"enabled\":true,\"handoffPreserved\":true}");
 
     } else if (strcmp(method, "overlayToggle") == 0) {
         bool next = !umf_overlay_is_hidden();
@@ -502,11 +566,13 @@ static void handle_request(const char* line) {    char id[64];
         send_result(id, "{\"ok\":true}");
 
     } else if (strcmp(method, "caps") == 0) {
-        char res[192];
+        char res[256];
         snprintf(res, sizeof(res),
-                 "{\"version\":\"%s\",\"unload\":true,\"vehWatch\":true,\"vehRegistered\":%s}",
+                 "{\"version\":\"%s\",\"unload\":true,\"vehWatch\":true,\"vehRegistered\":%s,"
+                 "\"clients\":%d,\"maxClients\":%d}",
                  UMF_VERSION_STRING,
-                 umf_runtime_veh_ever_registered() ? "true" : "false");
+                 umf_runtime_veh_ever_registered() ? "true" : "false",
+                 ipc_active_client_count(), UMF_IPC_MAX_CLIENTS);
         send_result(id, res);
 
     } else if (strcmp(method, "vehWatchStart") == 0) {
@@ -577,13 +643,28 @@ static void handle_request(const char* line) {    char id[64];
         free(out);
 
     } else if (strcmp(method, "runtimeUnload") == 0) {
+        /* ADR-058: check active_clients > 1 atomically under g_dispatch_lock so a
+         * concurrent client connect cannot race with unload. */
+        AcquireSRWLockExclusive(&g_dispatch_lock);
+        int nclients = ipc_active_client_count();
+        if (nclients > 1) {
+            ReleaseSRWLockExclusive(&g_dispatch_lock);
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "another client is still connected to the runtime pipe (%d clients active) - close it before unloading",
+                     nclients);
+            send_error(id, -32000, msg);
+            return;
+        }
         if (InterlockedCompareExchange(&g_eval_busy, 0, 0) != 0) {
+            ReleaseSRWLockExclusive(&g_dispatch_lock);
             send_error(id, -32000, "a Lua eval is still running - wait for it to finish before unloading");
             return;
         }
         char armed_reason[256] = {0};
         int armed = umf_runtime_armed_summary(armed_reason, sizeof(armed_reason));
         if (armed > 0) {
+            ReleaseSRWLockExclusive(&g_dispatch_lock);
             char msg[320];
             snprintf(msg, sizeof(msg),
                      "%d hook(s)/patch(es) still armed (%s) - disable them before unloading the runtime",
@@ -595,18 +676,20 @@ static void handle_request(const char* line) {    char id[64];
         bool stage_b = !veh_used;
         const char* reason = veh_used ? "in-process VEH watch was registered - restart game to unload DLL" : "ok";
         InterlockedExchange(&g_draining, 1);
+        ReleaseSRWLockExclusive(&g_dispatch_lock);
         char res[256];
         snprintf(res, sizeof(res),
                  "{\"ok\":true,\"phase\":\"deactivating\",\"stageBEligible\":%s,\"reason\":\"%s\"}",
                  stage_b ? "true" : "false", reason);
         send_result(id, res);
-        if (g_pipe != INVALID_HANDLE_VALUE) FlushFileBuffers(g_pipe);
+        if (t_cur_client && t_cur_client->pipe != INVALID_HANDLE_VALUE)
+            FlushFileBuffers(t_cur_client->pipe);
         umf_runtime_begin_deactivate_and_unload(stage_b);
 
     } else if (strcmp(method, "subscribe") == 0) {
-        AcquireSRWLockExclusive(&g_sub_lock);
-        g_subscribed = true;
-        ReleaseSRWLockExclusive(&g_sub_lock);
+        AcquireSRWLockExclusive(&g_clients_lock);
+        if (t_cur_client) t_cur_client->subscribed = true;
+        ReleaseSRWLockExclusive(&g_clients_lock);
         send_result(id, "{\"subscribed\":true}");
 
     } else {
@@ -614,73 +697,134 @@ static void handle_request(const char* line) {    char id[64];
     }
 }
 
-/* ── pipe server thread ── */
-static DWORD WINAPI ipc_thread(LPVOID param) {
+/* ── per-client reader thread (ADR-058) ── */
+static DWORD WINAPI ipc_client_thread(LPVOID param) {
+    IpcClient* cl = (IpcClient*)param;
+    t_cur_client = cl;
+
+    char* line = (char*)malloc(UMF_IPC_LINE_MAX);
+    size_t used = 0;
+    bool overflow = false;
+
+    while (line && InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(cl->pipe, NULL, 0, NULL, &avail, NULL))
+            break;                      /* client disconnected */
+        if (avail == 0) { Sleep(2); continue; }
+
+        char chunk[1024];
+        DWORD toread = avail < sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
+        DWORD got = 0;
+        if (!ReadFile(cl->pipe, chunk, toread, &got, NULL) || got == 0)
+            break;
+
+        for (DWORD k = 0; k < got; k++) {
+            char c = chunk[k];
+            if (c == '\n') {
+                line[used] = '\0';
+                if (overflow) {
+                    char idbuf[64] = "null";
+                    json_get_string(line, "id", idbuf, sizeof(idbuf));
+                    send_error(idbuf, -32600, "request line exceeds the IPC limit");
+                    overflow = false;
+                } else if (used > 0) {
+                    handle_request(line);
+                }
+                used = 0;
+            } else if (used + 1 < UMF_IPC_LINE_MAX) {
+                line[used++] = c;
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    free(line);
+
+    AcquireSRWLockExclusive(&cl->write_lock);
+    if (cl->pipe != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(cl->pipe);
+        DisconnectNamedPipe(cl->pipe);
+        CloseHandle(cl->pipe);
+        cl->pipe = INVALID_HANDLE_VALUE;
+    }
+    ReleaseSRWLockExclusive(&cl->write_lock);
+
+    AcquireSRWLockExclusive(&g_clients_lock);
+    if (g_overlay_owner_id == cl->client_id) g_overlay_owner_id = 0;
+    cl->subscribed = false;
+    cl->active = false;
+    cl->client_id = 0;
+    cl->thread_id = 0;
+    ReleaseSRWLockExclusive(&g_clients_lock);
+    t_cur_client = NULL;
+    return 0;
+}
+
+/* ── pipe acceptor thread (bounded UMF_IPC_MAX_CLIENTS = 4) ── */
+static DWORD WINAPI ipc_accept_thread(LPVOID param) {
     (void)param;
 
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
-        g_pipe = CreateNamedPipeW(
+        /* If all 4 slots are full, wait briefly before creating another instance
+         * so a 5th client receives ERROR_PIPE_BUSY cleanly. */
+        if (ipc_active_client_count() >= UMF_IPC_MAX_CLIENTS) {
+            Sleep(15);
+            continue;
+        }
+        HANDLE pipe = CreateNamedPipeW(
             g_pipe_name,
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1, UMF_IPC_BUF, UMF_IPC_BUF, 0, NULL);
-        if (g_pipe == INVALID_HANDLE_VALUE) break;
-
-        BOOL connected = ConnectNamedPipe(g_pipe, NULL)
-                       || GetLastError() == ERROR_PIPE_CONNECTED;
-
-        if (connected && InterlockedCompareExchange(&g_running, 1, 1) == 1) {
-            /* Non-blocking: poll for available bytes and read only what is
-             * there, so the server never blocks mid-request and stops promptly
-             * when g_running clears. */
-            char* line = (char*)malloc(UMF_IPC_LINE_MAX);
-            size_t used = 0;
-            bool overflow = false;
-
-            while (line && InterlockedCompareExchange(&g_running, 1, 1) == 1) {
-                DWORD avail = 0;
-                if (!PeekNamedPipe(g_pipe, NULL, 0, NULL, &avail, NULL))
-                    break;                      /* client disconnected */
-                if (avail == 0) { Sleep(2); continue; }
-
-                char chunk[1024];
-                DWORD toread = avail < sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
-                DWORD got = 0;
-                if (!ReadFile(g_pipe, chunk, toread, &got, NULL) || got == 0)
-                    break;
-
-                for (DWORD k = 0; k < got; k++) {
-                    char c = chunk[k];
-                    if (c == '\n') {
-                        line[used] = '\0';
-                        if (overflow) {
-                            char idbuf[64] = "null";
-                            json_get_string(line, "id", idbuf, sizeof(idbuf));
-                            send_error(idbuf, -32600,
-                                       "request line exceeds the IPC limit");
-                            overflow = false;
-                        } else if (used > 0) {
-                            handle_request(line);
-                        }
-                        used = 0;
-                    } else if (used + 1 < UMF_IPC_LINE_MAX) {
-                        line[used++] = c;
-                    } else {
-                        overflow = true;
-                    }
-                }
-            }
-            free(line);
+            UMF_IPC_MAX_CLIENTS, UMF_IPC_BUF, UMF_IPC_BUF, 0, NULL);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            Sleep(15);
+            continue;
         }
 
-        FlushFileBuffers(g_pipe);
-        DisconnectNamedPipe(g_pipe);
-        CloseHandle(g_pipe);
-        g_pipe = INVALID_HANDLE_VALUE;
+        BOOL connected = ConnectNamedPipe(pipe, NULL)
+                       || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (!connected || InterlockedCompareExchange(&g_running, 1, 1) != 1) {
+            CloseHandle(pipe);
+            break;
+        }
 
-        AcquireSRWLockExclusive(&g_sub_lock);
-        g_subscribed = false;
-        ReleaseSRWLockExclusive(&g_sub_lock);
+        IpcClient* slot = NULL;
+        AcquireSRWLockExclusive(&g_clients_lock);
+        for (int i = 0; i < UMF_IPC_MAX_CLIENTS; ++i) {
+            if (!g_clients[i].active) {
+                if (g_clients[i].thread) {
+                    CloseHandle(g_clients[i].thread);
+                    g_clients[i].thread = NULL;
+                }
+                g_clients[i].pipe = pipe;
+                g_clients[i].active = true;
+                g_clients[i].subscribed = false;
+                g_clients[i].client_id = (int)InterlockedIncrement(&g_next_client_id);
+                InitializeSRWLock(&g_clients[i].write_lock);
+                slot = &g_clients[i];
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_clients_lock);
+
+        if (!slot) {
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            continue;
+        }
+        HANDLE th = CreateThread(NULL, 0, ipc_client_thread, slot, 0, &slot->thread_id);
+        if (!th) {
+            AcquireSRWLockExclusive(&g_clients_lock);
+            slot->active = false;
+            slot->pipe = INVALID_HANDLE_VALUE;
+            ReleaseSRWLockExclusive(&g_clients_lock);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            continue;
+        }
+        AcquireSRWLockExclusive(&g_clients_lock);
+        slot->thread = th;
+        ReleaseSRWLockExclusive(&g_clients_lock);
     }
     return 0;
 }
@@ -690,36 +834,57 @@ static DWORD WINAPI ipc_thread(LPVOID param) {
 bool umf_ipc_start(void) {
     if (InterlockedCompareExchange(&g_running, 1, 0) != 0) return true; /* already */
     InterlockedExchange(&g_draining, 0);
+    AcquireSRWLockExclusive(&g_clients_lock);
+    memset(g_clients, 0, sizeof(g_clients));
+    for (int i = 0; i < UMF_IPC_MAX_CLIENTS; ++i) g_clients[i].pipe = INVALID_HANDLE_VALUE;
+    g_overlay_owner_id = 0;
+    ReleaseSRWLockExclusive(&g_clients_lock);
 
     swprintf(g_pipe_name, 128, L"%s%lu", UMF_IPC_PIPE_PREFIX, GetCurrentProcessId());
 
-    g_thread = CreateThread(NULL, 0, ipc_thread, NULL, 0, &g_thread_id);
-    if (!g_thread) {
+    g_accept_thread = CreateThread(NULL, 0, ipc_accept_thread, NULL, 0, &g_accept_tid);
+    if (!g_accept_thread) {
         InterlockedExchange(&g_running, 0);
         UMF_ERROR("IPC: CreateThread failed: %lu", GetLastError());
         return false;
     }
 
-    UMF_INFO("IPC server listening on %ls", g_pipe_name);
+    UMF_INFO("IPC server listening on %ls (max %d clients)", g_pipe_name, UMF_IPC_MAX_CLIENTS);
     return true;
 }
 
 void umf_ipc_stop(void) {
     if (InterlockedCompareExchange(&g_running, 0, 1) != 1) return;
 
-    /* Unblock ConnectNamedPipe (if waiting) with a throwaway client, and abort
-     * any in-flight ReadFile so the thread notices the stop flag. */
+    /* Unblock ConnectNamedPipe (if waiting) with a throwaway client. */
     HANDLE h = CreateFileW(g_pipe_name, GENERIC_READ | GENERIC_WRITE,
                            0, NULL, OPEN_EXISTING, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (g_thread_id) CancelSynchronousIo(g_thread);
+    if (g_accept_tid) CancelSynchronousIo(g_accept_thread);
 
-    if (g_thread) {
-        WaitForSingleObject(g_thread, 5000);
-        CloseHandle(g_thread);
-        g_thread = NULL;
+    if (g_accept_thread) {
+        WaitForSingleObject(g_accept_thread, 5000);
+        CloseHandle(g_accept_thread);
+        g_accept_thread = NULL;
     }
-    g_thread_id = 0;
+    g_accept_tid = 0;
+
+    HANDLE joinHandles[UMF_IPC_MAX_CLIENTS];
+    int joinCount = 0;
+    AcquireSRWLockExclusive(&g_clients_lock);
+    for (int i = 0; i < UMF_IPC_MAX_CLIENTS; ++i) {
+        if (g_clients[i].thread) {
+            CancelSynchronousIo(g_clients[i].thread);
+            joinHandles[joinCount++] = g_clients[i].thread;
+            g_clients[i].thread = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_clients_lock);
+
+    for (int i = 0; i < joinCount; ++i) {
+        WaitForSingleObject(joinHandles[i], 3000);
+        CloseHandle(joinHandles[i]);
+    }
     UMF_INFO("IPC server stopped");
 }
 
@@ -733,16 +898,10 @@ const char* umf_ipc_pipe_name(void) {
     return name;
 }
 
-/* Called from the logging path to stream a log line to subscribers. */
+/* Called from the logging path to stream a log line to all subscribed clients. */
 void umf_ipc_on_log(int level, const char* msg) {
     if (!umf_ipc_is_running()) return;
     if (InterlockedCompareExchange(&g_running, 1, 1) != 1) return;
-
-    bool sub;
-    AcquireSRWLockShared(&g_sub_lock);
-    sub = g_subscribed;
-    ReleaseSRWLockShared(&g_sub_lock);
-    if (!sub) return;
 
     char esc[2048];
     json_escape(msg, esc, sizeof(esc));
@@ -750,5 +909,11 @@ void umf_ipc_on_log(int level, const char* msg) {
     snprintf(line, sizeof(line),
              "{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":"
              "{\"level\":%d,\"msg\":\"%s\"}}\n", level, esc);
-    pipe_write(line);
+
+    for (int i = 0; i < UMF_IPC_MAX_CLIENTS; ++i) {
+        AcquireSRWLockShared(&g_clients_lock);
+        bool send = g_clients[i].active && g_clients[i].subscribed;
+        ReleaseSRWLockShared(&g_clients_lock);
+        if (send) pipe_write_client(&g_clients[i], line);
+    }
 }
