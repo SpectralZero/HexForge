@@ -16,6 +16,10 @@ static bool g_enabled = false;
 static UmfOverlayRow g_stage[UMF_OVERLAY_MAX_ROWS];
 static int g_stage_count = 0;
 
+/* Bounded 4-slot HUD toast queue (ADR-061). */
+static UmfOverlayToast g_toasts[UMF_OVERLAY_MAX_TOASTS];
+static int g_toast_count = 0;
+
 /* Pending toggle indices, as a simple ring. The tool polls one at a time; if the
  * tool is slow the oldest is dropped rather than growing without bound. */
 static int g_queue[UMF_OVERLAY_MAX_ROWS * 2];
@@ -67,7 +71,8 @@ void umf_overlay_model_begin_batch(void) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-bool umf_overlay_model_stage_row(const char* label, int hotkey, int on) {
+bool umf_overlay_model_stage_row_ex(const char* label, int hotkey, int on,
+                                    const char* paramName, double pmin, double pmax, double pstep) {
     bool ok = false;
     AcquireSRWLockExclusive(&g_lock);
     if (g_stage_count < UMF_OVERLAY_MAX_ROWS) {
@@ -79,11 +84,63 @@ bool umf_overlay_model_stage_row(const char* label, int hotkey, int on) {
         }
         row->hotkey = hotkey;
         row->on = on ? 1 : 0;
+        if (paramName && paramName[0]) {
+            strncpy(row->paramName, paramName, UMF_OVERLAY_PARAM_NAME - 1);
+            row->paramName[UMF_OVERLAY_PARAM_NAME - 1] = '\0';
+            row->paramMin = pmin;
+            row->paramMax = (pmax >= pmin) ? pmax : (pmin + 1.0);
+            row->paramStep = (pstep > 0.0) ? pstep : 0.5;
+            row->hasStepper = 1;
+        }
         g_stage_count++;
         ok = true;
     }
     ReleaseSRWLockExclusive(&g_lock);
     return ok;
+}
+
+bool umf_overlay_model_stage_row(const char* label, int hotkey, int on) {
+    return umf_overlay_model_stage_row_ex(label, hotkey, on, NULL, 0.0, 0.0, 0.0);
+}
+
+void umf_overlay_toast_push(const char* text, int kind, uint32_t ttlMs, uint64_t nowMs) {
+    if (!text || !text[0]) return;
+    if (ttlMs == 0) ttlMs = 1800;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_toast_count >= UMF_OVERLAY_MAX_TOASTS) {
+        memmove(&g_toasts[0], &g_toasts[1], sizeof(UmfOverlayToast) * (UMF_OVERLAY_MAX_TOASTS - 1));
+        g_toast_count = UMF_OVERLAY_MAX_TOASTS - 1;
+    }
+    UmfOverlayToast* t = &g_toasts[g_toast_count++];
+    memset(t, 0, sizeof(*t));
+    strncpy(t->text, text, UMF_OVERLAY_TOAST_TEXT - 1);
+    t->text[UMF_OVERLAY_TOAST_TEXT - 1] = '\0';
+    t->kind = kind;
+    t->expiresAtMs = nowMs + (uint64_t)ttlMs;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+int umf_overlay_toast_snapshot(UmfOverlayToast* out, int maxOut, uint64_t nowMs) {
+    int written = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    int keep = 0;
+    for (int i = 0; i < g_toast_count; ++i) {
+        if (g_toasts[i].expiresAtMs > nowMs) {
+            if (keep != i) g_toasts[keep] = g_toasts[i];
+            if (out && written < maxOut) out[written++] = g_toasts[keep];
+            ++keep;
+        }
+    }
+    g_toast_count = keep;
+    ReleaseSRWLockExclusive(&g_lock);
+    return written;
+}
+
+void umf_overlay_toast_clear(void) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_toast_count = 0;
+    memset(g_toasts, 0, sizeof(g_toasts));
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 void umf_overlay_model_commit_batch(void) {

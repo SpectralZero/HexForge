@@ -17,14 +17,29 @@
 extern "C" {
 #endif
 
-#define UMF_OVERLAY_MAX_ROWS 64
-#define UMF_OVERLAY_LABEL 48
+#define UMF_OVERLAY_MAX_ROWS    64
+#define UMF_OVERLAY_LABEL       48
+#define UMF_OVERLAY_PARAM_NAME  32
+#define UMF_OVERLAY_MAX_TOASTS  4
+#define UMF_OVERLAY_TOAST_TEXT  96
 
 typedef struct {
-    char label[UMF_OVERLAY_LABEL];
-    int  hotkey;   /* packed VK | (mod << 8), same encoding the tool uses */
-    int  on;
+    char   label[UMF_OVERLAY_LABEL];
+    int    hotkey;   /* packed VK | (mod << 8), same encoding the tool uses */
+    int    on;
+    /* Optional live parameter stepper (ADR-061). */
+    char   paramName[UMF_OVERLAY_PARAM_NAME];
+    double paramMin;
+    double paramMax;
+    double paramStep;
+    int    hasStepper;
 } UmfOverlayRow;
+
+typedef struct {
+    char     text[UMF_OVERLAY_TOAST_TEXT];
+    int      kind;         /* 0 = info, 1 = enabled/ok, 2 = disabled/warn */
+    uint64_t expiresAtMs;
+} UmfOverlayToast;
 
 void umf_overlay_model_clear(void);
 bool umf_overlay_model_add(const char* label, int hotkey, int on);
@@ -33,7 +48,14 @@ bool umf_overlay_model_add(const char* label, int hotkey, int on);
  * commit_batch atomically swaps staging into live rows and enables overlay. */
 void umf_overlay_model_begin_batch(void);
 bool umf_overlay_model_stage_row(const char* label, int hotkey, int on);
+bool umf_overlay_model_stage_row_ex(const char* label, int hotkey, int on,
+                                    const char* paramName, double pmin, double pmax, double pstep);
 void umf_overlay_model_commit_batch(void);
+
+/* Bounded 4-slot transient HUD toast queue (ADR-061). */
+void umf_overlay_toast_push(const char* text, int kind, uint32_t ttlMs, uint64_t nowMs);
+int  umf_overlay_toast_snapshot(UmfOverlayToast* out, int maxOut, uint64_t nowMs);
+void umf_overlay_toast_clear(void);
 int  umf_overlay_model_count(void);
 bool umf_overlay_model_get(int index, UmfOverlayRow* out);
 

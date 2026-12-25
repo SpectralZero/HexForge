@@ -428,7 +428,15 @@ static void handle_request(const char* line) {    char id[64];
         char ons[16];
         int on = 0;
         if (json_get_string(line, "on", ons, sizeof(ons))) on = atoi(ons);
-        bool added = umf_overlay_model_stage_row(label, hotkey, on);
+        char pname[UMF_OVERLAY_PARAM_NAME] = {0}, pmins[32] = {0}, pmaxs[32] = {0}, psteps[32] = {0};
+        json_get_string(line, "paramName", pname, sizeof(pname));
+        double pmin = 0.1, pmax = 100.0, pstep = 0.5;
+        if (json_get_string(line, "paramMin", pmins, sizeof(pmins)))   pmin  = strtod(pmins, NULL);
+        if (json_get_string(line, "paramMax", pmaxs, sizeof(pmaxs)))   pmax  = strtod(pmaxs, NULL);
+        if (json_get_string(line, "paramStep", psteps, sizeof(psteps))) pstep = strtod(psteps, NULL);
+        bool added = pname[0]
+            ? umf_overlay_model_stage_row_ex(label, hotkey, on, pname, pmin, pmax, pstep)
+            : umf_overlay_model_stage_row(label, hotkey, on);
         send_result(id, added ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"row cap\"}");
 
     } else if (strcmp(method, "overlayArm") == 0) {
@@ -460,6 +468,16 @@ static void handle_request(const char* line) {    char id[64];
         bool next = !umf_overlay_is_hidden();
         umf_overlay_set_hidden(next);
         send_result(id, next ? "{\"hidden\":true}" : "{\"hidden\":false}");
+
+    } else if (strcmp(method, "overlayToast") == 0) {
+        char text[UMF_OVERLAY_TOAST_TEXT] = {0}, ks[16] = {0};
+        if (!json_get_string(line, "text", text, sizeof(text)) || !text[0]) {
+            send_error(id, -32602, "missing 'text'");
+        } else {
+            int kind = json_get_string(line, "kind", ks, sizeof(ks)) ? atoi(ks) : 0;
+            umf_overlay_toast_push(text, kind, 1800, GetTickCount64());
+            send_result(id, "{\"ok\":true}");
+        }
 
     } else if (strcmp(method, "setParam") == 0) {
         char pname[32] = {0}, pval[64] = {0};

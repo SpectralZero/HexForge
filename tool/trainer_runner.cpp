@@ -425,7 +425,15 @@ static void runner_overlay_push(Runner& r) {
     for (const auto& c : r.doc.cheats) {
         std::string params = "{\"label\":\"" + runner_json_escape(c.label) + "\",\"hotkey\":\"" +
                              std::to_string(c.hotkey) + "\",\"on\":\"" +
-                             ((c.freeze || c.rtApplied || c.rtLuaOn) ? "1" : "0") + "\"}";
+                             ((c.freeze || c.rtApplied || c.rtLuaOn) ? "1" : "0") + "\"";
+        if (c.uiControl == 2 && c.paramName[0]) {
+            char pbuf[160];
+            snprintf(pbuf, sizeof(pbuf),
+                     ",\"paramName\":\"%s\",\"paramMin\":\"%.4g\",\"paramMax\":\"%.4g\",\"paramStep\":\"%.4g\"",
+                     c.paramName, (double)c.paramMin, (double)c.paramMax, (double)c.paramStep);
+            params += pbuf;
+        }
+        params += "}";
         r.rt.call("overlayRow", params, err);
     }
     r.rt.call("overlayEnd", "null", err);
@@ -692,8 +700,24 @@ static void on_hotkey(WPARAM id) {
     int idx = (int)id - HK_BASE;
     if (!g_run || idx < 0 || idx >= (int)g_run->doc.cheats.size()) return;
     hx::Cheat& c = g_run->doc.cheats[idx];
-    if (c.mode == 1 && hx::is_value_cheat(c)) fire_set_once(*g_run, idx);
-    else c.freeze = !c.freeze;                      // Toggle freeze
+    if (c.mode == 1 && hx::is_value_cheat(c)) {
+        fire_set_once(*g_run, idx);
+        if (g_run->rt.connected()) {
+            std::string terr;
+            g_run->rt.call("overlayToast",
+                           "{\"text\":\"" + runner_json_escape(std::string(c.label) + ": APPLIED") + "\",\"kind\":\"1\"}",
+                           terr);
+        }
+    } else {
+        c.freeze = !c.freeze;                      // Toggle freeze
+        if (g_run->rt.connected()) {
+            std::string terr;
+            g_run->rt.call("overlayToast",
+                           "{\"text\":\"" + runner_json_escape(std::string(c.label) + (c.freeze ? ": ON" : ": OFF")) +
+                           "\",\"kind\":\"" + (c.freeze ? "1" : "2") + "\"}",
+                           terr);
+        }
+    }
 }
 
 static void sync_hotkeys(Runner& r) {

@@ -75,5 +75,29 @@ void test_overlay_model(const std::function<void(bool, const std::string&)>& che
     check(umf_overlay_model_count() == 2 && umf_overlay_model_enabled(),
           "overlay model(F5): commit_batch atomically swaps staged rows into live model");
 
+    // ADR-061: HUD toast ring (push, 4-slot cap, expiry) and live stepper row metadata.
+    umf_overlay_toast_clear();
+    umf_overlay_toast_push("T1", 1, 1000, 100);
+    umf_overlay_toast_push("T2", 2, 1000, 100);
+    umf_overlay_toast_push("T3", 0, 2000, 100);
+    umf_overlay_toast_push("T4", 1, 2000, 100);
+    umf_overlay_toast_push("T5", 1, 2000, 100); // drops T1
+    UmfOverlayToast ts[UMF_OVERLAY_MAX_TOASTS]{};
+    int tc1 = umf_overlay_toast_snapshot(ts, UMF_OVERLAY_MAX_TOASTS, 500);
+    check(tc1 == 4 && std::string(ts[0].text) == "T2" && std::string(ts[3].text) == "T5",
+          "overlay model(ADR-061): toast ring caps at 4 and drops oldest");
+    int tc2 = umf_overlay_toast_snapshot(ts, UMF_OVERLAY_MAX_TOASTS, 1500);
+    check(tc2 == 3 && std::string(ts[0].text) == "T3",
+          "overlay model(ADR-061): expired toasts pruned cleanly");
+    umf_overlay_toast_clear();
+
+    umf_overlay_model_begin_batch();
+    umf_overlay_model_stage_row_ex("Damage Mult", 0x70, 1, "dmg_mult", 0.5, 10.0, 0.5);
+    umf_overlay_model_commit_batch();
+    UmfOverlayRow sr{};
+    check(umf_overlay_model_get(0, &sr) && sr.hasStepper == 1 &&
+          std::string(sr.paramName) == "dmg_mult" && sr.paramStep == 0.5,
+          "overlay model(ADR-061): stepper metadata round-trips through batch commit");
+
     umf_overlay_model_clear();
 }

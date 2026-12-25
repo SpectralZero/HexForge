@@ -21,6 +21,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "umf_overlay_model.h"
+#include <cstdio>
 /* Declared (not included) to avoid pulling the dxgi1_*.h chain. */
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -211,12 +212,33 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
         prevInsDown = insDown;
     }
 
-    const bool userHidden = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
-    if (g_active && g_ready && g_context && !userHidden) {
+    const bool panelHidden = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
+    UmfOverlayToast hudToasts[UMF_OVERLAY_MAX_TOASTS];
+    const int hudToastCount = umf_overlay_toast_snapshot(hudToasts, UMF_OVERLAY_MAX_TOASTS, GetTickCount64());
+
+    /* Render when the main panel is visible OR when transient HUD toasts are active
+     * (toasts are strictly non-interactive so Insert-hidden mode stays zero-interference). */
+    if (g_active && g_ready && g_context && (!panelHidden || hudToastCount > 0)) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        if (g_frame_cb) g_frame_cb();
+        if (!panelHidden && g_frame_cb) g_frame_cb();
+        if (hudToastCount > 0) {
+            const ImGuiIO& io = ImGui::GetIO();
+            ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 24.0f, 24.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+            ImGui::SetNextWindowBgAlpha(0.84f);
+            ImGui::Begin("##hf_hud_toasts", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+            for (int ti = 0; ti < hudToastCount; ++ti) {
+                ImVec4 col = hudToasts[ti].kind == 1 ? ImVec4(0.24f, 0.88f, 0.54f, 1.0f)
+                           : hudToasts[ti].kind == 2 ? ImVec4(1.0f, 0.72f, 0.32f, 1.0f)
+                                                     : ImVec4(0.75f, 0.72f, 1.0f, 1.0f);
+                ImGui::TextColored(col, "%s", hudToasts[ti].text);
+            }
+            ImGui::End();
+        }
         ImGui::Render();
         ImDrawData* draw = ImGui::GetDrawData();
         /* Diagnose the invisible-overlay case: log, once, whether a frame with
@@ -403,7 +425,35 @@ static void draw_overlay_model() {
             if (!umf_overlay_model_get(i, &row)) continue;
             bool on = row.on != 0;
             ImGui::PushID(i);
-            if (ImGui::Checkbox(row.label, &on)) umf_overlay_model_toggle(i);
+            if (ImGui::Checkbox(row.label, &on)) {
+                int st = umf_overlay_model_toggle(i);
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s: %s", row.label, st ? "ON" : "OFF");
+                umf_overlay_toast_push(msg, st ? 1 : 2, 1800, GetTickCount64());
+            }
+            if (row.hasStepper && row.paramName[0]) {
+                double cur = umf_param_get(row.paramName, row.paramMin, nullptr);
+                ImGui::SameLine(0, 8);
+                if (ImGui::SmallButton("<")) {
+                    cur -= row.paramStep;
+                    if (cur < row.paramMin) cur = row.paramMin;
+                    umf_param_set(row.paramName, cur);
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "%s: %.3g", row.label, cur);
+                    umf_overlay_toast_push(msg, 0, 1500, GetTickCount64());
+                }
+                ImGui::SameLine(0, 4);
+                ImGui::Text("%.3g", cur);
+                ImGui::SameLine(0, 4);
+                if (ImGui::SmallButton(">")) {
+                    cur += row.paramStep;
+                    if (cur > row.paramMax) cur = row.paramMax;
+                    umf_param_set(row.paramName, cur);
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "%s: %.3g", row.label, cur);
+                    umf_overlay_toast_push(msg, 0, 1500, GetTickCount64());
+                }
+            }
             ImGui::PopID();
         }
     }
