@@ -205,6 +205,13 @@ jobs:
       - name: Scan benchmark / equivalence
         run: .\build\RelWithDebInfo\hexforge_scan_bench.exe
 
+      # Deterministic runtime core (hooks, trampoline pool, Lua, IPC, scanner,
+      # encoder, tracer, manifest, mod loader) — blocking.
+      - name: Runtime core suite (hooks, Lua, IPC, encoder, tracer)
+        env:
+          UMF_TEST_ONLY: core
+        run: .\build\RelWithDebInfo\umf_test.exe
+
       # Native debugger checks depend on Windows thread and debugger scheduling.
       - name: Native debugger suite (advisory)
         continue-on-error: true
@@ -214,9 +221,10 @@ jobs:
         shell: pwsh
         run: *run_data_suite
 
-      # Advisory: the runtime suite includes debugger/hardware-breakpoint and
-      # timing checks that depend on the runner environment. We run it for signal
-      # but do not fail the build on a known environment-dependent flake.
-      - name: Runtime suite (advisory)
+      # Advisory: hardware-breakpoint, race-timing, and headless DX11/GDI overlay
+      # checks depend on the runner VM environment.
+      - name: Runtime environment suite (hwbp, races, overlay — advisory)
         continue-on-error: true
+        env:
+          UMF_TEST_ONLY: env
         run: .\build\RelWithDebInfo\umf_test.exe

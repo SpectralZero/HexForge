@@ -8,10 +8,31 @@ int g_checks_run = 0;
 int g_checks_failed = 0;
 static int g_suite_matched = 0;
 
-/* Suite selection: set UMF_TEST_ONLY=<name> to run one suite (debugging). */
+/* Suite selection: set UMF_TEST_ONLY=<name> to run one suite, "core" for all
+ * deterministic non-timing/non-GPU suites (blocking in CI), or "env" for the
+ * hardware-breakpoint / race / overlay suites (advisory on headless VMs). */
+static int is_env_suite(const char* name) {
+    return _stricmp(name, "hwbp") == 0 ||
+           _stricmp(name, "hook_races") == 0 ||
+           _stricmp(name, "overlay_dx11") == 0 ||
+           _stricmp(name, "gdi_overlay") == 0;
+}
+
 static int want(const char* name) {
     const char* only = getenv("UMF_TEST_ONLY");
-    if (!only || _stricmp(only, name) == 0) {
+    if (!only) {
+        g_suite_matched = 1;
+        return 1;
+    }
+    if (_stricmp(only, "core") == 0) {
+        g_suite_matched = 1;
+        return !is_env_suite(name);
+    }
+    if (_stricmp(only, "env") == 0) {
+        g_suite_matched = 1;
+        return is_env_suite(name);
+    }
+    if (_stricmp(only, name) == 0) {
         g_suite_matched = 1;
         return 1;
     }
