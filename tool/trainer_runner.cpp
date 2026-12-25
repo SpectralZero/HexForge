@@ -22,6 +22,7 @@
 #include "embedded_runtime.hpp"
 #include "ipc.hpp"
 
+#include "update_check.hpp"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
@@ -671,7 +672,14 @@ static void apply_freeze(Runner& r, hx::Cheat& c) {
     hx::apply_value_cheat(r.target, c, true);
 }
 
+static constexpr int HK_TRAINER_FRONT = 0x7101;
+static bool g_trainerPinnedTopmost = false;
+
 static void on_hotkey(WPARAM id) {
+    if ((int)id == HK_TRAINER_FRONT) {
+        hx::toggle_window_priority_front(g_hwnd, g_trainerPinnedTopmost);
+        return;
+    }
     int idx = (int)id - HK_BASE;
     if (!g_run || idx < 0 || idx >= (int)g_run->doc.cheats.size()) return;
     hx::Cheat& c = g_run->doc.cheats[idx];
@@ -682,6 +690,7 @@ static void on_hotkey(WPARAM id) {
 static void sync_hotkeys(Runner& r) {
     if (!g_hwnd) return;
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
+    UnregisterHotKey(g_hwnd, HK_TRAINER_FRONT);
     for (size_t i = 0; i < r.doc.cheats.size() && i < 64; ++i)
         if (r.doc.cheats[i].hotkey)
             RegisterHotKey(g_hwnd, HK_BASE + (int)i, hx::hk_mods_of(r.doc.cheats[i].hotkey),
@@ -1326,6 +1335,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                                               run.doc.image.size(), &g_gameW, &g_gameH);
 
     sync_hotkeys(run);
+    RegisterHotKey(g_hwnd, HK_TRAINER_FRONT, MOD_CONTROL | MOD_NOREPEAT, VK_INSERT);
 
     bool running = true;
     while (running) {
@@ -1363,6 +1373,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
+    UnregisterHotKey(g_hwnd, HK_TRAINER_FRONT);
     if (g_logoSRV) { g_logoSRV->Release(); g_logoSRV = nullptr; }
     if (g_gameSRV) { g_gameSRV->Release(); g_gameSRV = nullptr; }
     ImGui_ImplDX11_Shutdown();

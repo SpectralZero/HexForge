@@ -39,6 +39,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 
+#include "update_check.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_win32.h"
@@ -399,6 +400,9 @@ static bool prepare_app_close() noexcept {
     }
 }
 
+static constexpr int HK_STUDIO_FRONT = 0x7102;
+static bool g_studioPinnedTopmost = false;
+
 static void sync_hotkeys(App& app) {
     if (!g_hwnd) return;
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
@@ -422,6 +426,10 @@ static void sync_hotkeys(App& app) {
 }
 
 static void on_hotkey(WPARAM id) {
+    if ((int)id == HK_STUDIO_FRONT) {
+        hx::toggle_window_priority_front(g_hwnd, g_studioPinnedTopmost);
+        return;
+    }
     // Auto-Track step hotkeys are a separate id range from cheat hotkeys.
     if ((int)id >= HK_AUTOTRACK_BASE && (int)id < HK_AUTOTRACK_BASE + kAutoTrackSteps) {
         if (g_app) autotrack_step(*g_app, (int)id - HK_AUTOTRACK_BASE);
@@ -1923,6 +1931,15 @@ static void drawUI(App& app) {
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
+    // Pure Insert while Studio is focused toggles the injected DX11 overlay completely.
+    if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Insert, false) &&
+        !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift && !ImGui::GetIO().KeyAlt &&
+        app.rt.connected()) {
+        std::string oerr;
+        std::string ores = app.rt.call("overlayToggle", "null", oerr);
+        const bool hidden = ores.find("\"hidden\":true") != std::string::npos;
+        app.toast(hidden ? "overlay hidden (Insert)" : "overlay visible (Insert)");
+    }
     // header
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.49f, 0.36f, 1.0f, 1.0f));
     ImGui::SetWindowFontScale(1.4f);
@@ -3926,6 +3943,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
     }
     app.addlog("Hexforge ready. Rights: " + std::string(hx::is_elevated() ? "elevated" : "standard"));
+    RegisterHotKey(g_hwnd, HK_STUDIO_FRONT, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_INSERT);
 
     bool running = true;
     while (running) {
@@ -4001,6 +4019,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     app.aaCancel = true;
     if (app.aaThread.joinable()) app.aaThread.join();
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
+    UnregisterHotKey(g_hwnd, HK_STUDIO_FRONT);
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();

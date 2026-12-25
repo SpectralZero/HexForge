@@ -291,6 +291,7 @@ endif()
 
 add_executable(hexforge_tool WIN32
     tool/app.cpp
+    tool/update_check.cpp
     tool/app_patch.cpp
     tool/app_ipc.cpp
     tool/app_utils.cpp
@@ -338,6 +339,7 @@ add_executable(hexforge_tool WIN32
     tool/embedded_runtime.cpp
     src/overlay/umf_overlay_model.c
     tests/test_trainer.cpp
+    tool/update_check.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
@@ -363,7 +365,7 @@ target_link_libraries(hexforge_tool PRIVATE
     imgui::imgui
     Zydis::Zydis
     d3d11 dxgi d3dcompiler
-    user32 gdi32 advapi32 dbghelp imagehlp comdlg32
+    user32 gdi32 advapi32 dbghelp imagehlp comdlg32 winhttp shell32
 )
 if(MSVC)
     target_link_options(hexforge_tool PRIVATE
@@ -395,6 +397,7 @@ set_source_files_properties("${HF_TRAINER_RES_RC}" PROPERTIES
 
 add_executable(hexforge_trainer WIN32
     tool/trainer_runner.cpp
+    tool/update_check.cpp
     tool/backend.cpp
     tool/debug_controller.cpp
     tool/trainer.cpp
@@ -426,7 +429,7 @@ target_link_libraries(hexforge_trainer PRIVATE
     ${HF_RUNTIME_IMGUI}
     d3d11 dxgi d3dcompiler
     user32 gdi32 advapi32
-    windowscodecs ole32 shell32
+    windowscodecs ole32 shell32 winhttp
     ${HF_RUNTIME_ZYDIS}
 )
 if(MSVC AND HF_STATIC_DEPS_AVAILABLE)
@@ -447,6 +450,7 @@ add_dependencies(hexforge_tool hexforge_trainer hexforge_patch_fixture)
 # The product's elevated GUI/selftest remains a separate integration gate.
 add_executable(hexforge_data_test
     tests/test_trainer.cpp
+    tool/update_check.cpp
     tests/test_backend.cpp
     tests/test_debug_controller.cpp
     tests/test_debugger_native.cpp
@@ -501,7 +505,7 @@ add_executable(hexforge_data_test
 )
 target_compile_definitions(hexforge_data_test PRIVATE HX_DATA_TEST_MAIN HX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(hexforge_data_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32 dbghelp imagehlp)
+target_link_libraries(hexforge_data_test PRIVATE Zydis::Zydis user32 advapi32 dbghelp imagehlp winhttp shell32)
 add_dependencies(hexforge_data_test hexforge_patch_fixture)
 
 # B4: measured scan baseline plus the AVX2-vs-scalar equivalence proof.

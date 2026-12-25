@@ -75,9 +75,17 @@ static bool create_rtv() {
 }
 
 /* ── Atomic in-flight drain gate for safe teardown (ADR-052) ── */
-static volatile LONG g_overlay_inflight  = 0;
-static volatile LONG g_overlay_quiescing = 0;
-static HWND          g_probe_hwnd        = nullptr;
+static volatile LONG g_overlay_inflight    = 0;
+static volatile LONG g_overlay_quiescing   = 0;
+static volatile LONG g_overlay_user_hidden = 0; /* Insert key hides overlay completely */
+static HWND          g_probe_hwnd          = nullptr;
+
+extern "C" void umf_overlay_set_hidden(bool hidden) {
+    InterlockedExchange(&g_overlay_user_hidden, hidden ? 1L : 0L);
+}
+extern "C" bool umf_overlay_is_hidden(void) {
+    return InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
+}
 
 /* ── WndProc subclass ── */
 static LRESULT CALLBACK hk_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -87,10 +95,22 @@ static LRESULT CALLBACK hk_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InterlockedDecrement(&g_overlay_inflight);
         return orig ? CallWindowProcW(orig, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
     }
-    if (g_active && g_ready)
+    /* Pure Insert (no Ctrl/Shift/Alt) toggles total overlay visibility in-game
+     * without interfering with Ctrl+Insert (Trainer) or Ctrl+Shift+Insert (Studio). */
+    if (msg == WM_KEYDOWN && wp == VK_INSERT && ((lp & (1LL << 30)) == 0) &&
+        !(GetKeyState(VK_CONTROL) & 0x8000) &&
+        !(GetKeyState(VK_SHIFT)   & 0x8000) &&
+        !(GetKeyState(VK_MENU)    & 0x8000)) {
+        LONG prev = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0);
+        LONG next = prev ? 0L : 1L;
+        InterlockedExchange(&g_overlay_user_hidden, next);
+        UMF_INFO("Overlay: %s via Insert key", next ? "hidden" : "visible");
+    }
+    const bool userHidden = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
+    if (g_active && g_ready && !userHidden)
         ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp);
 
-    if (g_active && g_block_input && g_ready) {
+    if (g_active && g_block_input && g_ready && !userHidden) {
         ImGuiIO& io = ImGui::GetIO();
         switch (msg) {
             case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN:
@@ -182,7 +202,8 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
      * a script's tick does not depend on the overlay toggle. */
     umf_lua_frame_tick();
 
-    if (g_active && g_ready && g_context) {
+    const bool userHidden = InterlockedCompareExchange(&g_overlay_user_hidden, 0, 0) != 0;
+    if (g_active && g_ready && g_context && !userHidden) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();

@@ -392,6 +392,11 @@ static void handle_request(const char* line) {    char id[64];
         umf_overlay_model_clear();
         send_result(id, "{\"enabled\":false}");
 
+    } else if (strcmp(method, "overlayToggle") == 0) {
+        bool next = !umf_overlay_is_hidden();
+        umf_overlay_set_hidden(next);
+        send_result(id, next ? "{\"hidden\":true}" : "{\"hidden\":false}");
+
     } else if (strcmp(method, "overlayPoll") == 0) {
         int idx = umf_overlay_model_poll_toggled();
         int on = 0;

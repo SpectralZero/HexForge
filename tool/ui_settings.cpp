@@ -4,6 +4,7 @@
 #include "app_runtime.hpp"
 #include "brand.hpp"
 #include "embedded_runtime.hpp"
+#include "update_check.hpp"
 #include "ui_tabs.hpp"
 #include "imgui.h"
 
@@ -11,8 +12,11 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 
 void draw_settings_tab(App& app) {
     ImGui::TextColored(accent_color(0), "Settings");
@@ -219,8 +223,53 @@ void draw_settings_tab(App& app) {
     ImGui::TextColored(hx::is_elevated() ? ImVec4(0.24f, 0.86f, 0.52f, 1) : ImVec4(1, 0.71f, 0.33f, 1),
                        hx::is_elevated() ? "Running elevated (full access)" : "Not elevated - some targets need admin");
 
-    ui_section_header("About");
+    ui_section_header("About & Updates");
     ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s v%s", hx::kBrandName, hx::kVersion);
+    {
+        static std::mutex updMu;
+        static hx::UpdateCheckResult updRes;
+        static std::atomic<bool> updBusy{false};
+        const bool checking = updBusy.load();
+        if (checking) ImGui::BeginDisabled();
+        if (ImGui::Button(checking ? "Checking..." : "Check for Update")) {
+            updBusy = true;
+            {
+                std::lock_guard<std::mutex> lk(updMu);
+                updRes = {};
+                updRes.state = hx::UpdateState::Checking;
+                updRes.message = "Checking GitHub Releases...";
+            }
+            std::thread([]() {
+                auto r = hx::check_for_update_https(
+                    "https://api.github.com/repos/SpectralZero/HexForge/releases/latest",
+                    hx::kVersion);
+                {
+                    std::lock_guard<std::mutex> lk(updMu);
+                    updRes = std::move(r);
+                }
+                updBusy = false;
+            }).detach();
+        }
+        if (checking) ImGui::EndDisabled();
+        hx::UpdateCheckResult snap;
+        {
+            std::lock_guard<std::mutex> lk(updMu);
+            snap = updRes;
+        }
+        if (snap.state != hx::UpdateState::Idle) {
+            ImGui::SameLine();
+            ImVec4 col = ImVec4(0.65f, 0.70f, 0.78f, 1.0f);
+            if (snap.state == hx::UpdateState::UpToDate)        col = ImVec4(0.24f, 0.86f, 0.52f, 1.0f);
+            if (snap.state == hx::UpdateState::UpdateAvailable) col = ImVec4(1.0f, 0.78f, 0.25f, 1.0f);
+            if (snap.state == hx::UpdateState::Error)           col = ImVec4(1.0f, 0.45f, 0.35f, 1.0f);
+            ImGui::TextColored(col, "%s", snap.message.c_str());
+            if (snap.state == hx::UpdateState::UpdateAvailable && !snap.releaseUrl.empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Open Release Page")) hx::open_https_url(snap.releaseUrl);
+            }
+        }
+    }
+    ImGui::TextDisabled("Global hotkeys: Insert = hide/show in-game overlay | Ctrl+Shift+Insert = bring Studio to front | Ctrl+Insert = bring Trainer to front.");
     ImGui::TextDisabled("For any Windows process you own or are authorized to analyze.");
     ImGui::TextDisabled("Native memory scanner, Zydis auto-assembler + trampoline hooks, hardware Find Writes,");
     ImGui::TextDisabled("snapshots/semantic diff, cheat health/versioning, entity clustering, call tracer,");

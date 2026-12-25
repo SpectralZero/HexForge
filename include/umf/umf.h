@@ -1113,6 +1113,8 @@ UMF_API int  umf_overlay_dx11_inflight_count(void);
 UMF_API void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn);
 UMF_API void umf_overlay_block_input(bool block);   /* 1 = ImGui captures input */
 UMF_API bool umf_overlay_is_active(void);
+UMF_API void umf_overlay_set_hidden(bool hidden); /* Insert key: hide overlay completely */
+UMF_API bool umf_overlay_is_hidden(void);
 UMF_API void umf_overlay_apply_modern_theme(void);
 
 /* Minimal draw helpers so callers never touch ImGui directly (ImGui's context
