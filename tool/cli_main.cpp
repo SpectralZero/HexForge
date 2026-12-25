@@ -1,15 +1,25 @@
-// cli_main.cpp — Headless HexForge CLI & opt-in read-only MCP server (ADR-057).
-// Strictly read-only: exposes static PE inspection and C3 Zydis-semantic AOB
-// analysis over CLI or stdio JSON-RPC 2.0 MCP. Zero target writes.
+// cli_main.cpp — Headless read-only HexForge CLI (ADR-057; --mcp removed in v2.6.0).
+// Strictly read-only: static PE inspection, Zydis disassembly, string/IAT
+// extraction, C3 semantic AOB building/migration, and mmap HXSNAP01 diffing.
+// Zero target writes; zero AI/MCP endpoints.
+//
+// Exit codes:
+//   0 = success
+//   1 = runtime / IO / parse / refusal error
+//   2 = invalid usage or unknown command
 #include "brand.hpp"
 #include "pe_target.hpp"
 #include "aob_migrator.hpp"
+#include "snapshot.hpp"
 
+#include <Zydis/Zydis.h>
 #include <windows.h>
+
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <string>
 #include <vector>
 
@@ -40,9 +50,25 @@ std::string json_escape(const std::string& s) {
         else if (c == '\n') o += "\\n";
         else if (c == '\r') o += "\\r";
         else if (c == '\t') o += "\\t";
-        else if (c >= 0x20) o.push_back((char)c);
+        else if (c >= 0x20 && c < 0x7F) o.push_back((char)c);
     }
     return o;
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool parse_hex_u64(const char* s, uint64_t& out) {
+    if (!s || !*s) return false;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    if (!*s) return false;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s, &end, 16);
+    if (!end || *end != '\0') return false;
+    out = (uint64_t)v;
+    return true;
 }
 
 bool parse_hex_bytes(const std::string& text, std::vector<uint8_t>& out) {
@@ -67,166 +93,294 @@ bool parse_hex_bytes(const std::string& text, std::vector<uint8_t>& out) {
     return !out.empty();
 }
 
-std::string do_pe_info_json(const std::string& pathUtf8) {
+int cmd_pe_info(const std::string& pathUtf8) {
     hx::PeImageInfo pe;
     std::string err;
     if (!hx::load_pe_image(widen_utf8(pathUtf8), pe, &err)) {
-        return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
     }
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "{\"ok\":true,\"name\":\"%s\",\"is64\":%s,\"imageBase\":\"0x%llX\","
-                  "\"sizeOfImage\":%u,\"entryPoint\":\"0x%llX\",\"sections\":%zu,"
-                  "\"signed\":%s,\"dotnet\":%s}",
-                  json_escape(narrow_utf8(pe.name)).c_str(),
-                  pe.is64 ? "true" : "false",
-                  (unsigned long long)pe.imageBase,
-                  (unsigned)pe.sizeOfImage,
-                  (unsigned long long)(pe.imageBase + pe.entryPointRva),
-                  pe.sections.size(),
-                  pe.hasAuthenticode ? "true" : "false",
-                  pe.isClr ? "true" : "false");
-    return std::string(buf);
+    std::printf("{\"ok\":true,\"name\":\"%s\",\"is64\":%s,\"imageBase\":\"0x%llX\","
+                "\"sizeOfImage\":%u,\"entryPoint\":\"0x%llX\",\"sections\":%zu,"
+                "\"signed\":%s,\"dotnet\":%s}\n",
+                json_escape(narrow_utf8(pe.name)).c_str(),
+                pe.is64 ? "true" : "false",
+                (unsigned long long)pe.imageBase,
+                (unsigned)pe.sizeOfImage,
+                (unsigned long long)(pe.imageBase + pe.entryPointRva),
+                pe.sections.size(),
+                pe.hasAuthenticode ? "true" : "false",
+                pe.isClr ? "true" : "false");
+    return 0;
 }
 
-std::string do_build_semantic_aob_json(const std::string& hexText, bool is32) {
-    std::vector<uint8_t> bytes;
-    if (!parse_hex_bytes(hexText, bytes))
-        return "{\"ok\":false,\"error\":\"invalid hex bytes (need 4..64 concrete hex bytes)\"}";
-    std::vector<uint8_t> pat, mask;
-    std::string patText, err;
-    if (!hx::build_semantic_aob(bytes, is32, pat, mask, patText, &err))
-        return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
-    return "{\"ok\":true,\"semanticPattern\":\"" + json_escape(patText) + "\"}";
-}
-
-std::string do_migrate_aob_json(const std::string& pathUtf8, const std::string& hexText) {
-    std::vector<uint8_t> bytes;
-    if (!parse_hex_bytes(hexText, bytes))
-        return "{\"ok\":false,\"error\":\"invalid hex bytes (need 4..64 concrete hex bytes)\"}";
+int cmd_disasm(const std::string& pathUtf8, uint64_t rva, int count) {
+    if (count < 1) count = 1;
+    if (count > 256) count = 256;
     hx::PeImageInfo pe;
     std::string err;
-    if (!hx::load_pe_image(widen_utf8(pathUtf8), pe, &err))
-        return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
-    if (pe.virtualImage.empty() || pe.virtualImage.size() > 128u * 1024u * 1024u)
-        return "{\"ok\":false,\"error\":\"PE image exceeds 128 MiB CLI migration cap\"}";
+    if (!hx::load_pe_image(widen_utf8(pathUtf8), pe, &err)) {
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
+    }
+    if (rva >= pe.virtualImage.size()) {
+        std::printf("{\"ok\":false,\"error\":\"RVA 0x%llX out of image bounds (0x%zX)\"}\n",
+                    (unsigned long long)rva, pe.virtualImage.size());
+        return 1;
+    }
+
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec,
+                     pe.is64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
+                     pe.is64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    ZydisFormatter fmt;
+    ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    std::printf("{\"ok\":true,\"is64\":%s,\"items\":[", pe.is64 ? "true" : "false");
+    size_t off = (size_t)rva;
+    int emitted = 0;
+    while (emitted < count && off < pe.virtualImage.size()) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        const size_t avail = pe.virtualImage.size() - off;
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, pe.virtualImage.data() + off, avail, &ins, ops))) {
+            break;
+        }
+        char text[128] = {};
+        ZydisFormatterFormatInstruction(&fmt, &ins, ops, ins.operand_count_visible,
+                                        text, sizeof(text), pe.imageBase + off, nullptr);
+        std::string hexBytes;
+        for (uint8_t b = 0; b < ins.length; ++b) {
+            char hb[4];
+            std::snprintf(hb, sizeof(hb), "%s%02X", b ? " " : "", pe.virtualImage[off + b]);
+            hexBytes += hb;
+        }
+        std::printf("%s{\"addr\":\"0x%llX\",\"rva\":\"0x%zX\",\"bytes\":\"%s\",\"text\":\"%s\"}",
+                    emitted ? "," : "",
+                    (unsigned long long)(pe.imageBase + off), off,
+                    hexBytes.c_str(), json_escape(text).c_str());
+        off += ins.length;
+        ++emitted;
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+int cmd_strings(const std::string& pathUtf8, const std::string& filter) {
+    hx::PeImageInfo pe;
+    std::string err;
+    if (!hx::load_pe_image(widen_utf8(pathUtf8), pe, &err)) {
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
+    }
+    const std::string fLow = to_lower_ascii(filter);
+    constexpr size_t kCap = 500;
+    struct StrItem { uint32_t rva; uint64_t va; std::string text; };
+    std::vector<StrItem> out;
+    out.reserve(128);
+    size_t totalMatched = 0;
+
+    for (const auto& sec : pe.sections) {
+        if (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        if (sec.virtualAddress >= pe.virtualImage.size()) continue;
+        const size_t start = sec.virtualAddress;
+        const size_t end = std::min(pe.virtualImage.size(), start + (size_t)sec.virtualSize);
+        size_t i = start;
+        while (i < end) {
+            size_t runStart = i;
+            while (i < end && pe.virtualImage[i] >= 0x20 && pe.virtualImage[i] <= 0x7E) ++i;
+            size_t len = i - runStart;
+            if (len >= 4) {
+                std::string s(reinterpret_cast<const char*>(pe.virtualImage.data() + runStart),
+                              std::min<size_t>(len, 160));
+                if (fLow.empty() || to_lower_ascii(s).find(fLow) != std::string::npos) {
+                    ++totalMatched;
+                    if (out.size() < kCap) {
+                        out.push_back({(uint32_t)runStart, pe.imageBase + runStart, std::move(s)});
+                    }
+                }
+            }
+            ++i;
+        }
+    }
+
+    std::printf("{\"ok\":true,\"total\":%zu,\"shown\":%zu,\"items\":[", totalMatched, out.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        std::printf("%s{\"rva\":\"0x%X\",\"va\":\"0x%llX\",\"text\":\"%s\"}",
+                    i ? "," : "", out[i].rva, (unsigned long long)out[i].va,
+                    json_escape(out[i].text).c_str());
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+int cmd_imports(const std::string& pathUtf8, const std::string& filter) {
+    hx::PeImageInfo pe;
+    std::string err;
+    if (!hx::load_pe_image(widen_utf8(pathUtf8), pe, &err)) {
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
+    }
+    const auto& img = pe.virtualImage;
+    if (img.size() < sizeof(IMAGE_DOS_HEADER)) {
+        std::printf("{\"ok\":false,\"error\":\"image too small\"}\n");
+        return 1;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img.data());
+    if ((size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS32) > img.size()) {
+        std::printf("{\"ok\":false,\"error\":\"invalid NT header offset\"}\n");
+        return 1;
+    }
+    uint32_t impRva = 0, impSize = 0;
+    if (pe.is64) {
+        if ((size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > img.size()) {
+            std::printf("{\"ok\":false,\"error\":\"truncated PE64 header\"}\n");
+            return 1;
+        }
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+            impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            impSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+        }
+    } else {
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(img.data() + dos->e_lfanew);
+        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+            impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            impSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+        }
+    }
+
+    auto read_cstr = [&](uint32_t rva) -> std::string {
+        if (rva == 0 || rva >= img.size()) return {};
+        size_t end = rva;
+        while (end < img.size() && img[end] != 0 && (end - rva) < 256) ++end;
+        return std::string(reinterpret_cast<const char*>(img.data() + rva), end - rva);
+    };
+
+    const std::string fLow = to_lower_ascii(filter);
+    constexpr size_t kCap = 500;
+    struct ImpItem { std::string dll; std::string name; uint32_t iatRva; };
+    std::vector<ImpItem> out;
+    size_t totalMatched = 0;
+
+    if (impRva && impSize && impRva < img.size()) {
+        size_t descOff = impRva;
+        for (int d = 0; d < 2048 && descOff + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= img.size(); ++d) {
+            IMAGE_IMPORT_DESCRIPTOR desc{};
+            std::memcpy(&desc, img.data() + descOff, sizeof(desc));
+            descOff += sizeof(desc);
+            if (!desc.Name && !desc.FirstThunk && !desc.OriginalFirstThunk) break;
+            std::string dll = read_cstr(desc.Name);
+            uint32_t ilt = desc.OriginalFirstThunk ? desc.OriginalFirstThunk : desc.FirstThunk;
+            uint32_t iat = desc.FirstThunk;
+            const size_t stride = pe.is64 ? 8 : 4;
+            for (size_t idx = 0; idx < 4096; ++idx) {
+                uint32_t entryOff = ilt + (uint32_t)(idx * stride);
+                if (entryOff + stride > img.size()) break;
+                uint64_t val = 0;
+                std::memcpy(&val, img.data() + entryOff, stride);
+                if (val == 0) break;
+                std::string fn;
+                const uint64_t ordFlag = pe.is64 ? IMAGE_ORDINAL_FLAG64 : IMAGE_ORDINAL_FLAG32;
+                if (val & ordFlag) {
+                    char ob[32];
+                    std::snprintf(ob, sizeof(ob), "#%llu", (unsigned long long)(val & 0xFFFF));
+                    fn = ob;
+                } else {
+                    uint32_t nameRva = (uint32_t)(val & 0xFFFFFFFFu) + 2;
+                    fn = read_cstr(nameRva);
+                }
+                if (fLow.empty() ||
+                    to_lower_ascii(dll).find(fLow) != std::string::npos ||
+                    to_lower_ascii(fn).find(fLow) != std::string::npos) {
+                    ++totalMatched;
+                    if (out.size() < kCap) {
+                        out.push_back({dll, fn, iat + (uint32_t)(idx * stride)});
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("{\"ok\":true,\"total\":%zu,\"shown\":%zu,\"items\":[", totalMatched, out.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        std::printf("%s{\"dll\":\"%s\",\"name\":\"%s\",\"iatRva\":\"0x%X\"}",
+                    i ? "," : "",
+                    json_escape(out[i].dll).c_str(),
+                    json_escape(out[i].name).c_str(),
+                    out[i].iatRva);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+int cmd_build_aob(const std::string& hexText, bool is32) {
+    std::vector<uint8_t> bytes;
+    if (!parse_hex_bytes(hexText, bytes)) {
+        std::printf("{\"ok\":false,\"error\":\"invalid hex bytes (need 4..64 concrete hex bytes)\"}\n");
+        return 1;
+    }
+    std::vector<uint8_t> pat, mask;
+    std::string patText, err;
+    if (!hx::build_semantic_aob(bytes, is32, pat, mask, patText, &err)) {
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
+    }
+    std::printf("{\"ok\":true,\"semanticPattern\":\"%s\"}\n", json_escape(patText).c_str());
+    return 0;
+}
+
+int cmd_migrate_aob(const std::string& pathUtf8, const std::string& hexText) {
+    std::vector<uint8_t> bytes;
+    if (!parse_hex_bytes(hexText, bytes)) {
+        std::printf("{\"ok\":false,\"error\":\"invalid hex bytes (need 4..64 concrete hex bytes)\"}\n");
+        return 1;
+    }
+    hx::PeImageInfo pe;
+    std::string err;
+    if (!hx::load_pe_image(widen_utf8(pathUtf8), pe, &err)) {
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
+    }
+    if (pe.virtualImage.empty() || pe.virtualImage.size() > 128u * 1024u * 1024u) {
+        std::printf("{\"ok\":false,\"error\":\"PE image exceeds 128 MiB CLI migration cap\"}\n");
+        return 1;
+    }
     auto res = hx::migrate_aob_in_buffer(bytes, pe.virtualImage.data(), pe.virtualImage.size(), !pe.is64);
     const char* st = res.status == hx::MigrateStatus::UniqueMatch ? "unique"
                    : res.status == hx::MigrateStatus::Ambiguous   ? "ambiguous"
                    : res.status == hx::MigrateStatus::NoMatch     ? "no_match" : "invalid";
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "{\"ok\":%s,\"status\":\"%s\",\"matchCount\":%zu,\"matchOffset\":\"0x%llX\","
-                  "\"semanticPattern\":\"%s\",\"reason\":\"%s\"}",
-                  res.status == hx::MigrateStatus::UniqueMatch ? "true" : "false",
-                  st, res.matchCount, (unsigned long long)res.matchOffset,
-                  json_escape(res.semanticPattern).c_str(),
-                  json_escape(res.reason).c_str());
-    return std::string(buf);
+    const bool ok = (res.status == hx::MigrateStatus::UniqueMatch);
+    std::printf("{\"ok\":%s,\"status\":\"%s\",\"matchCount\":%zu,\"matchOffset\":\"0x%llX\","
+                "\"semanticPattern\":\"%s\",\"reason\":\"%s\"}\n",
+                ok ? "true" : "false", st, res.matchCount,
+                (unsigned long long)res.matchOffset,
+                json_escape(res.semanticPattern).c_str(),
+                json_escape(res.reason).c_str());
+    return ok ? 0 : 1;
 }
 
-bool json_str_field(const std::string& json, const char* key, std::string& out) {
-    std::string needle = std::string("\"") + key + "\"";
-    size_t p = json.find(needle);
-    if (p == std::string::npos) return false;
-    p = json.find(':', p + needle.size());
-    if (p == std::string::npos) return false;
-    p = json.find('"', p + 1);
-    if (p == std::string::npos) return false;
-    ++p;
-    std::string v;
-    while (p < json.size() && json[p] != '"' && v.size() < 4096) {
-        if (json[p] == '\\' && p + 1 < json.size()) {
-            ++p;
-            v.push_back(json[p]);
-        } else {
-            v.push_back(json[p]);
-        }
-        ++p;
+int cmd_snapshot_diff(const std::string& olderUtf8, const std::string& newerUtf8, size_t limit) {
+    if (limit < 1) limit = 1;
+    if (limit > 500) limit = 500;
+    std::vector<hx::SnapshotChange> changes;
+    std::string err;
+    if (!hx::diff_snapshot_files(widen_utf8(olderUtf8), widen_utf8(newerUtf8), changes, &err)) {
+        std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(err).c_str());
+        return 1;
     }
-    if (p < json.size() && json[p] == '"') { out = std::move(v); return true; }
-    return false;
-}
-
-std::string json_id_raw(const std::string& json) {
-    size_t p = json.find("\"id\"");
-    if (p == std::string::npos) return "null";
-    p = json.find(':', p + 4);
-    if (p == std::string::npos) return "null";
-    ++p;
-    while (p < json.size() && (json[p] == ' ' || json[p] == '\t')) ++p;
-    if (p >= json.size()) return "null";
-    if (json[p] == '"') {
-        size_t e = json.find('"', p + 1);
-        return e == std::string::npos ? "null" : json.substr(p, e - p + 1);
+    const size_t shown = std::min(changes.size(), limit);
+    std::printf("{\"ok\":true,\"totalChanges\":%zu,\"shown\":%zu,\"items\":[",
+                changes.size(), shown);
+    for (size_t i = 0; i < shown; ++i) {
+        const auto& c = changes[i];
+        std::printf("%s{\"addr\":\"0x%llX\",\"length\":%u,\"group\":\"%s\",\"kind\":\"%s\"}",
+                    i ? "," : "", (unsigned long long)c.addr,
+                    (unsigned)c.length,
+                    hx::snapshot_group_name(c.group),
+                    hx::snapshot_value_kind_name(c.kind));
     }
-    size_t e = p;
-    while (e < json.size() && (std::isdigit((unsigned char)json[e]) || json[e] == '-')) ++e;
-    return e > p ? json.substr(p, e - p) : "null";
-}
-
-int run_mcp_stdio() {
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.size() > 65536) {
-            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request exceeds 64 KiB cap\"}}\n" << std::flush;
-            continue;
-        }
-        if (line.empty()) continue;
-        std::string method;
-        if (!json_str_field(line, "method", method)) continue;
-        std::string id = json_id_raw(line);
-
-        if (method == "initialize") {
-            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                      << ",\"result\":{\"protocolVersion\":\"2024-11-05\","
-                         "\"capabilities\":{\"tools\":{}},"
-                         "\"serverInfo\":{\"name\":\"hexforge-mcp\",\"version\":\"" << hx::kVersion << "\"}}}\n"
-                      << std::flush;
-        } else if (method == "notifications/initialized") {
-            // Notification: no response.
-        } else if (method == "tools/list") {
-            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                      << ",\"result\":{\"tools\":["
-                         "{\"name\":\"pe_info\",\"description\":\"Read-only static PE32/PE32+ metadata inspection\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
-                         "{\"name\":\"build_semantic_aob\",\"description\":\"Decode x64 instruction bytes with Zydis and wildcard volatile displacements/branches\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bytes\":{\"type\":\"string\"}},\"required\":[\"bytes\"]}},"
-                         "{\"name\":\"migrate_aob\",\"description\":\"C3 Zydis-semantic AOB migration against a PE binary (unique match only, read-only)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"bytes\":{\"type\":\"string\"}},\"required\":[\"path\",\"bytes\"]}}"
-                         "]}}\n"
-                      << std::flush;
-        } else if (method == "tools/call") {
-            std::string toolName;
-            if (!json_str_field(line, "name", toolName)) {
-                std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                          << ",\"error\":{\"code\":-32602,\"message\":\"missing tool name\"}}\n" << std::flush;
-                continue;
-            }
-            std::string payload;
-            if (toolName == "pe_info") {
-                std::string path;
-                if (!json_str_field(line, "path", path)) payload = "{\"ok\":false,\"error\":\"missing path\"}";
-                else payload = do_pe_info_json(path);
-            } else if (toolName == "build_semantic_aob") {
-                std::string bytes;
-                if (!json_str_field(line, "bytes", bytes)) payload = "{\"ok\":false,\"error\":\"missing bytes\"}";
-                else payload = do_build_semantic_aob_json(bytes, false);
-            } else if (toolName == "migrate_aob") {
-                std::string path, bytes;
-                if (!json_str_field(line, "path", path) || !json_str_field(line, "bytes", bytes))
-                    payload = "{\"ok\":false,\"error\":\"missing path or bytes\"}";
-                else payload = do_migrate_aob_json(path, bytes);
-            } else {
-                std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                          << ",\"error\":{\"code\":-32601,\"message\":\"unknown read-only tool\"}}\n" << std::flush;
-                continue;
-            }
-            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                      << ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\""
-                      << json_escape(payload) << "\"}]}}\n" << std::flush;
-        } else {
-            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                      << ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n" << std::flush;
-        }
-    }
+    std::printf("]}\n");
     return 0;
 }
 
@@ -234,13 +388,16 @@ int run_mcp_stdio() {
 
 int main(int argc, char** argv) {
     if (argc < 2 || std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) {
-        std::printf("HexForge CLI v%s (read-only analysis & MCP server, ADR-057)\n"
+        std::printf("HexForge CLI v%s (pure read-only scriptable analysis, ADR-057)\n"
                     "Usage:\n"
                     "  hexforge_cli --version\n"
-                    "  hexforge_cli pe-info <path>\n"
+                    "  hexforge_cli pe-info <pe-path>\n"
+                    "  hexforge_cli disasm <pe-path> <rva-hex> [count<=256]\n"
+                    "  hexforge_cli strings <pe-path> [filter]\n"
+                    "  hexforge_cli imports <pe-path> [filter]\n"
                     "  hexforge_cli build-aob <hex-bytes>\n"
                     "  hexforge_cli migrate-aob <pe-path> <hex-bytes>\n"
-                    "  hexforge_cli --mcp   (stdio JSON-RPC 2.0 read-only MCP server)\n",
+                    "  hexforge_cli snapshot-diff <older.hxsnap> <newer.hxsnap> [limit<=500]\n",
                     hx::kVersion);
         return 0;
     }
@@ -248,20 +405,33 @@ int main(int argc, char** argv) {
         std::printf("HexForge CLI v%s\n", hx::kVersion);
         return 0;
     }
-    if (std::strcmp(argv[1], "--mcp") == 0) {
-        return run_mcp_stdio();
-    }
     if (std::strcmp(argv[1], "pe-info") == 0 && argc >= 3) {
-        std::puts(do_pe_info_json(argv[2]).c_str());
-        return 0;
+        return cmd_pe_info(argv[2]);
+    }
+    if (std::strcmp(argv[1], "disasm") == 0 && argc >= 4) {
+        uint64_t rva = 0;
+        if (!parse_hex_u64(argv[3], rva)) {
+            std::fprintf(stderr, "hexforge_cli: invalid hex RVA '%s'\n", argv[3]);
+            return 2;
+        }
+        int count = (argc >= 5) ? std::atoi(argv[4]) : 16;
+        return cmd_disasm(argv[2], rva, count);
+    }
+    if (std::strcmp(argv[1], "strings") == 0 && argc >= 3) {
+        return cmd_strings(argv[2], argc >= 4 ? argv[3] : "");
+    }
+    if (std::strcmp(argv[1], "imports") == 0 && argc >= 3) {
+        return cmd_imports(argv[2], argc >= 4 ? argv[3] : "");
     }
     if (std::strcmp(argv[1], "build-aob") == 0 && argc >= 3) {
-        std::puts(do_build_semantic_aob_json(argv[2], false).c_str());
-        return 0;
+        return cmd_build_aob(argv[2], false);
     }
     if (std::strcmp(argv[1], "migrate-aob") == 0 && argc >= 4) {
-        std::puts(do_migrate_aob_json(argv[2], argv[3]).c_str());
-        return 0;
+        return cmd_migrate_aob(argv[2], argv[3]);
+    }
+    if (std::strcmp(argv[1], "snapshot-diff") == 0 && argc >= 4) {
+        size_t limit = (argc >= 5) ? (size_t)std::strtoul(argv[4], nullptr, 10) : 100;
+        return cmd_snapshot_diff(argv[2], argv[3], limit);
     }
     std::fprintf(stderr, "hexforge_cli: unknown command or missing arguments (use --help)\n");
     return 2;

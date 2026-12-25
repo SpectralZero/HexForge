@@ -651,14 +651,22 @@ target_include_directories(hexforge_veh_watch_native_test PRIVATE include)
 target_link_libraries(hexforge_veh_watch_native_test PRIVATE Zydis::Zydis user32 advapi32)
 add_dependencies(hexforge_veh_watch_native_test umf_runtime hexforge_patch_fixture)
 
-# ── Headless CLI & opt-in read-only MCP server (ADR-057) ──
+# ── Headless read-only CLI (ADR-057; --mcp removed in v2.6.0) ──
 add_executable(hexforge_cli
     tool/cli_main.cpp
     tool/pe_target.cpp
     tool/aob_migrator.cpp
+    tool/snapshot.cpp
+    tool/backend.cpp
+    tool/debug_controller.cpp
+    tool/autoasm.cpp
+    tool/code_effects.cpp
+    tool/patch_admission.cpp
+    tool/ipc.cpp
+    src/mem/umf_asm.c
 )
 target_include_directories(hexforge_cli PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(hexforge_cli PRIVATE Zydis::Zydis imagehlp)
+target_link_libraries(hexforge_cli PRIVATE Zydis::Zydis imagehlp user32 advapi32)
 
 # ── Install ──
 install(TARGETS umf_runtime umf_launcher RUNTIME DESTINATION bin)
