@@ -141,6 +141,7 @@ add_library(umf_runtime SHARED
 
     # Overlay (C++ / Dear ImGui DX11)
     src/overlay/umf_overlay_dx11.cpp
+    src/overlay/umf_overlay_dx12.cpp
 
     # Overlay (GDI layered-window fallback)
     src/overlay/umf_overlay_gdi.c
@@ -223,6 +224,7 @@ add_executable(umf_test
     tests/test_lua_hook.c
     tests/test_xfg.c
     tests/test_overlay_dx11.cpp
+    tests/test_overlay_dx12.cpp
     tests/test_aob.c
     tests/test_mem.c
     tests/test_ipc.c

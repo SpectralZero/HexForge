@@ -21,6 +21,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "umf_overlay_model.h"
+#include "umf_overlay_dx12.hpp"
 #include <cstdio>
 /* Declared (not included) to avoid pulling the dxgi1_*.h chain. */
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
@@ -138,6 +139,13 @@ static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync,
     static LONG presentCount = 0;
     if (InterlockedIncrement(&presentCount) == 1)
         UMF_INFO("Overlay: first Present reached the hook");
+    if (umf_overlay_dx12_is_dx12_swapchain(sc)) {
+        umf_lua_frame_tick();
+        umf_overlay_dx12_on_present(sc);
+        HRESULT hr = g_orig_present(sc, sync, flags);
+        InterlockedDecrement(&g_overlay_inflight);
+        return hr;
+    }
     if (!g_ready && !g_in_frame) {
         g_in_frame = true;   /* guard against re-entrancy during init */
         g_swapchain = sc;
@@ -272,6 +280,13 @@ static HRESULT STDMETHODCALLTYPE hk_resize(IDXGISwapChain* sc, UINT count,
         InterlockedDecrement(&g_overlay_inflight);
         return hr;
     }
+    if (umf_overlay_dx12_is_dx12_swapchain(sc)) {
+        umf_overlay_dx12_on_resize_pre(sc);
+        HRESULT hr = g_orig_resize(sc, count, w, h, fmt, flags);
+        umf_overlay_dx12_on_resize_post(sc);
+        InterlockedDecrement(&g_overlay_inflight);
+        return hr;
+    }
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
     HRESULT hr = g_orig_resize(sc, count, w, h, fmt, flags);
     if (g_ready) {
@@ -341,6 +356,7 @@ void umf_overlay_dx11_shutdown(void) {
         g_hwnd = nullptr;
         UMF_INFO("DX11 overlay removed");
     }
+    umf_overlay_dx12_shutdown();
     if (g_probe_hwnd) {
         DestroyWindow(g_probe_hwnd);
         g_probe_hwnd = nullptr;
@@ -391,7 +407,8 @@ bool umf_overlay_dx11_quiesce(uint32_t timeout_ms) {
         UMF_WARN("DX11 overlay quiesce timed out with %d call(s) still in flight",
                  umf_overlay_dx11_inflight_count());
     }
-    return drained;
+    bool dx12_drained = umf_overlay_dx12_quiesce(timeout_ms);
+    return drained && dx12_drained;
 }
 
 void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn) { g_frame_cb = fn; }

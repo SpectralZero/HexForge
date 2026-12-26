@@ -15,6 +15,7 @@ static int is_env_suite(const char* name) {
     return _stricmp(name, "hwbp") == 0 ||
            _stricmp(name, "hook_races") == 0 ||
            _stricmp(name, "overlay_dx11") == 0 ||
+           _stricmp(name, "overlay_dx12") == 0 ||
            _stricmp(name, "gdi_overlay") == 0;
 }
 
@@ -63,6 +64,7 @@ int main(void) {
     if (want("lua_hook"))        { printf("\n[lua_hook]\n");        run_lua_hook_tests(); }
     if (want("xfg"))             { printf("\n[xfg]\n");             run_xfg_tests(); }
     if (want("overlay_dx11"))    { printf("\n[overlay_dx11]\n");    run_overlay_dx11_tests(); }
+    if (want("overlay_dx12"))    { printf("\n[overlay_dx12]\n");    run_overlay_dx12_tests(); }
     if (want("aob"))             { printf("\n[aob]\n");             run_aob_tests(); }
     if (want("mem"))             { printf("\n[mem]\n");             run_mem_tests(); }
     if (want("ipc"))             { printf("\n[ipc]\n");             run_ipc_tests(); }

@@ -1110,6 +1110,18 @@ UMF_API bool umf_overlay_dx11_auto_init(void);
 UMF_API void umf_overlay_dx11_shutdown(void);
 UMF_API bool umf_overlay_dx11_quiesce(uint32_t timeout_ms);
 UMF_API int  umf_overlay_dx11_inflight_count(void);
+/* DirectX 12 overlay backend (ADR-064; zero static d3d12.dll import). */
+UMF_API bool umf_overlay_dx12_is_dx12_swapchain(void* swapchain);
+UMF_API bool umf_overlay_dx12_register_queue(void* swapchain, void* command_queue);
+UMF_API bool umf_overlay_dx12_init(void* swapchain, void* command_queue, void* hwnd);
+UMF_API void umf_overlay_dx12_on_present(void* swapchain);
+UMF_API void umf_overlay_dx12_on_resize_pre(void* swapchain);
+UMF_API void umf_overlay_dx12_on_resize_post(void* swapchain);
+UMF_API bool umf_overlay_dx12_quiesce(uint32_t timeout_ms);
+UMF_API void umf_overlay_dx12_shutdown(void);
+UMF_API int  umf_overlay_dx12_inflight_count(void);
+UMF_API int  umf_overlay_dx12_rendered_frames(void* swapchain);
+UMF_API bool umf_overlay_dx12_is_queue_verified(void* swapchain);
 UMF_API void umf_overlay_set_frame_callback(UmfOverlayFrameFn fn);
 UMF_API void umf_overlay_block_input(bool block);   /* 1 = ImGui captures input */
 UMF_API bool umf_overlay_is_active(void);
