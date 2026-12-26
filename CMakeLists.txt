@@ -291,6 +291,8 @@ endif()
 
 add_executable(hexforge_tool WIN32
     tool/app.cpp
+    tool/app_selftest.cpp
+    tool/ptrmap_io.cpp
     tool/update_check.cpp
     tool/aob_migrator.cpp
     tool/region_timeline.cpp

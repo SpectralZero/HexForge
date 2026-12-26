@@ -218,6 +218,8 @@ HexForge/
     app_patch.cpp
     app_patch.hpp
     app_runtime.hpp
+    app_selftest.cpp
+    app_selftest.hpp
     app_state.hpp
     app_utils.cpp
     app_utils.hpp
@@ -272,6 +274,8 @@ HexForge/
     pointer_index.hpp
     project.cpp
     project.hpp
+    ptrmap_io.cpp
+    ptrmap_io.hpp
     re_workflows.cpp
     re_workflows.hpp
     recipe.cpp
