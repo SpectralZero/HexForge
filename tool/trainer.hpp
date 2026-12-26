@@ -419,7 +419,7 @@ inline bool apply_patch_cheat(Target& t, Cheat& c, bool enable, std::string* err
             if (c.script.empty()) return fail("this cheat has no script");
             AsmResult res;
             ActiveScript act;
-            if (!asm_enable(t, c.script, c.label, act, res, false, busy)) {
+            if (!asm_enable(t, c.script, c.label, act, res, false, busy, nullptr, nullptr, c.advanced)) {
                 if (!act.restore.empty() || !act.allocs.empty()) {
                     c.rtScript = std::move(act);
                     c.rtRecoveryPending = true;

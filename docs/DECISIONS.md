@@ -19,6 +19,8 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-065](#adr-065) | Two-tier `.CT` AOB-NOP auto-import and read-only AOB/symbol blueprint extractor | Accepted |
+| [ADR-064](#adr-064) | DirectX 12 in-game overlay backend with zero `d3d12.dll` static import and per-swapchain table | Accepted |
 | [ADR-063](#adr-063) | Watch 10 Hz sparklines and 1-click Promote to Trainer Option | Accepted |
 | [ADR-062](#adr-062) | One-click Split Player vs Enemy offset finder and team hook codegen | Accepted |
 | [ADR-061](#adr-061) | In-game transient HUD toasts and live `< val >` overlay steppers | Accepted |
@@ -84,6 +86,19 @@ rediscovering the constraints.
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
 
 ---
+
+<a id="adr-065"></a>
+## ADR-065 — Two-tier `.CT` AOB-NOP auto-import and read-only AOB/symbol blueprint extractor
+- **Date:** 2026-12-27 · **Status:** Accepted (extends ADR-043)
+- **Decision:** Extend `tool/ct_import.hpp`, `tool/ct_import.cpp`, and `tool/ui_trainer.cpp` with a bounded, fail-closed 2-tier extractor for external `.CT` tables (capped at 256 KiB per script, 512 AOB-NOPs, 512 deduplicated blueprints, 1024 symbol fields):
+  1. **Tier 1 (Pure AOB-NOP Auto-Import):** Strips `//` and `/* */` comments safely, allows harmless directives (`registersymbol`, `label`, `assert`, `define`, `fullaccess`), refuses `{$lua}`, `alloc`/`globalalloc`, branches, non-NOP bytes, and `sym+offset:` patches; imports pure offset-0 `nop`/`db 90` scripts as native HexForge `Kind 1 (AOB NOP)` Trainer rows **always sanitized OFF**.
+  2. **Tier 2A (Deduplicated AOB Blueprints):** Normalizes wildcards (`?`, `??`, `*`, `**`, `x`, `xx` -> `??`) and extracts unique `aobscanmodule` / `aobscan` / `aobscanregion` sites with 1-click **Scan**, unique-match **Disasm**, and **+Lua Hook (OFF)** generating verified `umf.aob("<pattern>", "<module>")` + `umf.hook` + `umf.unhook`.
+  3. **Tier 2B (Dynamic Symbol Struct Fields):** Extracts script-registered symbol fields (`player_ptr`, `[player_ptr]+C`, `<Offsets>`) grouped by symbol name with 1-click **Load into Struct** for the Struct Dissector.
+
+<a id="adr-064"></a>
+## ADR-064 — DirectX 12 in-game overlay backend with zero `d3d12.dll` static import and per-swapchain table
+- **Date:** 2026-12-26 · **Status:** Accepted
+- **Decision:** Add a self-contained Dear ImGui `ImDrawData*` -> DirectX 12 renderer (`src/overlay/umf_overlay_dx12.hpp`, `src/overlay/umf_overlay_dx12.cpp`) routed seamlessly from the shared DXGI `Present` / `ResizeBuffers` vtable hooks (`src/overlay/umf_overlay_dx11.cpp`). Never statically link `d3d12.lib` — resolve `D3D12SerializeRootSignature` dynamically from `GetModuleHandleW(L"d3d12.dll")` so DX11-only targets never load `d3d12.dll` and Agility SDK (`D3D12Core.dll`) targets use their own live `ID3D12Device`. Maintain a bounded per-swapchain table (up to 8 `IDXGISwapChain3*` slots) with per-backbuffer `FrameCtx` upload VB/IB rings (grown only after bounded 500 ms fence wait, preventing `OBJECT_DELETED_WHILE_STILL_IN_USE`), explicit `PRESENT -> RENDER_TARGET -> PRESENT` barriers, dynamic backbuffer `DXGI_FORMAT` matching (HDR/10-bit/sRGB), verified queue binding (exact registration or live-device `ExecuteCommandLists` vtable capture preferring the most recently submitted `DIRECT` queue on the swapchain's exact device; fail-closed on unverified queues), and full Stage A/B quiesce + vtable page-protection restoration. Verified headlessly on WARP in `tests/test_overlay_dx12.cpp`.
 
 <a id="adr-063"></a>
 ## ADR-063 — Watch 10 Hz sparklines and 1-click Promote to Trainer Option

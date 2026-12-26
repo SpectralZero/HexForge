@@ -193,6 +193,8 @@ HexForge/
       umf_mod_loader.c
     overlay/
       umf_overlay_dx11.cpp
+      umf_overlay_dx12.cpp
+      umf_overlay_dx12.hpp
       umf_overlay_gdi.c
       umf_overlay_model.c
       umf_overlay_model.h
@@ -384,6 +386,7 @@ HexForge/
     test_mod_loader.c
     test_mod_packager.cpp
     test_overlay_dx11.cpp
+    test_overlay_dx12.cpp
     test_overlay_model.cpp
     test_patch_admission.cpp
     test_patch_admission.hpp
@@ -439,6 +442,7 @@ HexForge/
       v2.4.1.md
       v2.5.0.md
       v2.6.0.md
+      v2.7.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md
@@ -479,7 +483,7 @@ flowchart LR
   n5 -->|5| n0
   n6 --> n0
   n7 -->|2| n0
-  n8 -->|2| n0
+  n8 -->|4| n0
   n9 --> n0
   n10 --> n0
   n10 --> n1

@@ -869,7 +869,15 @@ void draw_struct_tab(App& app) {
                                   : app.structStatus.c_str());
     ImGui::Separator();
     if (!attached) { ImGui::TextColored(ImVec4(1, 0.71f, 0.33f, 1), "Attach to a target first."); return; }
-    if (!base) { ImGui::TextDisabled("Enter a base address (e.g. a Pointer Scan result or a Hex address)."); return; }
+    if (!base && app.structFields.empty()) {
+        ImGui::TextDisabled("Enter a base address (e.g. a Pointer Scan result or a Hex address).");
+        return;
+    }
+    if (!base && !app.structFields.empty()) {
+        ImGui::TextColored(ImVec4(0.42f, 0.78f, 0.95f, 1.0f),
+                           "%zu template field(s) loaded - paste a live base address above to read live values.",
+                           app.structFields.size());
+    }
     if (app.structFields.empty()) {
         ImGui::TextDisabled("Click Analyze to lay this object out, or '+ field...' to build it by hand.");
         return;

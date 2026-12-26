@@ -101,12 +101,22 @@ struct DevQueueEntry {
     ID3D12CommandQueue* lastDirectQueue = nullptr;
 };
 
-SRWLOCK g_dx12_lock = SRWLOCK_INIT;
+SRWLOCK g_queue_lock = SRWLOCK_INIT;
+CRITICAL_SECTION g_dx12_cs;
+INIT_ONCE g_dx12_cs_once = INIT_ONCE_STATIC_INIT;
 Dx12Slot g_slots[kMaxSwapchains] = {};
 DevQueueEntry g_devQueues[kMaxDevices] = {};
 
+static BOOL CALLBACK init_dx12_cs_cb(PINIT_ONCE, PVOID, PVOID*) {
+    InitializeCriticalSection(&g_dx12_cs);
+    return TRUE;
+}
+static void lock_dx12()   { InitOnceExecuteOnce(&g_dx12_cs_once, init_dx12_cs_cb, nullptr, nullptr); EnterCriticalSection(&g_dx12_cs); }
+static void unlock_dx12() { LeaveCriticalSection(&g_dx12_cs); }
+
 static volatile LONG g_inflight = 0;
 static volatile LONG g_shutting_down = 0;
+static volatile LONG g_need_queue_capture = 0;
 static bool g_exec_hooked = false;
 static UmfVtableLocation g_loc_exec = {};
 static ExecuteCommandListsFn g_orig_exec = nullptr;
@@ -241,12 +251,12 @@ static Dx12Slot* find_slot_locked(IDXGISwapChain3* sc) {
 /* Record the most recently submitted DIRECT queue for a given ID3D12Device. */
 static void record_device_direct_queue(ID3D12Device* dev, ID3D12CommandQueue* q) {
     if (!dev || !q) return;
-    AcquireSRWLockExclusive(&g_dx12_lock);
+    AcquireSRWLockExclusive(&g_queue_lock);
     DevQueueEntry* freeEntry = nullptr;
     for (int i = 0; i < kMaxDevices; ++i) {
         if (g_devQueues[i].device == dev) {
             g_devQueues[i].lastDirectQueue = q;
-            ReleaseSRWLockExclusive(&g_dx12_lock);
+            ReleaseSRWLockExclusive(&g_queue_lock);
             return;
         }
         if (!g_devQueues[i].device && !freeEntry) freeEntry = &g_devQueues[i];
@@ -255,19 +265,25 @@ static void record_device_direct_queue(ID3D12Device* dev, ID3D12CommandQueue* q)
         freeEntry->device = dev;
         freeEntry->lastDirectQueue = q;
     }
-    ReleaseSRWLockExclusive(&g_dx12_lock);
+    ReleaseSRWLockExclusive(&g_queue_lock);
 }
 
-static ID3D12CommandQueue* lookup_device_direct_queue_locked(ID3D12Device* dev) {
+static ID3D12CommandQueue* lookup_device_direct_queue(ID3D12Device* dev) {
+    ID3D12CommandQueue* found = nullptr;
+    AcquireSRWLockShared(&g_queue_lock);
     for (int i = 0; i < kMaxDevices; ++i) {
-        if (g_devQueues[i].device == dev) return g_devQueues[i].lastDirectQueue;
+        if (g_devQueues[i].device == dev) { found = g_devQueues[i].lastDirectQueue; break; }
     }
-    return nullptr;
+    ReleaseSRWLockShared(&g_queue_lock);
+    return found;
 }
 
 static void STDMETHODCALLTYPE hk_execute_command_lists(
     ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists) {
-    if (!t_in_overlay_exec && !InterlockedCompareExchange(&g_shutting_down, 0, 0) && queue) {
+    /* Fast-path: zero locks and zero COM calls once all active swapchains have
+     * bound their queue, so game worker threads never contend with Present. */
+    if (InterlockedCompareExchange(&g_need_queue_capture, 0, 0) > 0 &&
+        !t_in_overlay_exec && !InterlockedCompareExchange(&g_shutting_down, 0, 0) && queue) {
         D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
         if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             ID3D12Device* dev = nullptr;
@@ -305,29 +321,41 @@ static LRESULT CALLBACK hk_dx12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     WNDPROC orig = nullptr;
     bool blockInput = false;
 
-    AcquireSRWLockShared(&g_dx12_lock);
-    Dx12Slot* hit = nullptr;
-    for (int i = 0; i < kMaxSwapchains; ++i) {
-        if (g_slots[i].used && g_slots[i].hwnd == hwnd && g_slots[i].origWndProc) {
-            hit = &g_slots[i];
-            orig = hit->origWndProc;
-            break;
+    /* Never block the game's UI thread if Present is currently mid-frame:
+     * TryEnterCriticalSection avoids cross-thread Present <-> WndProc deadlocks. */
+    InitOnceExecuteOnce(&g_dx12_cs_once, init_dx12_cs_cb, nullptr, nullptr);
+    if (TryEnterCriticalSection(&g_dx12_cs)) {
+        Dx12Slot* hit = nullptr;
+        for (int i = 0; i < kMaxSwapchains; ++i) {
+            if (g_slots[i].used && g_slots[i].hwnd == hwnd && g_slots[i].origWndProc) {
+                hit = &g_slots[i];
+                orig = hit->origWndProc;
+                break;
+            }
+        }
+        if (hit && hit->imguiCtx && !InterlockedCompareExchange(&g_shutting_down, 0, 0)) {
+            ImGuiContext* prev = ImGui::GetCurrentContext();
+            ImGui::SetCurrentContext(hit->imguiCtx);
+            ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+            ImGuiIO& io = ImGui::GetIO();
+            const bool visible = !umf_overlay_is_hidden();
+            const bool isMouse = (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_SETCURSOR;
+            const bool isKey   = (msg >= WM_KEYFIRST && msg <= WM_KEYLAST);
+            if (visible && ((isMouse && io.WantCaptureMouse) || (isKey && io.WantCaptureKeyboard))) {
+                blockInput = true;
+            }
+            ImGui::SetCurrentContext(prev);
+        }
+        LeaveCriticalSection(&g_dx12_cs);
+    } else {
+        /* Fallback read of origWndProc (immutable while hooked) so messages are never dropped. */
+        for (int i = 0; i < kMaxSwapchains; ++i) {
+            if (g_slots[i].used && g_slots[i].hwnd == hwnd && g_slots[i].origWndProc) {
+                orig = g_slots[i].origWndProc;
+                break;
+            }
         }
     }
-    if (hit && hit->imguiCtx && !InterlockedCompareExchange(&g_shutting_down, 0, 0)) {
-        ImGuiContext* prev = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(hit->imguiCtx);
-        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
-        ImGuiIO& io = ImGui::GetIO();
-        const bool visible = !umf_overlay_is_hidden();
-        const bool isMouse = (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_SETCURSOR;
-        const bool isKey   = (msg >= WM_KEYFIRST && msg <= WM_KEYLAST);
-        if (visible && ((isMouse && io.WantCaptureMouse) || (isKey && io.WantCaptureKeyboard))) {
-            blockInput = true;
-        }
-        ImGui::SetCurrentContext(prev);
-    }
-    ReleaseSRWLockShared(&g_dx12_lock);
 
     if (blockInput) return 1;
     return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
@@ -643,6 +671,8 @@ static bool ensure_slot_initialized(Dx12Slot& s) {
         ImGuiContext* prev = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(s.imguiCtx);
         ImGui::GetIO().IniFilename = nullptr;
+        ImGui::GetIO().LogFilename = nullptr;
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         umf_overlay_apply_modern_theme();
         if (s.hwnd && IsWindow(s.hwnd)) {
             ImGui_ImplWin32_Init(s.hwnd);
@@ -925,7 +955,7 @@ bool umf_overlay_dx12_register_queue(void* swapchain, void* command_queue) {
         return false;
     }
 
-    AcquireSRWLockExclusive(&g_dx12_lock);
+    lock_dx12();
     Dx12Slot* slot = find_or_alloc_slot_locked(sc3);
     if (slot) {
         if (slot->device != scDev) {
@@ -941,7 +971,7 @@ bool umf_overlay_dx12_register_queue(void* swapchain, void* command_queue) {
         slot->queueExact = true;
         slot->queueVerified = true;
     }
-    ReleaseSRWLockExclusive(&g_dx12_lock);
+    unlock_dx12();
 
     scDev->Release();
     sc3->Release();
@@ -958,14 +988,14 @@ bool umf_overlay_dx12_init(void* swapchain, void* command_queue, void* hwnd) {
     if (FAILED(baseSc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3)
         return false;
 
-    AcquireSRWLockExclusive(&g_dx12_lock);
+    lock_dx12();
     Dx12Slot* slot = find_slot_locked(sc3);
     bool ok = false;
     if (slot) {
         if (hwnd) slot->hwnd = static_cast<HWND>(hwnd);
         ok = ensure_slot_initialized(*slot);
     }
-    ReleaseSRWLockExclusive(&g_dx12_lock);
+    unlock_dx12();
     sc3->Release();
     return ok;
 }
@@ -982,7 +1012,7 @@ void umf_overlay_dx12_on_present(void* swapchain) {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_dx12_lock);
+    lock_dx12();
     Dx12Slot* slot = find_or_alloc_slot_locked(sc3);
     if (slot && !slot->deviceLost) {
         if (!slot->device) {
@@ -992,12 +1022,18 @@ void umf_overlay_dx12_on_present(void* swapchain) {
             }
         }
         if (slot->device && !slot->queueVerified) {
+            InterlockedExchange(&g_need_queue_capture, 1);
             ensure_exec_hook_on_device_locked(slot->device);
-            ID3D12CommandQueue* obs = lookup_device_direct_queue_locked(slot->device);
+            ID3D12CommandQueue* obs = lookup_device_direct_queue(slot->device);
             if (obs) {
                 slot->queue = obs;
                 slot->queue->AddRef();
                 slot->queueVerified = true;
+                /* Check if any other slot still needs queue capture. */
+                bool anyNeed = false;
+                for (int k = 0; k < kMaxSwapchains; ++k)
+                    if (g_slots[k].used && !g_slots[k].queueVerified) anyNeed = true;
+                if (!anyNeed) InterlockedExchange(&g_need_queue_capture, 0);
             } else {
                 /* Expected on first 1-2 frames of late inject; skip silently. */
                 ++slot->waitFrames;
@@ -1033,7 +1069,7 @@ void umf_overlay_dx12_on_present(void* swapchain) {
             ImGui::SetCurrentContext(prev);
         }
     }
-    ReleaseSRWLockExclusive(&g_dx12_lock);
+    unlock_dx12();
 
     sc3->Release();
     InterlockedDecrement(&g_inflight);
@@ -1046,13 +1082,13 @@ void umf_overlay_dx12_on_resize_pre(void* swapchain) {
     if (FAILED(baseSc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3)
         return;
 
-    AcquireSRWLockExclusive(&g_dx12_lock);
+    lock_dx12();
     Dx12Slot* slot = find_slot_locked(sc3);
     if (slot) {
         flush_slot_queue(*slot);
         release_backbuffers(*slot);
     }
-    ReleaseSRWLockExclusive(&g_dx12_lock);
+    unlock_dx12();
     sc3->Release();
 }
 
@@ -1083,19 +1119,22 @@ bool umf_overlay_dx12_quiesce(uint32_t timeout_ms) {
 
 void umf_overlay_dx12_shutdown(void) {
     InterlockedExchange(&g_shutting_down, 1);
+    InterlockedExchange(&g_need_queue_capture, 0);
     if (g_exec_hooked) {
         umf_unhook_vtable(&g_loc_exec);
         g_exec_hooked = false;
         g_orig_exec = nullptr;
     }
-    AcquireSRWLockExclusive(&g_dx12_lock);
+    lock_dx12();
     for (int i = 0; i < kMaxSwapchains; ++i) {
         if (g_slots[i].used) release_slot_resources(g_slots[i]);
     }
+    unlock_dx12();
+    AcquireSRWLockExclusive(&g_queue_lock);
     for (int i = 0; i < kMaxDevices; ++i) {
         g_devQueues[i] = {};
     }
-    ReleaseSRWLockExclusive(&g_dx12_lock);
+    ReleaseSRWLockExclusive(&g_queue_lock);
 }
 
 int umf_overlay_dx12_rendered_frames(void* swapchain) {
@@ -1105,10 +1144,10 @@ int umf_overlay_dx12_rendered_frames(void* swapchain) {
     if (FAILED(baseSc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3)
         return 0;
     int n = 0;
-    AcquireSRWLockShared(&g_dx12_lock);
+    lock_dx12();
     Dx12Slot* slot = find_slot_locked(sc3);
     if (slot) n = slot->renderedFrames;
-    ReleaseSRWLockShared(&g_dx12_lock);
+    unlock_dx12();
     sc3->Release();
     return n;
 }
@@ -1120,10 +1159,10 @@ bool umf_overlay_dx12_is_queue_verified(void* swapchain) {
     if (FAILED(baseSc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3)
         return false;
     bool v = false;
-    AcquireSRWLockShared(&g_dx12_lock);
+    lock_dx12();
     Dx12Slot* slot = find_slot_locked(sc3);
     if (slot) v = slot->queueVerified;
-    ReleaseSRWLockShared(&g_dx12_lock);
+    unlock_dx12();
     sc3->Release();
     return v;
 }

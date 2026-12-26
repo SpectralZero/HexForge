@@ -134,4 +134,86 @@ void test_ct_import(const std::function<void(bool, const std::string&)>& check) 
         check(dr.ok() && dr.imported == 0 && dr.skippedPointer == 2 && dr.notes.size() == 2,
               "ct(ptr): pointer chains over max depth (16) or with malformed hex are skipped with notes");
     }
+
+    // ADR-065: Tier 1 pure AOB-NOP auto-import + Tier 2A AOB blueprints + Tier 2B symbol fields.
+    {
+        std::string norm;
+        check(hx::ct_normalize_aob("89 41 ? * xx 48 8b 7c", norm) && norm == "89 41 ?? ?? ?? 48 8B 7C",
+              "ct(adr065): wildcard variants (?, *, xx) normalize to uppercase hex + ??");
+        check(!hx::ct_normalize_aob("?? ?? ?? ??", norm),
+              "ct(adr065): all-wildcard AOB pattern is refused");
+
+        const std::string adr065Xml = R"CT(<CheatTable><CheatEntries>
+         <CheatEntry>
+          <Description>"Infinite Ammo"</Description>
+          <AssemblerScript>
+// comment with fake aobscanmodule(fake, game.exe, 11 22 33 44)
+/* block comment aobscan(fake2, 55 66 77 88) */
+[ENABLE]
+aobscanmodule(ammo_dec, game.exe, 89 41 20 48 8b ? 24 40)
+registersymbol(ammo_dec)
+assert(ammo_dec, 89 41 20)
+ammo_dec:
+  db 90 90 90
+[DISABLE]
+ammo_dec:
+  db 89 41 20
+unregistersymbol(ammo_dec)
+          </AssemblerScript>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Complex Cave 1"</Description>
+          <AssemblerScript>
+{$lua}
+[ENABLE]
+aobscanmodule(update_stats, witcher3.exe, c5 fa 11 34 88 83 fb 06 75 17)
+alloc(newmem, 2048, update_stats)
+update_stats:
+  jmp newmem
+[DISABLE]
+dealloc(newmem)
+          </AssemblerScript>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Complex Cave 2 (dup AOB)"</Description>
+          <AssemblerScript>
+[ENABLE]
+aobscanmodule(update_stats2, WITCHER3.EXE, C5 FA 11 34 88 83 FB 06 75 17)
+update_stats2+4:
+  nop
+[DISABLE]
+          </AssemblerScript>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Current Vitality"</Description>
+          <VariableType>Float</VariableType>
+          <Address>player_ptr</Address>
+          <Offsets><Offset>0</Offset></Offsets>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Current Stamina"</Description>
+          <VariableType>Float</VariableType>
+          <Address>[player_ptr]+C</Address>
+         </CheatEntry>
+        </CheatEntries></CheatTable>)CT";
+
+        auto r65 = parse_ct(adr065Xml);
+        check(r65.ok(), "ct(adr065): parses mixed Tier 1 + Tier 2A + Tier 2B table");
+        check(r65.importedAobNop == 1 && r65.aobNops.size() == 1 &&
+                  r65.aobNops[0].description == "Infinite Ammo" &&
+                  r65.aobNops[0].module == "game.exe" &&
+                  r65.aobNops[0].aobPattern == "89 41 20 48 8B ?? 24 40" &&
+                  r65.aobNops[0].nopLength == 3,
+              "ct(adr065): Tier 1 admits pure AOB-NOP with harmless directives and strips comments");
+        check(r65.blueprints.size() == 1 &&
+                  r65.blueprints[0].aobPattern == "C5 FA 11 34 88 83 FB 06 75 17" &&
+                  r65.blueprints[0].usedBy.size() == 2 && r65.blueprints[0].hasLua && r65.blueprints[0].hasAlloc,
+              "ct(adr065): Tier 2A deduplicates complex/offset AOB blueprints across entries");
+        check(r65.symbolFields.size() == 2 &&
+                  r65.symbolFields[0].symbol == "player_ptr" && r65.symbolFields[0].offset == 0 &&
+                  r65.symbolFields[0].type == 4 &&
+                  r65.symbolFields[1].symbol == "player_ptr" && r65.symbolFields[1].offset == 0xC &&
+                  r65.symbolFields[1].derefChain,
+              "ct(adr065): Tier 2B extracts dynamic symbol struct fields (both <Offsets> and [sym]+off)");
+    }
 }

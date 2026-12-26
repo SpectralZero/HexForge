@@ -378,12 +378,16 @@ void draw_autoasm_tab(App& app) {
     if (ImGui::Button("Add to Trainer")) {
         hx::Cheat c;
         std::string_view source, name;
-        if (!ui_buffer_text(app.aaCode, sizeof(app.aaCode), source) ||
-            !ui_buffer_text(app.aaName, sizeof(app.aaName), name) || !fits_ui_text(name, sizeof(c.label))) {
-            app.addlog("script Trainer conversion failed: source/name must be terminated and the label must fit 47 bytes");
+        if (!ui_buffer_text(app.aaCode, sizeof(app.aaCode), source) || source.empty()) {
+            app.addlog("script Trainer conversion failed: editor source is empty or unterminated");
+            app.toast("Add to Trainer failed: script is empty");
         } else {
+            if (!ui_buffer_text(app.aaName, sizeof(app.aaName), name) || name.empty())
+                name = "script";
+            if (name.size() >= sizeof(c.label)) name = name.substr(0, sizeof(c.label) - 1);
             c.kind = 2;
             c.script.assign(source);
+            c.advanced = app.aaExpert; // preserve explicit Expert cave acknowledgement
             copy_ui_text(c.label, name);
             snprintf(c.value, sizeof(c.value), "script");
             c.mode = 0;
@@ -391,8 +395,9 @@ void draw_autoasm_tab(App& app) {
             app.cheats.push_back(std::move(c));
             app.gotoTrainer = true;
             app.hotkeysDirty = true;
-            app.toast("script added to Trainer");
-            app.addlog("auto-asm script added to the trainer table: " + std::string(name));
+            app.toast(app.aaExpert ? "Expert script added to Trainer (OFF)" : "script added to Trainer (OFF)");
+            app.addlog("auto-asm script added to the trainer table: " + std::string(name) +
+                       (app.aaExpert ? " [Expert]" : ""));
         }
     }
     if (ImGui::IsItemHovered())

@@ -343,12 +343,13 @@ static void import_ct_table(App& app) {
         return;
     }
 
-    size_t added = 0, addedPtr = 0, unresolved = 0;
+    size_t added = 0, addedPtr = 0, addedAobNop = 0, unresolved = 0;
     for (const auto& ct : result.cheats) {
         if (ct.isPointer) {
             Cheat c;
             c.kind = 3;
             c.type = ct.type;
+            c.freeze = false;
             c.pointer.module = ct.module;
             c.pointer.module_offset = ct.value;
             c.pointer.offsets = ct.offsets;
@@ -373,28 +374,50 @@ static void import_ct_table(App& app) {
         Cheat c;
         c.kind = 0;
         c.type = ct.type;
+        c.freeze = false;
         c.addr = address;
         snprintf(c.label, sizeof(c.label), "%s", ct.description.substr(0, 47).c_str());
         app.cheats.push_back(std::move(c));
         ++added;
     }
+    // Tier 1 (ADR-065): pure AOB-NOP scripts imported as Kind 1, always sanitized OFF.
+    for (const auto& np : result.aobNops) {
+        Cheat c;
+        c.kind = 1;
+        c.mode = 0;
+        c.freeze = false;
+        snprintf(c.label, sizeof(c.label), "%s", np.description.substr(0, 47).c_str());
+        snprintf(c.aob, sizeof(c.aob), "%s", np.aobPattern.c_str());
+        snprintf(c.value, sizeof(c.value), "%d", np.nopLength);
+        if (!np.module.empty()) snprintf(c.module, sizeof(c.module), "%s", np.module.c_str());
+        app.cheats.push_back(std::move(c));
+        ++added;
+        ++addedAobNop;
+    }
     for (const auto& note : result.notes) app.addlog("CT: " + note);
     app.ctLastImport = result;
     app.hotkeysDirty = true;
     std::string summary = "CT import: " + std::to_string(added) + " added";
-    if (addedPtr) summary += " (" + std::to_string(addedPtr) + " pointer)";
-    if (unresolved) summary += ", " + std::to_string(unresolved) + " awaiting their module";
-    if (result.skippedPointer || result.skippedScript || result.skippedOther)
-        summary += ", " + std::to_string(result.skippedPointer + result.skippedScript + result.skippedOther) +
-                   " skipped (see Log)";
+    if (addedPtr) summary += " (" + std::to_string(addedPtr) + " ptr)";
+    if (addedAobNop) summary += " (" + std::to_string(addedAobNop) + " AOB NOP)";
+    if (!result.blueprints.empty())
+        summary += ", " + std::to_string(result.blueprints.size()) + " AOB blueprint(s)";
+    if (!result.symbolFields.empty())
+        summary += ", " + std::to_string(result.symbolFields.size()) + " symbol field(s)";
+    if (unresolved) summary += ", " + std::to_string(unresolved) + " awaiting module";
     app.addlog(summary);
     app.toast(summary);
-    app.ctSummaryText = std::to_string(added) + " cheat(s) imported";
+    app.ctSummaryText = std::to_string(added) + " cheat(s) imported (OFF)";
     if (addedPtr) app.ctSummaryText += " (" + std::to_string(addedPtr) + " pointer chain(s))";
+    if (addedAobNop) app.ctSummaryText += " (" + std::to_string(addedAobNop) + " pure AOB NOP)";
+    if (!result.blueprints.empty())
+        app.ctSummaryText += "; " + std::to_string(result.blueprints.size()) + " AOB blueprint(s) extracted";
+    if (!result.symbolFields.empty())
+        app.ctSummaryText += "; " + std::to_string(result.symbolFields.size()) + " dynamic symbol field(s) extracted";
     if (unresolved) app.ctSummaryText += "; " + std::to_string(unresolved) + " awaiting module";
-    if (result.skippedPointer) app.ctSummaryText += "; " + std::to_string(result.skippedPointer) + " pointer chain(s) skipped";
-    if (result.skippedScript) app.ctSummaryText += "; " + std::to_string(result.skippedScript) + " AA script(s) skipped";
-    if (result.skippedOther) app.ctSummaryText += "; " + std::to_string(result.skippedOther) + " other entry(ies) skipped";
+    if (result.skippedPointer) app.ctSummaryText += "; " + std::to_string(result.skippedPointer) + " pointer(s) skipped";
+    if (result.skippedScript) app.ctSummaryText += "; " + std::to_string(result.skippedScript) + " complex script(s) skipped";
+    if (result.skippedOther) app.ctSummaryText += "; " + std::to_string(result.skippedOther) + " other skipped";
     app.ctSummaryModalOpen = true;
 }
 
@@ -802,13 +825,214 @@ void draw_trainer_tab(App& app) {
     }
     if (ImGui::BeginPopupModal("CT Import Summary", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextWrapped("%s", app.ctSummaryText.c_str());
-        if (!app.ctLastImport.notes.empty()) {
-            ImGui::Separator();
-            ImGui::TextDisabled("Skipped / notes (%zu):", app.ctLastImport.notes.size());
-            ImGui::BeginChild("##ctnotes", ImVec2(480, 140), true);
-            for (const auto& note : app.ctLastImport.notes)
-                ImGui::BulletText("%s", note.c_str());
-            ImGui::EndChild();
+        ImGui::Separator();
+
+        auto map_ct_type_to_struct = [](int t) -> int {
+            switch (t) {
+                case 0: return 8; // int8
+                case 1: return 6; // int16
+                case 2: return 0; // int32
+                case 3: return 3; // int64
+                case 4: return 2; // float
+                case 5: return 4; // double
+                default: return 0;
+            }
+        };
+
+        if (ImGui::BeginTabBar("##ct_summary_tabs")) {
+            if (!app.ctLastImport.blueprints.empty()) {
+                char tabLbl[64];
+                snprintf(tabLbl, sizeof(tabLbl), "AOB Blueprints (%zu)", app.ctLastImport.blueprints.size());
+                if (ImGui::BeginTabItem(tabLbl)) {
+                    ImGui::TextDisabled("Read-only AOB hook sites extracted from complex scripts (nothing auto-executed):");
+                    if (ImGui::BeginTable("##ct_bp_tbl", 5,
+                                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                          ImGuiTableFlags_SizingFixedFit,
+                                          ImVec2(860, 240))) {
+                        ImGui::TableSetupScrollFreeze(0, 1);
+                        ImGui::TableSetupColumn("Symbol", ImGuiTableColumnFlags_WidthFixed, 130);
+                        ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 110);
+                        ImGui::TableSetupColumn("AOB Pattern", ImGuiTableColumnFlags_WidthFixed, 230);
+                        ImGui::TableSetupColumn("Used By", ImGuiTableColumnFlags_WidthFixed, 145);
+                        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 215);
+                        ImGui::TableHeadersRow();
+
+                        for (size_t bi = 0; bi < app.ctLastImport.blueprints.size(); ++bi) {
+                            const auto& bp = app.ctLastImport.blueprints[bi];
+                            ImGui::TableNextRow();
+                            ImGui::PushID((int)(50000 + bi));
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextUnformatted(bp.symbol.c_str());
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::TextDisabled("%s", bp.module.empty() ? "(any)" : bp.module.c_str());
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::TextUnformatted(bp.aobPattern.c_str());
+                            ImGui::TableSetColumnIndex(3);
+                            std::string used;
+                            for (size_t ui = 0; ui < bp.usedBy.size() && ui < 2; ++ui) {
+                                if (!used.empty()) used += ", ";
+                                used += bp.usedBy[ui];
+                            }
+                            if (bp.usedBy.size() > 2) used += " +" + std::to_string(bp.usedBy.size() - 2);
+                            ImGui::TextDisabled("%s", used.c_str());
+                            if (ImGui::IsItemHovered() && !bp.usedBy.empty()) {
+                                std::string tip;
+                                for (const auto& u : bp.usedBy) tip += u + "\n";
+                                ImGui::SetTooltip("%s", tip.c_str());
+                            }
+                            ImGui::TableSetColumnIndex(4);
+                            if (ImGui::SmallButton("Scan")) {
+                                snprintf(app.aobText, sizeof(app.aobText), "%s", bp.aobPattern.c_str());
+                                app.scanKind = 1;
+                                app.pendingTab = "Scanner";
+                                app.toast("AOB loaded into Scanner");
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Disasm")) {
+                                if (!app.target.attached()) {
+                                    app.toast("attach to a target or Static PE first");
+                                } else {
+                                    std::vector<uint8_t> pat;
+                                    std::vector<bool> mask;
+                                    if (!hx::parse_aob(bp.aobPattern, pat, mask)) {
+                                        app.toast("invalid AOB pattern");
+                                    } else {
+                                        uintptr_t lo = 0, hi = 0;
+                                        if (!bp.module.empty()) {
+                                            for (const auto& m : app.modules) {
+                                                std::string mn = w2u(m.name);
+                                                if (_stricmp(mn.c_str(), bp.module.c_str()) == 0) {
+                                                    lo = m.base; hi = m.base + m.size; break;
+                                                }
+                                            }
+                                        }
+                                        size_t matchCount = 0;
+                                        uintptr_t hit = app.target.pattern_find(pat, mask, lo, hi, 2, true, &matchCount);
+                                        if (matchCount == 1 && hit != 0) {
+                                            snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX",
+                                                     (unsigned long long)hit);
+                                            app.pendingTab = "Disasm";
+                                            app.toast("jumped to unique AOB match in Disasm");
+                                            ImGui::CloseCurrentPopup();
+                                        } else if (matchCount == 0) {
+                                            app.addlog("CT blueprint Disasm: 0 matches for " + bp.symbol + " (" + bp.aobPattern + ")");
+                                            app.toast("AOB not found in target (0 matches)");
+                                        } else {
+                                            app.addlog("CT blueprint Disasm: ambiguous (>1 matches) for " + bp.symbol);
+                                            app.toast("AOB ambiguous (>1 matches) - inspect in Scanner");
+                                        }
+                                    }
+                                }
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("+Lua")) {
+                                Cheat c;
+                                c.kind = 5;
+                                c.mode = 0;
+                                c.freeze = false; // always sanitized OFF
+                                std::string safeSym;
+                                for (char ch : bp.symbol)
+                                    safeSym.push_back((std::isalnum((unsigned char)ch) || ch == '_') ? ch : '_');
+                                if (safeSym.empty()) safeSym = "site";
+                                snprintf(c.label, sizeof(c.label), "[CT] %s", bp.symbol.substr(0, 41).c_str());
+                                std::string varName = "_hx_ct_" + safeSym;
+                                std::string aobCall = bp.module.empty()
+                                    ? ("umf.aob(\"" + bp.aobPattern + "\")")
+                                    : ("umf.aob(\"" + bp.aobPattern + "\", \"" + bp.module + "\")");
+                                c.script = "-- CT Blueprint Hook (ADR-065): " + bp.symbol + "\n"
+                                           "local addr = " + aobCall + "\n"
+                                           "if not addr then umf.log(\"AOB not found: " + bp.symbol + "\") return end\n"
+                                           + varName + " = umf.hook(addr, function(rcx, rdx, r8, r9)\n"
+                                           "  -- Observational hook; capture a struct base with:\n"
+                                           "  -- umf.capture_ptr(\"" + safeSym + "\", rcx)\n"
+                                           "end)\n"
+                                           "umf.log(string.format(\"hooked " + bp.symbol + " @ 0x%X\", addr))\n";
+                                c.scriptOff = "if " + varName + " then umf.unhook(" + varName + "); " + varName + " = nil end\n";
+                                app.cheats.push_back(std::move(c));
+                                app.hotkeysDirty = true;
+                                app.addlog("added CT Lua hook blueprint '" + bp.symbol + "' to Trainer (OFF)");
+                                app.toast("added Lua hook blueprint (OFF)");
+                            }
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("Add a ready-to-edit Lua hook Trainer row using umf.aob() (always added OFF).");
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndTabItem();
+                }
+            }
+
+            if (!app.ctLastImport.symbolFields.empty()) {
+                char tabLbl[64];
+                snprintf(tabLbl, sizeof(tabLbl), "Symbol Structs (%zu)", app.ctLastImport.symbolFields.size());
+                if (ImGui::BeginTabItem(tabLbl)) {
+                    ImGui::TextDisabled("Dynamic script symbols & offsets extracted from table. Click 'Load into Struct', then paste the live base pointer:");
+                    // Group fields by symbol name (preserving first-seen order).
+                    std::vector<std::string> symOrder;
+                    for (const auto& sf : app.ctLastImport.symbolFields) {
+                        if (std::find(symOrder.begin(), symOrder.end(), sf.symbol) == symOrder.end())
+                            symOrder.push_back(sf.symbol);
+                    }
+                    ImGui::BeginChild("##ct_sym_structs", ImVec2(820, 230), true);
+                    for (size_t si = 0; si < symOrder.size(); ++si) {
+                        const std::string& sym = symOrder[si];
+                        std::vector<const hx::CtSymbolField*> grp;
+                        for (const auto& sf : app.ctLastImport.symbolFields)
+                            if (sf.symbol == sym) grp.push_back(&sf);
+                        ImGui::PushID((int)(60000 + si));
+                        ImGui::TextColored(ImVec4(0.49f, 0.36f, 1.0f, 1.0f), "%s", sym.c_str());
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(%zu field(s))", grp.size());
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Load into Struct")) {
+                            app.structFields.clear();
+                            app.structClass = sym;
+                            for (const auto* f : grp) {
+                                if (f->offset < 0 || f->offset > 0x100000) continue;
+                                StructField sf;
+                                sf.offset = (int)f->offset;
+                                sf.type = map_ct_type_to_struct(f->type);
+                                snprintf(sf.name, sizeof(sf.name), "%s", f->description.substr(0, 47).c_str());
+                                app.structFields.push_back(sf);
+                            }
+                            std::sort(app.structFields.begin(), app.structFields.end(),
+                                      [](const StructField& a, const StructField& b) { return a.offset < b.offset; });
+                            app.pendingTab = "Struct";
+                            app.addlog("loaded " + std::to_string(app.structFields.size()) +
+                                       " CT symbol fields for '" + sym + "' into Struct Dissector");
+                            app.toast("loaded '" + sym + "' fields into Struct (paste live base)");
+                            ImGui::CloseCurrentPopup();
+                        }
+                        for (const auto* f : grp) {
+                            ImGui::BulletText("+0x%llX  %-28s  (%s)%s",
+                                              (unsigned long long)f->offset,
+                                              f->description.c_str(),
+                                              hx::scan_type_name(f->type),
+                                              f->derefChain ? "  [ptr deref]" : "");
+                        }
+                        ImGui::Separator();
+                        ImGui::PopID();
+                    }
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+            }
+
+            if (!app.ctLastImport.notes.empty()) {
+                char tabLbl[64];
+                snprintf(tabLbl, sizeof(tabLbl), "Notes / Skipped (%zu)", app.ctLastImport.notes.size());
+                if (ImGui::BeginTabItem(tabLbl)) {
+                    ImGui::BeginChild("##ctnotes", ImVec2(820, 220), true);
+                    for (const auto& note : app.ctLastImport.notes)
+                        ImGui::BulletText("%s", note.c_str());
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+            }
+            ImGui::EndTabBar();
         }
         ImGui::Separator();
         if (ImGui::Button("OK", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
@@ -1453,10 +1677,19 @@ void draw_trainer_tab(App& app) {
                 if (c.kind == 2) {
                     ImGui::TextDisabled("Auto-assembler script cheat (%zu chars).", c.script.size());
                     ImGui::TextDisabled("Re-applied from source each session, so it survives restarts.");
+                    ImGui::Checkbox("Expert cave (allow non-leaf registers/calls)", &c.advanced);
                     if (ImGui::Button("Open in Auto Asm")) {
                         std::string_view name;
-                        if (!ui_buffer_text(c.label, sizeof(c.label), name)) app.addlog("script open failed: unterminated cheat label");
-                        else if (import_aa_editor(app, c.script, name)) app.pendingTab = "Auto Asm";
+                        if (!ui_buffer_text(c.label, sizeof(c.label), name)) {
+                            app.addlog("script open failed: unterminated cheat label");
+                            app.toast("script open failed: invalid label");
+                        } else if (import_aa_editor(app, c.script, name)) {
+                            app.aaExpert = c.advanced;
+                            app.pendingTab = "Auto Asm";
+                            ImGui::CloseCurrentPopup();
+                        } else {
+                            app.toast("could not load script into Auto Asm (see Log)");
+                        }
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Replace from Auto Asm")) {
