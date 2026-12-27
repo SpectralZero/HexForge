@@ -1074,6 +1074,9 @@ void draw_trainer_tab(App& app) {
                 snprintf(tabLbl, sizeof(tabLbl), "AOB Blueprints (%zu)", app.ctLastImport.blueprints.size());
                 if (ImGui::BeginTabItem(tabLbl)) {
                     ImGui::TextDisabled("Read-only AOB hook sites extracted from scripts (nothing auto-executed):");
+                    static char ctBpFilter[96] = "";
+                    ImGui::SetNextItemWidth(220);
+                    ImGui::InputTextWithHint("##ct_bp_filter", "Filter by cheat name or symbol...", ctBpFilter, sizeof(ctBpFilter));
                     ImGui::SameLine();
                     if (app.ctValBusy.load()) {
                         ImGui::SetNextItemWidth(140);
@@ -1090,22 +1093,41 @@ void draw_trainer_tab(App& app) {
                                 ? "Scan executable sections in the background for every AOB blueprint (UNIQUE / AMBIGUOUS / MISSING)."
                                 : "Attach to a target process or Static PE first.");
                     }
+                    auto icontains = [](const std::string& hay, const char* needle) -> bool {
+                        if (!needle || !needle[0]) return true;
+                        std::string h = hay, n = needle;
+                        for (char& ch : h) ch = (char)std::tolower((unsigned char)ch);
+                        for (char& ch : n) ch = (char)std::tolower((unsigned char)ch);
+                        return h.find(n) != std::string::npos;
+                    };
                     if (ImGui::BeginTable("##ct_bp_tbl", 6,
                                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
                                           ImGuiTableFlags_SizingFixedFit,
-                                          ImVec2(980, 260))) {
+                                          ImVec2(1080, 280))) {
                         ImGui::TableSetupScrollFreeze(0, 1);
-                        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 72);
-                        ImGui::TableSetupColumn("Symbol", ImGuiTableColumnFlags_WidthFixed, 130);
-                        ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 95);
-                        ImGui::TableSetupColumn("AOB Pattern", ImGuiTableColumnFlags_WidthFixed, 210);
-                        ImGui::TableSetupColumn("Used By", ImGuiTableColumnFlags_WidthFixed, 125);
-                        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 320);
+                        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 68);
+                        ImGui::TableSetupColumn("Cheat Name", ImGuiTableColumnFlags_WidthFixed, 175);
+                        ImGui::TableSetupColumn("AOB Symbol", ImGuiTableColumnFlags_WidthFixed, 155);
+                        ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 80);
+                        ImGui::TableSetupColumn("AOB Pattern", ImGuiTableColumnFlags_WidthFixed, 185);
+                        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 385);
                         ImGui::TableHeadersRow();
 
                         for (size_t bi = 0; bi < app.ctLastImport.blueprints.size(); ++bi) {
                             const auto& bp = app.ctLastImport.blueprints[bi];
+                            std::string usedAll;
+                            for (size_t ui = 0; ui < bp.usedBy.size(); ++ui) {
+                                if (!usedAll.empty()) usedAll += ", ";
+                                usedAll += bp.usedBy[ui];
+                            }
+                            if (ctBpFilter[0] &&
+                                !icontains(usedAll, ctBpFilter) &&
+                                !icontains(bp.symbol, ctBpFilter) &&
+                                !icontains(bp.module, ctBpFilter) &&
+                                !icontains(bp.aobPattern, ctBpFilter)) {
+                                continue;
+                            }
                             ImGui::TableNextRow();
                             ImGui::PushID((int)(50000 + bi));
                             ImGui::TableSetColumnIndex(0);
@@ -1128,24 +1150,26 @@ void draw_trainer_tab(App& app) {
                                 ImGui::TextDisabled("?");
                             }
                             ImGui::TableSetColumnIndex(1);
-                            ImGui::TextUnformatted(bp.symbol.c_str());
-                            ImGui::TableSetColumnIndex(2);
-                            ImGui::TextDisabled("%s", bp.module.empty() ? "(any)" : bp.module.c_str());
-                            ImGui::TableSetColumnIndex(3);
-                            ImGui::TextUnformatted(bp.aobPattern.c_str());
-                            ImGui::TableSetColumnIndex(4);
                             std::string used;
                             for (size_t ui = 0; ui < bp.usedBy.size() && ui < 2; ++ui) {
                                 if (!used.empty()) used += ", ";
                                 used += bp.usedBy[ui];
                             }
                             if (bp.usedBy.size() > 2) used += " +" + std::to_string(bp.usedBy.size() - 2);
-                            ImGui::TextDisabled("%s", used.c_str());
+                            ImGui::TextUnformatted(used.c_str());
                             if (ImGui::IsItemHovered() && !bp.usedBy.empty()) {
                                 std::string tip;
                                 for (const auto& u : bp.usedBy) tip += u + "\n";
                                 ImGui::SetTooltip("%s", tip.c_str());
                             }
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::TextDisabled("%s", bp.symbol.c_str());
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", bp.symbol.c_str());
+                            ImGui::TableSetColumnIndex(3);
+                            ImGui::TextDisabled("%s", bp.module.empty() ? "(any)" : bp.module.c_str());
+                            ImGui::TableSetColumnIndex(4);
+                            ImGui::TextUnformatted(bp.aobPattern.c_str());
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", bp.aobPattern.c_str());
                             ImGui::TableSetColumnIndex(5);
                             if (ImGui::SmallButton("Scan")) {
                                 snprintf(app.aobText, sizeof(app.aobText), "%s", bp.aobPattern.c_str());
