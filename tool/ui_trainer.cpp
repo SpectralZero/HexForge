@@ -635,9 +635,25 @@ void draw_trainer_tab(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Import .CT")) import_ct_table(app);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Import value cheats from an external .CT table.\n"
-                          "Fixed-address and module-relative entries are added;\n"
-                          "pointer chains and scripts are reported, not converted.");
+        ImGui::SetTooltip("Import values, pointer chains, and pure AOB-NOP scripts from a .CT table (always OFF).\n"
+                          "Complex scripts and dynamic symbols are extracted as read-only AOB / Struct blueprints.");
+    if (app.ctLastImport.entries > 0) {
+        ImGui::SameLine();
+        char ctBtn[64];
+        const size_t bpCount = app.ctLastImport.blueprints.size() + app.ctLastImport.symbolFields.size();
+        if (bpCount > 0) snprintf(ctBtn, sizeof(ctBtn), "CT Summary (%zu)", bpCount);
+        else snprintf(ctBtn, sizeof(ctBtn), "CT Summary");
+        if (ImGui::Button(ctBtn)) app.ctSummaryModalOpen = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Reopen the last .CT Import Summary (AOB Blueprints, Symbol Structs, and Notes) without re-importing.");
+        ImGui::SameLine(0, 3);
+        if (ImGui::SmallButton("x##clear_ct_sum")) {
+            app.ctLastImport = {};
+            app.ctSummaryText.clear();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Clear the loaded .CT summary from this session.");
+    }
     draw_ct_tree(app);
 
     if (ImGui::Button("Add blank")) {
