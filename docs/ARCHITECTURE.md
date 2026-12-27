@@ -443,6 +443,7 @@ HexForge/
       v2.5.0.md
       v2.6.0.md
       v2.7.0.md
+      v2.8.0.md
     ARCHITECTURE.md
     DEBUG_PLAYBOOK.md
     DECISIONS.md

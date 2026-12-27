@@ -19,6 +19,7 @@ rediscovering the constraints.
 
 | ID | Title | Status |
 |---|---|---|
+| [ADR-066](#adr-066) | Four-tier Pro-Ultra `.CT` engine: proven byte patches, parent-stack resolution, bounded Lua AOB mining, and live batch validator | Accepted |
 | [ADR-065](#adr-065) | Two-tier `.CT` AOB-NOP auto-import and read-only AOB/symbol blueprint extractor | Accepted |
 | [ADR-064](#adr-064) | DirectX 12 in-game overlay backend with zero `d3d12.dll` static import and per-swapchain table | Accepted |
 | [ADR-063](#adr-063) | Watch 10 Hz sparklines and 1-click Promote to Trainer Option | Accepted |
@@ -86,6 +87,15 @@ rediscovering the constraints.
 | [ADR-001](#adr-001) | One core, two programs: Studio and injected runtime | Accepted |
 
 ---
+
+<a id="adr-066"></a>
+## ADR-066 — Four-tier Pro-Ultra `.CT` engine: proven byte patches, parent-stack resolution, bounded Lua AOB mining, and live batch validator
+- **Date:** 2026-12-27 · **Status:** Accepted (extends ADR-043 and ADR-065)
+- **Decision:** Upgrade `tool/ct_import.hpp`, `tool/ct_import.cpp`, `tool/app_state.hpp`, `tool/app.cpp`, and `tool/ui_trainer.cpp` into a bounded, fail-closed 4-tier `.CT` engine with zero auto-execution:
+  1. **Tier 1C (Proven Non-NOP Byte Patches):** Admit pure non-NOP byte patches (`db EB 14`, `sym+off: db 90 90`) ONLY when `[DISABLE]` proves exact equal-length original bytes at the exact same offset (`1..32` bytes, zero `{$lua}`, zero `alloc`, single AOB). Import as certified `Kind 2 (Auto Asm)` rows with `assert(hx_patch+off, origBytes)` + exact byte undo, always sanitized OFF.
+  2. **Tier 2 (Recursive Parent-Stack + Clean Symbol Routing):** Walk nested `<CheatEntry>` elements recursively (depth cap 32) and resolve explicit relative child addresses (`+4`, `+0x10`, `-8`) against the nearest non-group parent without leaking `<GroupHeader>1</GroupHeader>` addresses to unrelated children. Require quotes or an explicit extension (`.exe`/`.dll`) for unquoted `module+RVA` so dotless script symbols (`pPlayer+0x8`) route cleanly to Symbol Structs instead of fake unresolved module rows.
+  3. **Tier 3 (Bounded Linear Lua AOB Mining, Zero Regex):** Scan `<AssemblerScript>` `{$lua}` blocks and top-level `<LuaScript>` (256 KiB per script, 2 MiB total Lua cap) with a single-pass linear parser that strips Lua `--` / `--[[...]]` comments, handles long-bracket `[==[...]==]` strings, normalizes wildcards (`?`, `??`, `*`, `**`, `x`, `xx` -> `??`), requires >=6 bytes (>=4 concrete), deduplicates, and never executes Lua.
+  4. **Tier 4 (Off-UI-Thread Live Batch Validator + Zydis 1-Click Promotion):** Provide `Check All on Target` on a cancellable background thread (`UNIQUE` / `AMBIG` / `MISSING`), persistent `CT Summary (N)` reopen + clear controls, Zydis `+NOP` (exact decoded instruction length + `#VERSION` capture, OFF), Zydis `+Capture` register-picker modal (`rax` via `ctx.rax` with `{mutate=true}` observational read, or `rcx`/`rdx`/`r8`/`r9`, generating `umf.capture_ptr(sym, reg)`, OFF), verified `umf.aob()` `+Lua` (OFF), and read-only Zydis `Migrate` on `MISSING` blueprints.
 
 <a id="adr-065"></a>
 ## ADR-065 — Two-tier `.CT` AOB-NOP auto-import and read-only AOB/symbol blueprint extractor

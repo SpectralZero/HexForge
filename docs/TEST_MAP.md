@@ -58,7 +58,7 @@ one controller slice; `all` runs everything.
 | XREF notes | `test_xref_index` | Module+RVA keys, build stamp, stale detection, budgets. |
 | Signature confidence | `test_signature` | Wildcard reconstruction and match-count verdicts. |
 | Recipe diagnosis | `test_recipe` | A failed recipe names the step that failed. |
-| Table import | `test_ct_import` | Fixed and module-relative records; unsupported is reported. |
+| Table import | `test_ct_import` | 4-tier `.CT` engine (ADR-043/065/066): values, pointer chains, Tier 1 pure AOB-NOP & proven equal-length non-NOP byte patches, Tier 2 explicit relative parent-stack without GroupHeader leak, dotless symbol routing, Tier 3 bounded linear Lua AOB mining. |
 | Lua text | `test_lua_text` | Highlight and error-line mapping. |
 | Package | `test_mod_packager` | `.umf` manifest validation and refusal. |
 | CT tree | `test_ct_tree` | Tree edit/import/export. |
