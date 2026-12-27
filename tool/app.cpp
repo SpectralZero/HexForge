@@ -299,6 +299,8 @@ bool prepare_app_close() noexcept {
     if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
     app.aaCancel = true;
     if (app.aaThread.joinable()) app.aaThread.join();
+    app.ctValCancel = true;
+    if (app.ctValThread.joinable()) app.ctValThread.join();
     app.snapshotCancel = true;
     if (app.snapshotThread.joinable()) app.snapshotThread.join();
     if (app.symThread.joinable()) app.symThread.join();
@@ -306,6 +308,8 @@ bool prepare_app_close() noexcept {
     if (app.modStringThread.joinable()) app.modStringThread.join();
     app.clusterCancel = true;
     if (app.clusterThread.joinable()) app.clusterThread.join();
+    app.ctValCancel = true;
+    if (app.ctValThread.joinable()) app.ctValThread.join();
     std::string error;
     bool stopped = app.watch.stop(&error);
     if (stopped) stopped = app.target.retry_debugger_cleanup(&error);
@@ -2469,6 +2473,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (app.ptrRevalThread.joinable()) app.ptrRevalThread.join();
     app.aaCancel = true;
     if (app.aaThread.joinable()) app.aaThread.join();
+    app.ctValCancel = true;
+    if (app.ctValThread.joinable()) app.ctValThread.join();
     for (int i = 0; i < 64; ++i) UnregisterHotKey(g_hwnd, HK_BASE + i);
     UnregisterHotKey(g_hwnd, HK_STUDIO_FRONT);
 

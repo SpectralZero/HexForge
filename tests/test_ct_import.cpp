@@ -216,4 +216,137 @@ update_stats2+4:
                   r65.symbolFields[1].derefChain,
               "ct(adr065): Tier 2B extracts dynamic symbol struct fields (both <Offsets> and [sym]+off)");
     }
+
+    // ADR-066: 4-tier Pro-Ultra .CT engine
+    {
+        const std::string adr066Xml = R"CT(<CheatTable><CheatEntries>
+         <CheatEntry>
+          <Description>"Always Critical (Tier 1C non-NOP byte patch)"</Description>
+          <AssemblerScript>
+[ENABLE]
+aobscanmodule(crit_jnz, game.exe, 75 14 48 8B 41 20)
+crit_jnz:
+  db EB 14
+[DISABLE]
+crit_jnz:
+  db 75 14
+          </AssemblerScript>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Offset NOP with proof (Tier 1C sym+off)"</Description>
+          <AssemblerScript>
+[ENABLE]
+aobscanmodule(off_site, game.exe, 48 85 C0 74 08 89 41 20)
+off_site+3:
+  db 90 90
+[DISABLE]
+off_site+3:
+  db 74 08
+          </AssemblerScript>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Unproven patch (mismatched DISABLE - must refuse Tier 1C)"</Description>
+          <AssemblerScript>
+[ENABLE]
+aobscanmodule(bad_patch, game.exe, 74 0A 89 41 10 48 8B 00)
+bad_patch:
+  db EB 0A
+[DISABLE]
+bad_patch:
+  db 74
+          </AssemblerScript>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Parent Base"</Description>
+          <VariableType>4 Bytes</VariableType>
+          <Address>game.exe+1000</Address>
+          <CheatEntries>
+           <CheatEntry>
+            <Description>"Relative Child +4"</Description>
+            <VariableType>Float</VariableType>
+            <Address>+4</Address>
+           </CheatEntry>
+           <CheatEntry>
+            <Description>"Independent Child"</Description>
+            <VariableType>4 Bytes</VariableType>
+            <Address>game.exe+2000</Address>
+           </CheatEntry>
+          </CheatEntries>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Group Header Only"</Description>
+          <GroupHeader>1</GroupHeader>
+          <Address>game.exe+5000</Address>
+          <CheatEntries>
+           <CheatEntry>
+            <Description>"Child under GroupHeader with +8"</Description>
+            <VariableType>4 Bytes</VariableType>
+            <Address>+8</Address>
+           </CheatEntry>
+          </CheatEntries>
+         </CheatEntry>
+         <CheatEntry>
+          <Description>"Dynamic Sym Parent"</Description>
+          <VariableType>4 Bytes</VariableType>
+          <Address>pPlayer+0x8</Address>
+          <CheatEntries>
+           <CheatEntry>
+            <Description>"Dynamic Sym Relative Child"</Description>
+            <VariableType>Float</VariableType>
+            <Address>+0x10</Address>
+           </CheatEntry>
+          </CheatEntries>
+         </CheatEntry>
+        </CheatEntries>
+        <LuaScript>
+-- Top-level Lua AOB miner test (ADR-066 Tier 3)
+local sig1 = AOBScanModule("witcher3.exe", "C5 FA 10 04 88 ?? ?? 5E C1 EB 08")
+local sig2 = [[48 8B 05 ** ** ** ** 48 85 C0 74 12]]
+-- ignored comment: AOBScan("AA BB CC DD EE FF 11 22")
+        </LuaScript>
+        </CheatTable>)CT";
+
+        auto r66 = parse_ct(adr066Xml);
+        check(r66.ok(), "ct(adr066): parses 4-tier table cleanly");
+        check(r66.importedBytePatch == 2 && r66.bytePatches.size() == 2,
+              "ct(adr066): Tier 1C admits proven non-NOP and sym+off byte patches and refuses mismatched DISABLE");
+        if (r66.bytePatches.size() == 2) {
+            check(r66.bytePatches[0].siteOffset == 0 &&
+                      r66.bytePatches[0].patchBytes == std::vector<uint8_t>({0xEB, 0x14}) &&
+                      r66.bytePatches[0].origBytes == std::vector<uint8_t>({0x75, 0x14}),
+                  "ct(adr066): Tier 1C captures exact patchBytes and origBytes");
+            check(r66.bytePatches[1].siteOffset == 3 &&
+                      r66.bytePatches[1].patchBytes == std::vector<uint8_t>({0x90, 0x90}) &&
+                      r66.bytePatches[1].origBytes == std::vector<uint8_t>({0x74, 0x08}),
+                  "ct(adr066): Tier 1C captures sym+offset patchBytes and origBytes");
+        }
+        // Parent-stack resolution: Parent Base (0x1000), Relative Child +4 (0x1004), Independent Child (0x2000).
+        // GroupHeader+5000 MUST NOT leak to Child +8 (so Child +8 is skipped/not resolved to 0x5008).
+        bool foundParent = false, foundRelChild = false, foundIndep = false, leakedGroup = false;
+        for (const auto& c : r66.cheats) {
+            if (c.description == "Parent Base" && c.moduleRelative && c.value == 0x1000) foundParent = true;
+            if (c.description == "Relative Child +4" && c.moduleRelative && c.value == 0x1004 && c.type == 4) foundRelChild = true;
+            if (c.description == "Independent Child" && c.moduleRelative && c.value == 0x2000) foundIndep = true;
+            if (c.description == "Child under GroupHeader with +8") leakedGroup = true;
+        }
+        check(foundParent && foundRelChild && foundIndep && !leakedGroup,
+              "ct(adr066): Tier 2 resolves explicit +offset against non-group parent and never leaks GroupHeader");
+        // Dotless pPlayer+0x8 and its relative child +0x10 route to Symbol Structs (not fake modules!)
+        bool foundSymParent = false, foundSymChild = false;
+        for (const auto& sf : r66.symbolFields) {
+            if (sf.symbol == "pPlayer" && sf.offset == 0x8) foundSymParent = true;
+            if (sf.symbol == "pPlayer" && sf.offset == 0x18 && sf.type == 4) foundSymChild = true;
+        }
+        check(foundSymParent && foundSymChild,
+              "ct(adr066): dotless symbol+off and relative child route to Symbol Structs without fake module rows");
+        // Tier 3: <LuaScript> AOB mining (sig1 + sig2 extracted, comment ignored, bad_patch also in blueprints)
+        bool foundLuaSig1 = false, foundLuaSig2 = false, foundCommentSig = false;
+        for (const auto& bp : r66.blueprints) {
+            if (bp.aobPattern == "C5 FA 10 04 88 ?? ?? 5E C1 EB 08") foundLuaSig1 = true;
+            if (bp.aobPattern == "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 12") foundLuaSig2 = true;
+            if (bp.aobPattern == "AA BB CC DD EE FF 11 22") foundCommentSig = true;
+        }
+        check(foundLuaSig1 && foundLuaSig2 && !foundCommentSig,
+              "ct(adr066): Tier 3 mines <LuaScript> AOBs (normalizing ** -> ??) and ignores Lua comments");
+    }
 }

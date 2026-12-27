@@ -1,6 +1,7 @@
 // ui_trainer.cpp — Trainer tab, trainer document/import/export actions, hotkey
 // mapping helpers, and the CT tree editor (moved verbatim out of app.cpp).
 #include "ui_trainer.hpp"
+#include "aob_migrator.hpp"
 #include "app_patch.hpp"
 #include "app_state.hpp"
 #include "app_utils.hpp"
@@ -9,6 +10,7 @@
 #include "ui_tabs.hpp"
 
 #include "imgui.h"
+#include <Zydis/Zydis.h>
 
 #include <windows.h>
 #include <shellapi.h>
@@ -343,7 +345,7 @@ static void import_ct_table(App& app) {
         return;
     }
 
-    size_t added = 0, addedPtr = 0, addedAobNop = 0, unresolved = 0;
+    size_t added = 0, addedPtr = 0, addedAobNop = 0, addedBytePatch = 0, unresolved = 0;
     for (const auto& ct : result.cheats) {
         if (ct.isPointer) {
             Cheat c;
@@ -394,12 +396,58 @@ static void import_ct_table(App& app) {
         ++added;
         ++addedAobNop;
     }
+    // Tier 1C (ADR-066): proven non-NOP byte patches imported as certified Kind 2
+    // Auto Asm scripts with exact original-byte assert() + exact byte undo, always OFF.
+    for (const auto& bp : result.bytePatches) {
+        Cheat c;
+        c.kind = 2;
+        c.mode = 0;
+        c.freeze = false;
+        c.advanced = false;
+        snprintf(c.label, sizeof(c.label), "%s", bp.description.substr(0, 47).c_str());
+        auto fmt_hex = [](const std::vector<uint8_t>& v) {
+            std::string s;
+            char buf[8];
+            for (size_t k = 0; k < v.size(); ++k) {
+                if (k) s.push_back(' ');
+                snprintf(buf, sizeof(buf), "%02X", (unsigned)v[k]);
+                s += buf;
+            }
+            return s;
+        };
+        std::string origHex = fmt_hex(bp.origBytes);
+        std::string patchHex = fmt_hex(bp.patchBytes);
+        std::string siteExpr = "hx_patch";
+        if (bp.siteOffset > 0) {
+            char ob[32];
+            snprintf(ob, sizeof(ob), "+0x%X", (unsigned)bp.siteOffset);
+            siteExpr += ob;
+        }
+        std::string scanLine = bp.module.empty()
+            ? ("aobscan(hx_patch, " + bp.aobPattern + ")\n")
+            : ("aobscanmodule(hx_patch, " + bp.module + ", " + bp.aobPattern + ")\n");
+        c.script = "[ENABLE]\n" + scanLine +
+                   "assert(" + siteExpr + ", " + origHex + ")\n" +
+                   siteExpr + ":\n  db " + patchHex + "\n"
+                   "[DISABLE]\n" +
+                   siteExpr + ":\n  db " + origHex + "\n";
+        app.cheats.push_back(std::move(c));
+        ++added;
+        ++addedBytePatch;
+    }
     for (const auto& note : result.notes) app.addlog("CT: " + note);
+    // Cancel any previous CT live-validation worker before replacing ctLastImport.
+    app.ctValCancel = true;
+    if (app.ctValThread.joinable()) app.ctValThread.join();
+    app.ctValBusy = false;
+    app.ctValDone = false;
+    app.ctValProgress = 0.0f;
     app.ctLastImport = result;
     app.hotkeysDirty = true;
     std::string summary = "CT import: " + std::to_string(added) + " added";
     if (addedPtr) summary += " (" + std::to_string(addedPtr) + " ptr)";
     if (addedAobNop) summary += " (" + std::to_string(addedAobNop) + " AOB NOP)";
+    if (addedBytePatch) summary += " (" + std::to_string(addedBytePatch) + " byte patch)";
     if (!result.blueprints.empty())
         summary += ", " + std::to_string(result.blueprints.size()) + " AOB blueprint(s)";
     if (!result.symbolFields.empty())
@@ -410,6 +458,7 @@ static void import_ct_table(App& app) {
     app.ctSummaryText = std::to_string(added) + " cheat(s) imported (OFF)";
     if (addedPtr) app.ctSummaryText += " (" + std::to_string(addedPtr) + " pointer chain(s))";
     if (addedAobNop) app.ctSummaryText += " (" + std::to_string(addedAobNop) + " pure AOB NOP)";
+    if (addedBytePatch) app.ctSummaryText += " (" + std::to_string(addedBytePatch) + " byte patch)";
     if (!result.blueprints.empty())
         app.ctSummaryText += "; " + std::to_string(result.blueprints.size()) + " AOB blueprint(s) extracted";
     if (!result.symbolFields.empty())
@@ -605,7 +654,167 @@ static void draw_ct_tree(App& app) {
     ImGui::EndChild();
 }
 
+// ADR-066: decode one instruction at `addr` with Zydis to determine exact byte
+// length (for +NOP) and auto-detect any memory base register (for +Capture Ptr).
+static bool ct_decode_site_info(const App& app, uint64_t addr, int& outLen,
+                                int& outRegIdx, std::string& outInstText) {
+    outLen = 0;
+    outRegIdx = 1; // default rcx
+    outInstText.clear();
+    if (!app.target.attached() || !addr) return false;
+    uint8_t buf[16] = {};
+    if (!app.target.read((uintptr_t)addr, buf, sizeof(buf))) return false;
+    ZydisDecoder dec;
+    const bool is32 = (app.target.architecture() == hx::TargetArchitecture::X86);
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&dec,
+            is32 ? ZYDIS_MACHINE_MODE_LEGACY_32 : ZYDIS_MACHINE_MODE_LONG_64,
+            is32 ? ZYDIS_STACK_WIDTH_32 : ZYDIS_STACK_WIDTH_64)))
+        return false;
+    ZydisDecodedInstruction inst;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf, sizeof(buf), &inst, ops)))
+        return false;
+    outLen = (int)inst.length;
+    ZydisFormatter fmt;
+    if (ZYAN_SUCCESS(ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL))) {
+        char line[128] = "";
+        if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &inst, ops, inst.operand_count_visible,
+                                                         line, sizeof(line), addr, ZYAN_NULL)))
+            outInstText = line;
+    }
+    auto map_reg = [](ZydisRegister r) -> int {
+        switch (r) {
+            case ZYDIS_REGISTER_RAX: case ZYDIS_REGISTER_EAX: return 0;
+            case ZYDIS_REGISTER_RCX: case ZYDIS_REGISTER_ECX: return 1;
+            case ZYDIS_REGISTER_RDX: case ZYDIS_REGISTER_EDX: return 2;
+            case ZYDIS_REGISTER_R8:  case ZYDIS_REGISTER_R8D: return 3;
+            case ZYDIS_REGISTER_R9:  case ZYDIS_REGISTER_R9D: return 4;
+            default: return -1;
+        }
+    };
+    for (ZyanU8 k = 0; k < inst.operand_count_visible; ++k) {
+        if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            int mapped = map_reg(ops[k].mem.base);
+            if (mapped >= 0) { outRegIdx = mapped; break; }
+            mapped = map_reg(ops[k].mem.index);
+            if (mapped >= 0) { outRegIdx = mapped; break; }
+        }
+    }
+    return outLen > 0;
+}
+
+// ADR-066: start background live AOB validation across all extracted blueprints.
+static void ct_start_live_validation(App& app) {
+    if (!app.target.attached() || app.ctLastImport.blueprints.empty()) return;
+    app.ctValCancel = true;
+    if (app.ctValThread.joinable()) app.ctValThread.join();
+
+    struct JobItem {
+        size_t index;
+        std::string pattern;
+        uintptr_t lo;
+        uintptr_t hi;
+    };
+    std::vector<JobItem> jobs;
+    jobs.reserve(app.ctLastImport.blueprints.size());
+    for (size_t i = 0; i < app.ctLastImport.blueprints.size(); ++i) {
+        const auto& bp = app.ctLastImport.blueprints[i];
+        uintptr_t lo = 0, hi = 0;
+        if (!bp.module.empty()) {
+            for (const auto& m : app.modules) {
+                std::string mn = w2u(m.name);
+                if (_stricmp(mn.c_str(), bp.module.c_str()) == 0) {
+                    lo = m.base;
+                    hi = m.base + m.size;
+                    break;
+                }
+            }
+        }
+        jobs.push_back({i, bp.aobPattern, lo, hi});
+    }
+    auto modsCopy = app.modules;
+    app.ctValCancel = false;
+    app.ctValDone = false;
+    app.ctValProgress = 0.0f;
+    app.ctValBusy = true;
+
+    app.ctValThread = std::thread([&app, jobs = std::move(jobs), modsCopy = std::move(modsCopy)]() {
+        std::vector<App::CtValOutcome> out;
+        out.reserve(jobs.size());
+        const size_t total = jobs.size();
+        for (size_t k = 0; k < total; ++k) {
+            if (app.ctValCancel.load()) break;
+            const auto& j = jobs[k];
+            App::CtValOutcome r;
+            r.index = j.index;
+            std::vector<uint8_t> pat;
+            std::vector<bool> mask;
+            if (!hx::parse_aob(j.pattern, pat, mask)) {
+                r.status = 3;
+            } else {
+                size_t matchCount = 0;
+                uintptr_t hit = app.target.pattern_find(pat, mask, j.lo, j.hi, 2, true, &matchCount);
+                r.matchCount = matchCount;
+                if (matchCount == 1 && hit != 0) {
+                    r.status = 1;
+                    r.addr = (uint64_t)hit;
+                    for (const auto& m : modsCopy) {
+                        if (hit >= m.base && hit < m.base + m.size) {
+                            char buf[160];
+                            snprintf(buf, sizeof(buf), "%s+0x%llX",
+                                     w2u(m.name).c_str(), (unsigned long long)(hit - m.base));
+                            r.modOff = buf;
+                            break;
+                        }
+                    }
+                } else if (matchCount > 1) {
+                    r.status = 2;
+                    r.addr = (uint64_t)hit;
+                } else {
+                    r.status = 3;
+                }
+            }
+            out.push_back(std::move(r));
+            app.ctValProgress.store((float)(k + 1) / (float)total);
+        }
+        {
+            std::lock_guard<std::mutex> lk(app.ctValMtx);
+            app.ctValPending = std::move(out);
+        }
+        app.ctValBusy = false;
+        app.ctValDone = true;
+    });
+}
+
+static void ct_poll_live_validation(App& app) {
+    if (!app.ctValDone.exchange(false)) return;
+    if (app.ctValThread.joinable()) app.ctValThread.join();
+    std::vector<App::CtValOutcome> done;
+    {
+        std::lock_guard<std::mutex> lk(app.ctValMtx);
+        done = std::move(app.ctValPending);
+    }
+    size_t nUnique = 0, nAmbig = 0, nMissing = 0;
+    for (const auto& r : done) {
+        if (r.index >= app.ctLastImport.blueprints.size()) continue;
+        auto& bp = app.ctLastImport.blueprints[r.index];
+        bp.liveStatus = r.status;
+        bp.liveAddr = r.addr;
+        bp.liveMatchCount = r.matchCount;
+        bp.liveModOff = r.modOff;
+        if (r.status == 1) ++nUnique;
+        else if (r.status == 2) ++nAmbig;
+        else if (r.status == 3) ++nMissing;
+    }
+    std::string msg = "CT live check: " + std::to_string(nUnique) + " unique, " +
+                      std::to_string(nAmbig) + " ambiguous, " +
+                      std::to_string(nMissing) + " missing";
+    app.addlog(msg);
+    app.toast(msg);
+}
+
 void draw_trainer_tab(App& app) {
+    ct_poll_live_validation(app);
     bool attached = app.target.attached();
     ui_section_header("Trainer Authoring & Export", "Value, pointer-chain, AOB NOP, code-cave, and Lua entries");
     ImGui::SetNextItemWidth(170);
@@ -648,6 +857,10 @@ void draw_trainer_tab(App& app) {
             ImGui::SetTooltip("Reopen the last .CT Import Summary (AOB Blueprints, Symbol Structs, and Notes) without re-importing.");
         ImGui::SameLine(0, 3);
         if (ImGui::SmallButton("x##clear_ct_sum")) {
+            app.ctValCancel = true;
+            if (app.ctValThread.joinable()) app.ctValThread.join();
+            app.ctValBusy = false;
+            app.ctValDone = false;
             app.ctLastImport = {};
             app.ctSummaryText.clear();
         }
@@ -860,18 +1073,35 @@ void draw_trainer_tab(App& app) {
                 char tabLbl[64];
                 snprintf(tabLbl, sizeof(tabLbl), "AOB Blueprints (%zu)", app.ctLastImport.blueprints.size());
                 if (ImGui::BeginTabItem(tabLbl)) {
-                    ImGui::TextDisabled("Read-only AOB hook sites extracted from complex scripts (nothing auto-executed):");
-                    if (ImGui::BeginTable("##ct_bp_tbl", 5,
+                    ImGui::TextDisabled("Read-only AOB hook sites extracted from scripts (nothing auto-executed):");
+                    ImGui::SameLine();
+                    if (app.ctValBusy.load()) {
+                        ImGui::SetNextItemWidth(140);
+                        ImGui::ProgressBar(app.ctValProgress.load(), ImVec2(140, 0));
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Cancel##ctval")) app.ctValCancel = true;
+                    } else {
+                        const bool canCheck = app.target.attached();
+                        if (!canCheck) ImGui::BeginDisabled();
+                        if (ImGui::SmallButton("Check All on Target")) ct_start_live_validation(app);
+                        if (!canCheck) ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip(canCheck
+                                ? "Scan executable sections in the background for every AOB blueprint (UNIQUE / AMBIGUOUS / MISSING)."
+                                : "Attach to a target process or Static PE first.");
+                    }
+                    if (ImGui::BeginTable("##ct_bp_tbl", 6,
                                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
                                           ImGuiTableFlags_SizingFixedFit,
-                                          ImVec2(860, 240))) {
+                                          ImVec2(980, 260))) {
                         ImGui::TableSetupScrollFreeze(0, 1);
+                        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 72);
                         ImGui::TableSetupColumn("Symbol", ImGuiTableColumnFlags_WidthFixed, 130);
-                        ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 110);
-                        ImGui::TableSetupColumn("AOB Pattern", ImGuiTableColumnFlags_WidthFixed, 230);
-                        ImGui::TableSetupColumn("Used By", ImGuiTableColumnFlags_WidthFixed, 145);
-                        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 215);
+                        ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 95);
+                        ImGui::TableSetupColumn("AOB Pattern", ImGuiTableColumnFlags_WidthFixed, 210);
+                        ImGui::TableSetupColumn("Used By", ImGuiTableColumnFlags_WidthFixed, 125);
+                        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 320);
                         ImGui::TableHeadersRow();
 
                         for (size_t bi = 0; bi < app.ctLastImport.blueprints.size(); ++bi) {
@@ -879,12 +1109,31 @@ void draw_trainer_tab(App& app) {
                             ImGui::TableNextRow();
                             ImGui::PushID((int)(50000 + bi));
                             ImGui::TableSetColumnIndex(0);
-                            ImGui::TextUnformatted(bp.symbol.c_str());
+                            if (bp.liveStatus == 1) {
+                                ImGui::TextColored(ImVec4(0.24f, 0.86f, 0.52f, 1.0f), "UNIQUE");
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Unique match @ 0x%llX%s%s",
+                                                      (unsigned long long)bp.liveAddr,
+                                                      bp.liveModOff.empty() ? "" : " (",
+                                                      bp.liveModOff.empty() ? "" : (bp.liveModOff + ")").c_str());
+                            } else if (bp.liveStatus == 2) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.71f, 0.33f, 1.0f), "AMBIG");
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Matched >1 sites in target; narrow in Scanner before patching.");
+                            } else if (bp.liveStatus == 3) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1.0f), "MISSING");
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("0 matches in current target (game may have updated).");
+                            } else {
+                                ImGui::TextDisabled("?");
+                            }
                             ImGui::TableSetColumnIndex(1);
-                            ImGui::TextDisabled("%s", bp.module.empty() ? "(any)" : bp.module.c_str());
+                            ImGui::TextUnformatted(bp.symbol.c_str());
                             ImGui::TableSetColumnIndex(2);
-                            ImGui::TextUnformatted(bp.aobPattern.c_str());
+                            ImGui::TextDisabled("%s", bp.module.empty() ? "(any)" : bp.module.c_str());
                             ImGui::TableSetColumnIndex(3);
+                            ImGui::TextUnformatted(bp.aobPattern.c_str());
+                            ImGui::TableSetColumnIndex(4);
                             std::string used;
                             for (size_t ui = 0; ui < bp.usedBy.size() && ui < 2; ++ui) {
                                 if (!used.empty()) used += ", ";
@@ -897,7 +1146,7 @@ void draw_trainer_tab(App& app) {
                                 for (const auto& u : bp.usedBy) tip += u + "\n";
                                 ImGui::SetTooltip("%s", tip.c_str());
                             }
-                            ImGui::TableSetColumnIndex(4);
+                            ImGui::TableSetColumnIndex(5);
                             if (ImGui::SmallButton("Scan")) {
                                 snprintf(app.aobText, sizeof(app.aobText), "%s", bp.aobPattern.c_str());
                                 app.scanKind = 1;
@@ -909,6 +1158,12 @@ void draw_trainer_tab(App& app) {
                             if (ImGui::SmallButton("Disasm")) {
                                 if (!app.target.attached()) {
                                     app.toast("attach to a target or Static PE first");
+                                } else if (bp.liveStatus == 1 && bp.liveAddr != 0) {
+                                    snprintf(app.disasmAddr, sizeof(app.disasmAddr), "%llX",
+                                             (unsigned long long)bp.liveAddr);
+                                    app.pendingTab = "Disasm";
+                                    app.toast("jumped to unique AOB match in Disasm");
+                                    ImGui::CloseCurrentPopup();
                                 } else {
                                     std::vector<uint8_t> pat;
                                     std::vector<bool> mask;
@@ -942,6 +1197,48 @@ void draw_trainer_tab(App& app) {
                                     }
                                 }
                             }
+                            if (bp.liveStatus == 1 && bp.liveAddr != 0) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("+NOP")) {
+                                    int instLen = 0, dummyReg = 1;
+                                    std::string instText;
+                                    if (!ct_decode_site_info(app, bp.liveAddr, instLen, dummyReg, instText) || instLen <= 0 || instLen > 15) {
+                                        app.toast("Zydis decode failed at matched site - inspect in Disasm");
+                                    } else {
+                                        Cheat c;
+                                        c.kind = 1;
+                                        c.mode = 0;
+                                        c.freeze = false; // always OFF
+                                        snprintf(c.label, sizeof(c.label), "[CT] %s", bp.symbol.substr(0, 41).c_str());
+                                        snprintf(c.aob, sizeof(c.aob), "%s", bp.aobPattern.c_str());
+                                        snprintf(c.value, sizeof(c.value), "%d", instLen);
+                                        if (!bp.module.empty()) snprintf(c.module, sizeof(c.module), "%s", bp.module.c_str());
+                                        app.cheats.push_back(std::move(c));
+                                        const size_t newIdx = app.cheats.size() - 1;
+                                        health_record_version(app, newIdx);
+                                        app.hotkeysDirty = true;
+                                        app.addlog("added CT AOB NOP '" + bp.symbol + "' (" + std::to_string(instLen) +
+                                                   " bytes: " + instText + ") to Trainer (OFF)");
+                                        app.toast("added AOB NOP (" + std::to_string(instLen) + " bytes, OFF)");
+                                    }
+                                }
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Decode exact instruction length with Zydis, record #VERSION, and add Kind 1 AOB NOP (OFF).");
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("+Capture")) {
+                                    int instLen = 0, regIdx = 1;
+                                    std::string instText;
+                                    ct_decode_site_info(app, bp.liveAddr, instLen, regIdx, instText);
+                                    app.ctCapBpIdx = bi;
+                                    app.ctCapRegIdx = regIdx;
+                                    snprintf(app.ctCapSym, sizeof(app.ctCapSym), "%s", bp.symbol.c_str());
+                                    snprintf(app.ctCapInstText, sizeof(app.ctCapInstText), "%s",
+                                             instText.empty() ? "(could not decode instruction)" : instText.c_str());
+                                    app.ctCapModalOpen = true;
+                                }
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Pick register (auto-detected via Zydis) and add a Lua umf.capture_ptr() hook (OFF).");
+                            }
                             ImGui::SameLine();
                             if (ImGui::SmallButton("+Lua")) {
                                 Cheat c;
@@ -957,7 +1254,7 @@ void draw_trainer_tab(App& app) {
                                 std::string aobCall = bp.module.empty()
                                     ? ("umf.aob(\"" + bp.aobPattern + "\")")
                                     : ("umf.aob(\"" + bp.aobPattern + "\", \"" + bp.module + "\")");
-                                c.script = "-- CT Blueprint Hook (ADR-065): " + bp.symbol + "\n"
+                                c.script = "-- CT Blueprint Hook (ADR-066): " + bp.symbol + "\n"
                                            "local addr = " + aobCall + "\n"
                                            "if not addr then umf.log(\"AOB not found: " + bp.symbol + "\") return end\n"
                                            + varName + " = umf.hook(addr, function(rcx, rdx, r8, r9)\n"
@@ -973,6 +1270,38 @@ void draw_trainer_tab(App& app) {
                             }
                             if (ImGui::IsItemHovered())
                                 ImGui::SetTooltip("Add a ready-to-edit Lua hook Trainer row using umf.aob() (always added OFF).");
+                            if (bp.liveStatus == 3) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Migrate")) {
+                                    std::vector<uint8_t> pat;
+                                    std::vector<bool> mask;
+                                    std::vector<uint8_t> concrete;
+                                    if (hx::parse_aob(bp.aobPattern, pat, mask)) {
+                                        for (size_t k = 0; k < pat.size(); ++k) {
+                                            if (!mask[k]) break;
+                                            concrete.push_back(pat[k]);
+                                        }
+                                    }
+                                    std::vector<uint8_t> semPat, semMask;
+                                    std::string relaxed = bp.aobPattern;
+                                    std::string semText;
+                                    if (concrete.size() >= 6 &&
+                                        hx::build_semantic_aob(concrete,
+                                                               app.target.architecture() == hx::TargetArchitecture::X86,
+                                                               semPat, semMask, semText) &&
+                                        !semText.empty()) {
+                                        relaxed = semText;
+                                    }
+                                    snprintf(app.aobText, sizeof(app.aobText), "%s", relaxed.c_str());
+                                    app.scanKind = 1;
+                                    app.pendingTab = "Scanner";
+                                    app.addlog("CT Migrate (read-only): loaded relaxed semantic AOB for '" + bp.symbol + "' into Scanner");
+                                    app.toast("loaded relaxed AOB into Scanner (read-only)");
+                                    ImGui::CloseCurrentPopup();
+                                }
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Relax displacements with Zydis semantic AOB and load into Scanner (read-only).");
+                            }
                             ImGui::PopID();
                         }
                         ImGui::EndTable();
@@ -1052,6 +1381,77 @@ void draw_trainer_tab(App& app) {
         }
         ImGui::Separator();
         if (ImGui::Button("OK", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+
+        // ADR-066: nested +Capture Ptr register-picker modal (Zydis auto-detected base reg)
+        if (app.ctCapModalOpen) {
+            ImGui::OpenPopup("CT Capture Pointer");
+            app.ctCapModalOpen = false;
+        }
+        if (ImGui::BeginPopupModal("CT Capture Pointer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (app.ctCapBpIdx < app.ctLastImport.blueprints.size()) {
+                const auto& bp = app.ctLastImport.blueprints[app.ctCapBpIdx];
+                ImGui::Text("Site: %s%s%s", bp.symbol.c_str(),
+                            bp.liveModOff.empty() ? "" : "  (",
+                            bp.liveModOff.empty() ? "" : (bp.liveModOff + ")").c_str());
+                ImGui::TextColored(ImVec4(0.62f, 0.72f, 1.0f, 1.0f), "Decoded: %s", app.ctCapInstText);
+                ImGui::Separator();
+                static const char* kCapRegs[] = { "rax (ctx.rax)", "rcx", "rdx", "r8", "r9" };
+                ImGui::SetNextItemWidth(160);
+                ImGui::Combo("Base register", &app.ctCapRegIdx, kCapRegs, 5);
+                ImGui::SetNextItemWidth(220);
+                ImGui::InputText("Capture symbol", app.ctCapSym, sizeof(app.ctCapSym));
+                ImGui::TextDisabled("Stores the register value itself via umf.capture_ptr(sym, reg) (no mutation).");
+                ImGui::Separator();
+                if (ImGui::Button("Cancel", ImVec2(90, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                    ImGui::CloseCurrentPopup();
+                ImGui::SameLine();
+                if (ui_primary_button("Add Lua Capture (OFF)", ImVec2(170, 0))) {
+                    Cheat c;
+                    c.kind = 5;
+                    c.mode = 0;
+                    c.freeze = false; // always OFF
+                    std::string symName = app.ctCapSym[0] ? std::string(app.ctCapSym) : bp.symbol;
+                    std::string safeSym;
+                    for (char ch : symName)
+                        safeSym.push_back((std::isalnum((unsigned char)ch) || ch == '_') ? ch : '_');
+                    if (safeSym.empty()) safeSym = "ptr";
+                    snprintf(c.label, sizeof(c.label), "[CT] Capture %s", symName.substr(0, 33).c_str());
+                    std::string varName = "_hx_cap_" + safeSym;
+                    std::string aobCall = bp.module.empty()
+                        ? ("umf.aob(\"" + bp.aobPattern + "\")")
+                        : ("umf.aob(\"" + bp.aobPattern + "\", \"" + bp.module + "\")");
+                    std::string hookBody;
+                    if (app.ctCapRegIdx == 0) {
+                        // rax is exposed on ctx with {mutate = true}; no fields are modified (observational).
+                        hookBody = varName + " = umf.hook(addr, function(ctx)\n"
+                                   "  if ctx.rax and ctx.rax ~= 0 then umf.capture_ptr(\"" + safeSym + "\", ctx.rax) end\n"
+                                   "end, {mutate = true})\n";
+                    } else {
+                        static const char* kRegNames[] = { "rax", "rcx", "rdx", "r8", "r9" };
+                        const char* rn = kRegNames[std::clamp(app.ctCapRegIdx, 1, 4)];
+                        hookBody = varName + " = umf.hook(addr, function(rcx, rdx, r8, r9)\n"
+                                   "  if " + std::string(rn) + " and " + std::string(rn) + " ~= 0 then umf.capture_ptr(\"" + safeSym + "\", " + std::string(rn) + ") end\n"
+                                   "end)\n";
+                    }
+                    c.script = "-- CT Capture Pointer (ADR-066): " + bp.symbol + " (" + std::string(app.ctCapInstText) + ")\n"
+                               "local addr = " + aobCall + "\n"
+                               "if not addr then umf.log(\"AOB not found: " + bp.symbol + "\") return end\n" +
+                               hookBody +
+                               "umf.log(string.format(\"capturing " + safeSym + " @ 0x%X\", addr))\n";
+                    c.scriptOff = "if " + varName + " then umf.unhook(" + varName + "); " + varName + " = nil end\n";
+                    app.cheats.push_back(std::move(c));
+                    app.hotkeysDirty = true;
+                    app.addlog("added CT Lua pointer capture '" + safeSym + "' to Trainer (OFF)");
+                    app.toast("added Lua pointer capture (OFF)");
+                    ImGui::CloseCurrentPopup();
+                }
+            } else {
+                ImGui::TextDisabled("Blueprint no longer available.");
+                if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
         ImGui::EndPopup();
     }
 

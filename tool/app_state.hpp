@@ -428,9 +428,30 @@ struct App {
     bool trainerExportEmbedTheme = true;
     bool trainerExportEmbedLayout = true;
     bool trainerExportEmbedVersion = true;
-    // CT import summary modal (Area 4.9)
+    // CT import summary modal (Area 4.9 / ADR-065 / ADR-066)
     bool ctSummaryModalOpen = false;
     std::string ctSummaryText;
+    // ADR-066: background live batch validator for extracted AOB blueprints
+    std::thread ctValThread;
+    std::atomic<bool> ctValBusy{false};
+    std::atomic<bool> ctValCancel{false};
+    std::atomic<bool> ctValDone{false};
+    std::atomic<float> ctValProgress{0.0f};
+    std::mutex ctValMtx;
+    struct CtValOutcome {
+        size_t index = 0;
+        int status = 0;
+        uint64_t addr = 0;
+        size_t matchCount = 0;
+        std::string modOff;
+    };
+    std::vector<CtValOutcome> ctValPending;
+    // ADR-066: +Capture Ptr register-picker modal (Zydis base-reg auto-detect)
+    bool ctCapModalOpen = false;
+    size_t ctCapBpIdx = 0;
+    int ctCapRegIdx = 0; // 0=rax, 1=rcx, 2=rdx, 3=r8, 4=r9
+    char ctCapSym[64] = "";
+    char ctCapInstText[128] = "";
     bool trainerThemePromptOpen = false;
     hx::ThemeId trainerLoadedTheme = hx::ThemeId::Obsidian;
     bool gotoTrainer = false;   // ask the UI to switch to the Trainer tab

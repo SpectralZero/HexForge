@@ -20,8 +20,6 @@ std::string lower(std::string s) {
     return s;
 }
 
-// Return the text between <tag ...> and </tag>, or "" when absent. Handles a
-// self-closing <tag/> as absent. Handles attributes on the open tag.
 std::string_view element(std::string_view block, std::string_view tag) {
     const std::string open = "<" + std::string(tag);
     size_t at = block.find(open);
@@ -32,31 +30,29 @@ std::string_view element(std::string_view block, std::string_view tag) {
         return {};
     size_t gt = block.find('>', at);
     if (gt == std::string_view::npos) return {};
-    if (gt > at && block[gt - 1] == '/') return {};   // self-closing
+    if (gt > at && block[gt - 1] == '/') return {};
     const std::string close = "</" + std::string(tag) + ">";
     size_t end = block.find(close, gt);
     if (end == std::string_view::npos) return {};
     return block.substr(gt + 1, end - gt - 1);
 }
 
-// Decode minimal XML character entities inside script/description text.
 std::string xml_unescape(std::string_view s) {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '&') {
-            if (s.substr(i, 4) == "&lt;")       { out.push_back('<'); i += 3; continue; }
-            if (s.substr(i, 4) == "&gt;")       { out.push_back('>'); i += 3; continue; }
-            if (s.substr(i, 5) == "&amp;")      { out.push_back('&'); i += 4; continue; }
-            if (s.substr(i, 6) == "&quot;")     { out.push_back('"'); i += 5; continue; }
-            if (s.substr(i, 6) == "&apos;")     { out.push_back('\''); i += 5; continue; }
+            if (s.substr(i, 4) == "&lt;")   { out.push_back('<');  i += 3; continue; }
+            if (s.substr(i, 4) == "&gt;")   { out.push_back('>');  i += 3; continue; }
+            if (s.substr(i, 5) == "&amp;")  { out.push_back('&');  i += 4; continue; }
+            if (s.substr(i, 6) == "&quot;") { out.push_back('"');  i += 5; continue; }
+            if (s.substr(i, 6) == "&apos;") { out.push_back('\''); i += 5; continue; }
         }
         out.push_back(s[i]);
     }
     return out;
 }
 
-// The format wraps descriptions in quotes: "Ammo". Strip one matching pair.
 std::string unquote(std::string_view s) {
     std::string t = xml_unescape(trim(s));
     if (t.size() >= 2 && ((t.front() == '"' && t.back() == '"') || (t.front() == '\'' && t.back() == '\'')))
@@ -123,12 +119,9 @@ bool is_valid_symbol_name(std::string_view s) {
     for (char c : s) {
         if (!is_ident_char(c)) return false;
     }
-    // Reject module-looking names (.exe/.dll) — those are handled by moduleRelative.
     return true;
 }
 
-// Parse <Offset>...</Offset> children inside an <Offsets> block and reverse
-// them from bottom-to-top XML storage into base-to-leaf dereference order.
 bool parse_ct_offsets(std::string_view offsetsBlock, std::vector<int64_t>& out, std::string& reason) {
     out.clear();
     size_t pos = 0;
@@ -167,17 +160,21 @@ bool parse_ct_offsets(std::string_view offsetsBlock, std::vector<int64_t>& out, 
     return true;
 }
 
-// Parse a table address: either a hex number, or "module"+HEX / module+HEX.
+// Parse a static table address: hex number, "module"+HEX, or module.ext+HEX.
+// ADR-066: reject empty left ("+4") and unquoted non-module symbols ("pPlayer+8")
+// so dynamic script symbols route cleanly to Tier 2B instead of fake unresolved modules.
 enum class AddrKind { Absolute, Relative, Unsupported };
 AddrKind parse_ct_address(std::string_view text, uintptr_t& value, std::wstring& module) {
     std::string_view t = trim(text);
     if (t.empty()) return AddrKind::Unsupported;
     if (t.front() == '[' || t.find('[') != std::string_view::npos) return AddrKind::Unsupported;
+    if (t.front() == '+' || t.front() == '-') return AddrKind::Unsupported;
 
     if (t.front() == '"') {
         size_t close = t.find('"', 1);
         if (close == std::string_view::npos) return AddrKind::Unsupported;
         std::string name(t.substr(1, close - 1));
+        if (name.empty()) return AddrKind::Unsupported;
         std::string_view rest = trim(t.substr(close + 1));
         if (rest.empty() || rest.front() != '+') return AddrKind::Unsupported;
         uintptr_t rva = 0;
@@ -189,11 +186,12 @@ AddrKind parse_ct_address(std::string_view text, uintptr_t& value, std::wstring&
     size_t plus = t.find('+');
     if (plus != std::string_view::npos) {
         std::string_view left = trim(t.substr(0, plus));
-        bool leftIsHex = !left.empty();
+        if (left.empty()) return AddrKind::Unsupported;
+        bool leftIsHex = true;
         for (char c : left) if (!std::isxdigit((unsigned char)c)) { leftIsHex = false; break; }
-        if (!leftIsHex) {
-            // Only treat as module+RVA when the left side looks like a module name (has a dot, e.g. game.exe)
-            // OR has no brackets. Wait: preserve existing ADR-043 behavior for module+HEX!
+        // Require a dot (e.g. game.exe, engine.dll) for unquoted module+RVA so
+        // script symbols like pPlayer+0x8 or bCureParasite+1 route to Symbol Structs.
+        if (!leftIsHex && left.find('.') != std::string_view::npos) {
             uintptr_t rva = 0;
             if (!parse_hex(t.substr(plus + 1), rva)) return AddrKind::Unsupported;
             module = widen_ascii(std::string(left));
@@ -208,11 +206,6 @@ AddrKind parse_ct_address(std::string_view text, uintptr_t& value, std::wstring&
     return AddrKind::Absolute;
 }
 
-// Tier 2B (ADR-065): Recognize dynamic symbol expressions that could not be
-// imported as static module+RVA or fixed hex addresses:
-//   - player_ptr                    (with or without <Offsets>)
-//   - [player_ptr]+0x4 / [player_ptr+4]
-//   - player_ptr+0x4                (when symbol has no '.' module extension)
 bool parse_ct_dynamic_symbol(std::string_view addrRaw, bool hasOffsets,
                              const std::vector<int64_t>& offsets,
                              std::string& outSymbol, int64_t& outOffset, bool& outDeref) {
@@ -221,7 +214,6 @@ bool parse_ct_dynamic_symbol(std::string_view addrRaw, bool hasOffsets,
     outDeref = hasOffsets;
     outOffset = 0;
 
-    // Form 1: [sym]+off or [sym+off] or [sym]
     if (t.front() == '[') {
         size_t rb = t.find(']');
         if (rb == std::string_view::npos) return false;
@@ -251,31 +243,27 @@ bool parse_ct_dynamic_symbol(std::string_view addrRaw, bool hasOffsets,
         return true;
     }
 
-    // Form 2: bare symbol name (e.g. "player_ptr", "g_speed")
     if (is_valid_symbol_name(t)) {
         outSymbol = std::string(t);
         outOffset = offsets.empty() ? 0 : offsets.back();
         return true;
     }
 
-    // Form 3: sym+hex / sym-hex where sym has no '.' (not a module like game.exe)
     size_t op = t.find_first_of("+-");
-    if (op != std::string_view::npos) {
+    if (op != std::string_view::npos && op > 0) {
         std::string_view sym = trim(t.substr(0, op));
         if (sym.find('.') == std::string_view::npos && is_valid_symbol_name(sym)) {
             int64_t off = 0;
             if (!parse_signed_hex(t.substr(op), off)) return false;
             outSymbol = std::string(sym);
-            outOffset = off;
+            outOffset = offsets.empty() ? off : (off + offsets.back());
             return true;
         }
     }
     return false;
 }
 
-// Safe, bounded comment stripper: strips // line comments and /* ... */ block
-// comments while respecting quoted strings (so module names or patterns inside
-// quotes are never mangled). Preserves newlines for line-oriented parsing.
+// Safe, bounded comment stripper for AA scripts (preserves quoted strings).
 std::string strip_aa_comments(std::string_view src) {
     if (src.size() > kCtMaxScriptBytes) src = src.substr(0, kCtMaxScriptBytes);
     std::string out;
@@ -287,7 +275,8 @@ std::string strip_aa_comments(std::string_view src) {
         char c = src[i];
         if (inStr) {
             out.push_back(c);
-            if (c == quoteCh) inStr = false;
+            if (c == '\\' && i + 1 < src.size()) { out.push_back(src[++i]); }
+            else if (c == quoteCh) inStr = false;
             ++i;
             continue;
         }
@@ -319,7 +308,6 @@ std::string strip_aa_comments(std::string_view src) {
     return out;
 }
 
-// Split a directive argument list respecting quotes: aobscanmodule(sym, "mod.exe", AA BB ??)
 std::vector<std::string> split_args(std::string_view args) {
     std::vector<std::string> parts;
     size_t i = 0;
@@ -332,9 +320,9 @@ std::vector<std::string> split_args(std::string_view args) {
         while (i < args.size()) {
             char c = args[i];
             if (inQ) {
-                if (c == qCh) inQ = false;
-                else cur.push_back(c);
-                ++i;
+                if (c == '\\' && i + 1 < args.size()) { cur.push_back(args[++i]); ++i; }
+                else if (c == qCh) { inQ = false; ++i; }
+                else { cur.push_back(c); ++i; }
             } else if (c == '"' || c == '\'') {
                 inQ = true;
                 qCh = c;
@@ -358,9 +346,12 @@ struct ExtractedAobDir {
     std::string pattern;
 };
 
-// Extract all aobscan / aobscanmodule / aobscanregion directives from comment-stripped script.
-std::vector<ExtractedAobDir> extract_aob_directives(const std::string& clean) {
+// Bounded linear scanner for aobscan / aobscanmodule / aobscanregion (no regex).
+// Works on both AA scripts and Lua text (including long-bracket [==[...]==] strings).
+std::vector<ExtractedAobDir> extract_aob_directives(std::string_view text, size_t maxBytes) {
+    if (text.size() > maxBytes) text = text.substr(0, maxBytes);
     std::vector<ExtractedAobDir> out;
+    std::string clean = strip_aa_comments(text);
     const std::string low = lower(clean);
     size_t pos = 0;
     while (pos < low.size() && out.size() < 64) {
@@ -368,10 +359,10 @@ std::vector<ExtractedAobDir> extract_aob_directives(const std::string& clean) {
         if (at == std::string::npos) break;
         if (at > 0 && is_ident_char(low[at - 1])) { pos = at + 7; continue; }
         size_t lp = low.find('(', at);
-        if (lp == std::string::npos) break;
+        if (lp == std::string::npos || lp - at > 24) { pos = at + 7; continue; }
         std::string_view kind = trim(std::string_view(low).substr(at, lp - at));
         size_t rp = clean.find(')', lp + 1);
-        if (rp == std::string::npos) break;
+        if (rp == std::string::npos || rp - lp > 512) { pos = lp + 1; continue; }
         pos = rp + 1;
 
         std::vector<std::string> args = split_args(std::string_view(clean).substr(lp + 1, rp - lp - 1));
@@ -393,14 +384,152 @@ std::vector<ExtractedAobDir> extract_aob_directives(const std::string& clean) {
     return out;
 }
 
-// Count pure NOP bytes written by a line ("nop" -> 1, "db 90 90 90" -> 3).
-// Returns >0 if the line is strictly NOP bytes, 0 if empty/harmless, -1 if non-NOP code.
-int parse_pure_nop_line(std::string_view line) {
+// Bounded linear Lua AOB miner (ADR-066 Tier 3, zero regex, never executes Lua):
+// Strips Lua -- / --[[...]] comments, extracts embedded AA aobscan* directives,
+// Lua AOBScanModule("mod", "pat") / AOBScan("pat"), and standalone Lua string
+// literals ("...", '...', [==[...]==]) that normalize to valid >=6-byte AOBs.
+std::vector<ExtractedAobDir> extract_lua_aobs(std::string_view text, size_t maxBytes) {
+    if (text.size() > maxBytes) text = text.substr(0, maxBytes);
+    std::vector<ExtractedAobDir> out;
+
+    // Single linear pass: collect non-comment code (for AA directives) and string literals.
+    struct LuaLit {
+        std::string value;
+        std::string hintSym;
+        std::string hintMod;
+    };
+    std::string noComments;
+    noComments.reserve(text.size());
+    std::vector<LuaLit> lits;
+
+    auto match_long_open = [&](size_t p, size_t& eqCount) -> bool {
+        if (p >= text.size() || text[p] != '[') return false;
+        size_t q = p + 1;
+        while (q < text.size() && text[q] == '=') ++q;
+        if (q < text.size() && text[q] == '[') {
+            eqCount = q - (p + 1);
+            return true;
+        }
+        return false;
+    };
+
+    auto find_long_close = [&](size_t start, size_t eqCount) -> size_t {
+        size_t p = start;
+        while (p < text.size()) {
+            if (text[p] == ']') {
+                size_t q = p + 1;
+                size_t eq = 0;
+                while (q < text.size() && text[q] == '=' && eq < eqCount) { ++q; ++eq; }
+                if (eq == eqCount && q < text.size() && text[q] == ']') return p;
+            }
+            ++p;
+        }
+        return std::string_view::npos;
+    };
+
+    auto extract_lhs_ident = [&](const std::string& buf) -> std::string {
+        size_t end = buf.size();
+        while (end > 0 && std::isspace((unsigned char)buf[end - 1])) --end;
+        if (end > 0 && (buf[end - 1] == '=' || buf[end - 1] == '(' || buf[end - 1] == ',')) {
+            --end;
+            while (end > 0 && std::isspace((unsigned char)buf[end - 1])) --end;
+            size_t start = end;
+            while (start > 0 && is_ident_char(buf[start - 1])) --start;
+            if (end > start) {
+                std::string id = buf.substr(start, end - start);
+                std::string lo = lower(id);
+                if (lo != "aobscan" && lo != "aobscanmodule" && lo != "local" && lo != "return")
+                    return id;
+            }
+        }
+        return {};
+    };
+
+    std::string prevQuoted;
+    size_t i = 0;
+    while (i < text.size()) {
+        // Lua comment: -- or --[==[ ... ]==]
+        if (text[i] == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            size_t eq = 0;
+            if (match_long_open(i + 2, eq)) {
+                size_t closeAt = find_long_close(i + 4 + eq, eq);
+                if (closeAt == std::string_view::npos) break;
+                i = closeAt + 2 + eq;
+            } else {
+                while (i < text.size() && text[i] != '\n') ++i;
+            }
+            noComments.push_back(' ');
+            continue;
+        }
+        // Long-bracket string literal [==[ ... ]==]
+        size_t eq = 0;
+        if (match_long_open(i, eq)) {
+            size_t bodyStart = i + 2 + eq;
+            size_t closeAt = find_long_close(bodyStart, eq);
+            if (closeAt == std::string_view::npos) break;
+            std::string val(text.substr(bodyStart, closeAt - bodyStart));
+            if (lits.size() < 256) lits.push_back({val, extract_lhs_ident(noComments), ""});
+            noComments.append(val);
+            i = closeAt + 2 + eq;
+            continue;
+        }
+        // Quoted string literal "..." or '...'
+        if (text[i] == '"' || text[i] == '\'') {
+            char q = text[i++];
+            size_t start = i;
+            std::string val;
+            while (i < text.size() && text[i] != q) {
+                if (text[i] == '\\' && i + 1 < text.size()) {
+                    val.push_back(text[i + 1]);
+                    i += 2;
+                } else {
+                    val.push_back(text[i++]);
+                }
+            }
+            if (i < text.size() && text[i] == q) ++i;
+            std::string modHint;
+            if (!prevQuoted.empty() && prevQuoted.find('.') != std::string::npos && prevQuoted.size() < 64) {
+                // Check if the immediate context is AOBScanModule("mod.exe", "pat")
+                size_t look = noComments.size() > 64 ? noComments.size() - 64 : 0;
+                if (lower(noComments.substr(look)).find("aobscanmodule") != std::string::npos)
+                    modHint = prevQuoted;
+            }
+            if (lits.size() < 256) lits.push_back({val, extract_lhs_ident(noComments), modHint});
+            prevQuoted = val;
+            noComments.push_back(q);
+            noComments.append(text.substr(start, (i > start ? i - start - 1 : 0)));
+            noComments.push_back(q);
+            continue;
+        }
+        noComments.push_back(text[i++]);
+    }
+
+    // First extract any embedded AA aobscan/aobscanmodule/aobscanregion directives.
+    out = extract_aob_directives(noComments, maxBytes);
+
+    // Next check all Lua string literals that normalize to >= 6-byte AOBs (>= 4 concrete bytes).
+    size_t litIdx = 0;
+    for (const auto& lit : lits) {
+        if (out.size() >= 64) break;
+        std::string norm;
+        if (!ct_normalize_aob(lit.value, norm, 4)) continue;
+        // Count tokens: require at least 6 bytes to avoid accidental short hex strings.
+        size_t tokCount = 1;
+        for (char c : norm) if (c == ' ') ++tokCount;
+        if (tokCount < 6) continue;
+        std::string sym = lit.hintSym.empty() ? ("lua_aob_" + std::to_string(++litIdx)) : lit.hintSym;
+        out.push_back({sym, lit.hintMod, norm});
+    }
+    return out;
+}
+
+// Parse a pure concrete hex byte list ("db 90 90", "db EB 10", "nop").
+// Returns: 1 if appended concrete bytes, 0 if harmless directive/empty, -1 if unsupported code.
+int parse_pure_bytes_line(std::string_view line, std::vector<uint8_t>& outBytes, bool allowNonNop) {
     std::string_view t = trim(line);
     if (t.empty()) return 0;
     std::string low = lower(std::string(t));
 
-    // Harmless AA directives allowed in pure AOB-NOP scripts:
     if (low.rfind("aobscan", 0) == 0 ||
         low.rfind("registersymbol(", 0) == 0 ||
         low.rfind("unregistersymbol(", 0) == 0 ||
@@ -411,12 +540,15 @@ int parse_pure_nop_line(std::string_view line) {
         return 0;
     }
 
-    if (low == "nop") return 1;
+    if (low == "nop") {
+        if (outBytes.size() >= 32) return -1;
+        outBytes.push_back(0x90);
+        return 1;
+    }
 
-    // "db 90 90 ..." (only 0x90 bytes permitted for Tier 1 AOB NOP)
     if (low.size() > 3 && low.rfind("db", 0) == 0 && std::isspace((unsigned char)low[2])) {
         std::string_view rest = trim(std::string_view(low).substr(2));
-        int count = 0;
+        int added = 0;
         size_t i = 0;
         while (i < rest.size()) {
             while (i < rest.size() && (std::isspace((unsigned char)rest[i]) || rest[i] == ',')) ++i;
@@ -424,21 +556,71 @@ int parse_pure_nop_line(std::string_view line) {
             size_t tokStart = i;
             while (i < rest.size() && !std::isspace((unsigned char)rest[i]) && rest[i] != ',') ++i;
             std::string_view tok = rest.substr(tokStart, i - tokStart);
-            if (tok == "90" || tok == "0x90") {
-                ++count;
-                if (count > 32) return -1;
-            } else {
+            if (tok.size() > 2 && tok[0] == '0' && tok[1] == 'x') tok.remove_prefix(2);
+            if (tok.size() != 2 || !std::isxdigit((unsigned char)tok[0]) || !std::isxdigit((unsigned char)tok[1]))
                 return -1;
-            }
+            uint8_t b = (uint8_t)std::strtoul(std::string(tok).c_str(), nullptr, 16);
+            if (!allowNonNop && b != 0x90) return -1;
+            if (outBytes.size() >= 32) return -1;
+            outBytes.push_back(b);
+            ++added;
         }
-        return count > 0 ? count : -1;
+        return added > 0 ? 1 : -1;
     }
 
-    return -1; // Any other instruction/directive (jmp, mov, alloc, call, etc.)
+    return -1;
 }
 
-// Strict Tier 1 gate: returns true ONLY if the script is a single-site, offset-0
-// pure AOB-NOP patch with no {$lua}, no alloc, and no non-NOP instructions.
+// Parse a label line ("sym:" or "sym+4:"). Returns true if it matches `wantSym`
+// with offset in [0..64].
+bool parse_target_label_line(std::string_view lowLine, const std::string& wantSymLow, int& outOffset) {
+    if (lowLine.empty() || lowLine.back() != ':') return false;
+    std::string_view body = trim(lowLine.substr(0, lowLine.size() - 1));
+    if (body == wantSymLow) { outOffset = 0; return true; }
+    if (body.size() > wantSymLow.size() + 1 &&
+        body.substr(0, wantSymLow.size()) == wantSymLow &&
+        body[wantSymLow.size()] == '+') {
+        uintptr_t off = 0;
+        if (parse_hex(body.substr(wantSymLow.size() + 1), off) && off <= 64) {
+            outOffset = (int)off;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Parse bytes written under `wantSym[+off]:` inside an [ENABLE] or [DISABLE] section.
+bool parse_section_single_site_bytes(std::string_view sec, const std::string& wantSymLow,
+                                     bool allowNonNop, bool allowOffset,
+                                     int& outOffset, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    outOffset = 0;
+    bool insideLabel = false;
+    bool sawLabel = false;
+    size_t pos = 0;
+    while (pos < sec.size()) {
+        size_t nl = sec.find('\n', pos);
+        std::string_view line = trim(sec.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos));
+        pos = (nl == std::string_view::npos) ? sec.size() : nl + 1;
+        if (line.empty()) continue;
+        std::string lowLine = lower(std::string(line));
+        if (lowLine.back() == ':') {
+            int off = 0;
+            if (sawLabel || !parse_target_label_line(lowLine, wantSymLow, off)) return false;
+            if (!allowOffset && off != 0) return false;
+            outOffset = off;
+            insideLabel = true;
+            sawLabel = true;
+            continue;
+        }
+        int r = parse_pure_bytes_line(line, outBytes, allowNonNop);
+        if (r < 0) return false;
+        if (r > 0 && !insideLabel) return false;
+    }
+    return sawLabel && !outBytes.empty() && outBytes.size() <= 32;
+}
+
+// Tier 1B: Pure offset-0 AOB-NOP script.
 bool try_extract_tier1_aob_nop(const std::string& label, const std::string& clean,
                                const std::vector<ExtractedAobDir>& aobs,
                                bool hasLua, bool hasAlloc, CtAobNopCheat& out) {
@@ -451,44 +633,48 @@ bool try_extract_tier1_aob_nop(const std::string& label, const std::string& clea
         ? std::string_view(clean).substr(enPos + 8)
         : std::string_view(clean).substr(enPos + 8, disPos - (enPos + 8));
 
-    const std::string wantLabel = lower(aobs[0].symbol) + ":";
-    bool insideTargetLabel = false;
-    bool sawTargetLabel = false;
-    int nopBytes = 0;
-
-    size_t pos = 0;
-    while (pos < enableSec.size()) {
-        size_t nl = enableSec.find('\n', pos);
-        std::string_view line = trim(enableSec.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos));
-        pos = (nl == std::string_view::npos) ? enableSec.size() : nl + 1;
-        if (line.empty()) continue;
-
-        std::string lowLine = lower(std::string(line));
-        if (lowLine.back() == ':') {
-            if (lowLine == wantLabel) {
-                insideTargetLabel = true;
-                sawTargetLabel = true;
-                continue;
-            }
-            // Any other label (including sym+offset:) disqualifies Tier 1 (demote to Tier 2).
-            return false;
-        }
-
-        int n = parse_pure_nop_line(line);
-        if (n < 0) return false;
-        if (n > 0) {
-            if (!insideTargetLabel) return false;
-            nopBytes += n;
-            if (nopBytes > 32) return false;
-        }
-    }
-
-    if (!sawTargetLabel || nopBytes < 1 || nopBytes > 32) return false;
+    int off = 0;
+    std::vector<uint8_t> bytes;
+    if (!parse_section_single_site_bytes(enableSec, lower(aobs[0].symbol),
+                                         /*allowNonNop=*/false, /*allowOffset=*/false, off, bytes))
+        return false;
     out.description = label;
     out.symbol = aobs[0].symbol;
     out.module = aobs[0].module;
     out.aobPattern = aobs[0].pattern;
-    out.nopLength = nopBytes;
+    out.nopLength = (int)bytes.size();
+    return true;
+}
+
+// Tier 1C (ADR-066): Pure non-NOP byte-patch (or sym+offset: patch) ONLY when
+// [DISABLE] proves exact equal-length original bytes at the exact same offset.
+bool try_extract_tier1_byte_patch(const std::string& label, const std::string& clean,
+                                  const std::vector<ExtractedAobDir>& aobs,
+                                  bool hasLua, bool hasAlloc, CtBytePatchCheat& out) {
+    if (hasLua || hasAlloc || aobs.size() != 1) return false;
+    const std::string low = lower(clean);
+    size_t enPos = low.find("[enable]");
+    if (enPos == std::string::npos) return false;
+    size_t disPos = low.find("[disable]", enPos + 8);
+    if (disPos == std::string::npos) return false; // [DISABLE] original-byte proof is mandatory!
+
+    std::string_view enableSec  = std::string_view(clean).substr(enPos + 8, disPos - (enPos + 8));
+    std::string_view disableSec = std::string_view(clean).substr(disPos + 9);
+
+    const std::string symLow = lower(aobs[0].symbol);
+    int enOff = 0, disOff = 0;
+    std::vector<uint8_t> patchBytes, origBytes;
+    if (!parse_section_single_site_bytes(enableSec, symLow, true, true, enOff, patchBytes)) return false;
+    if (!parse_section_single_site_bytes(disableSec, symLow, true, true, disOff, origBytes)) return false;
+    if (enOff != disOff || patchBytes.size() != origBytes.size() || patchBytes == origBytes) return false;
+
+    out.description = label;
+    out.symbol = aobs[0].symbol;
+    out.module = aobs[0].module;
+    out.aobPattern = aobs[0].pattern;
+    out.siteOffset = enOff;
+    out.patchBytes = std::move(patchBytes);
+    out.origBytes = std::move(origBytes);
     return true;
 }
 
@@ -515,6 +701,233 @@ void add_blueprint_dedup(std::vector<CtBlueprintAob>& list, const ExtractedAobDi
     bp.hasLua = hasLua;
     bp.hasAlloc = hasAlloc;
     list.push_back(std::move(bp));
+}
+
+// Parent address frame for Tier 2 parent-relative child resolution (ADR-066).
+struct ParentFrame {
+    enum class Kind { None, ModuleRel, Absolute, Symbol };
+    Kind kind = Kind::None;
+    std::wstring module;
+    uintptr_t baseAddr = 0;
+    std::string symbol;
+    int64_t symOffset = 0;
+    bool symDeref = false;
+};
+
+// Recursively walk <CheatEntry> nodes with an explicit parent stack (depth <= kCtMaxXmlNesting).
+void walk_ct_entries(const std::string& xml, size_t rangeStart, size_t rangeEnd,
+                     const ParentFrame& parent, size_t depth,
+                     size_t& totalLuaScanned, CtImportResult& result) {
+    if (depth > kCtMaxXmlNesting) return;
+    size_t pos = rangeStart;
+    while (pos < rangeEnd) {
+        size_t open = xml.find("<CheatEntry", pos);
+        if (open == std::string::npos || open >= rangeEnd) break;
+        size_t openEnd = xml.find('>', open);
+        if (openEnd == std::string::npos || openEnd >= rangeEnd) break;
+
+        // Find matching </CheatEntry> by balanced depth counting.
+        size_t scan = openEnd + 1;
+        int nest = 1;
+        size_t closeTag = std::string::npos;
+        while (scan < rangeEnd && nest > 0) {
+            size_t nextOpen  = xml.find("<CheatEntry", scan);
+            size_t nextClose = xml.find("</CheatEntry>", scan);
+            if (nextClose == std::string::npos || nextClose >= rangeEnd) break;
+            if (nextOpen != std::string::npos && nextOpen < nextClose && nextOpen < rangeEnd) {
+                ++nest;
+                scan = nextOpen + 11;
+            } else {
+                --nest;
+                if (nest == 0) closeTag = nextClose;
+                scan = nextClose + 13;
+            }
+        }
+        if (closeTag == std::string::npos) break;
+        pos = closeTag + 13;
+
+        // Split this entry's own XML from its nested <CheatEntries> children.
+        size_t childBlockStart = xml.find("<CheatEntries", openEnd + 1);
+        size_t ownEnd = (childBlockStart != std::string::npos && childBlockStart < closeTag)
+                        ? childBlockStart : closeTag;
+        const std::string_view ownXml(xml.data() + open, ownEnd - open);
+        ++result.entries;
+
+        const std::string desc = unquote(element(ownXml, "Description"));
+        const std::string label = desc.empty() ? ("ct entry " + std::to_string(result.entries)) : desc;
+        const bool isGroupHeader = (trim(element(ownXml, "GroupHeader")) == "1");
+        ParentFrame myFrame;
+
+        // ── Tier 1B/1C & Tier 3: <AssemblerScript> ──────────────────────────
+        const std::string_view rawScript = element(ownXml, "AssemblerScript");
+        if (!rawScript.empty()) {
+            const size_t cap = std::min(rawScript.size(), kCtMaxScriptBytes);
+            const std::string unescaped = xml_unescape(rawScript.substr(0, cap));
+            const std::string clean = strip_aa_comments(unescaped);
+            const std::string lowClean = lower(clean);
+            const bool hasLua   = lowClean.find("{$lua}") != std::string::npos;
+            const bool hasAlloc = lowClean.find("alloc(") != std::string::npos ||
+                                  lowClean.find("globalalloc(") != std::string::npos;
+            std::vector<ExtractedAobDir> aobs;
+            if (hasLua && totalLuaScanned < kCtMaxTotalLuaBytes) {
+                const size_t rem = kCtMaxTotalLuaBytes - totalLuaScanned;
+                const size_t take = std::min(unescaped.size(), std::min(rem, kCtMaxScriptBytes));
+                totalLuaScanned += take;
+                aobs = extract_lua_aobs(unescaped, take);
+            } else {
+                aobs = extract_aob_directives(clean, kCtMaxScriptBytes);
+            }
+
+            CtAobNopCheat nopCheat;
+            CtBytePatchCheat bytePatch;
+            if (result.aobNops.size() < kCtMaxAobNops &&
+                try_extract_tier1_aob_nop(label, clean, aobs, hasLua, hasAlloc, nopCheat)) {
+                result.aobNops.push_back(std::move(nopCheat));
+                ++result.importedAobNop;
+            } else if (result.bytePatches.size() < kCtMaxBytePatches &&
+                       try_extract_tier1_byte_patch(label, clean, aobs, hasLua, hasAlloc, bytePatch)) {
+                result.bytePatches.push_back(std::move(bytePatch));
+                ++result.importedBytePatch;
+            } else {
+                for (const auto& d : aobs) {
+                    add_blueprint_dedup(result.blueprints, d, label, hasLua, hasAlloc);
+                }
+                ++result.skippedScript;
+                if (!aobs.empty()) {
+                    result.notes.push_back(label + ": complex AA script - " + std::to_string(aobs.size()) +
+                                           " AOB blueprint(s) extracted (not auto-executed)");
+                } else {
+                    result.notes.push_back(label + ": auto-assembler script - not imported, rewrite for Auto Asm");
+                }
+            }
+        } else if (!(isGroupHeader && element(ownXml, "Address").empty())) {
+            const std::string_view offsetsXml = element(ownXml, "Offsets");
+            const bool hasOffsets = !offsetsXml.empty();
+            const std::string typeText(element(ownXml, "VariableType"));
+            const int type = ct_type_index(typeText);
+            const std::string_view addrView = trim(element(ownXml, "Address"));
+
+            // ADR-066 Correction 2: ONLY resolve against parent when child's
+            // <Address> literally starts with '+' or '-'. Never add a group header's
+            // address to independent children.
+            bool handledRelativeChild = false;
+            if (!addrView.empty() && (addrView.front() == '+' || addrView.front() == '-') &&
+                parent.kind != ParentFrame::Kind::None && type >= 0) {
+                int64_t relOff = 0;
+                if (parse_signed_hex(addrView, relOff)) {
+                    handledRelativeChild = true;
+                    if (parent.kind == ParentFrame::Kind::ModuleRel && !hasOffsets) {
+                        int64_t sum = (int64_t)parent.baseAddr + relOff;
+                        if (sum >= 0) {
+                            CtCheat cheat;
+                            cheat.description = label;
+                            cheat.type = type;
+                            cheat.moduleRelative = true;
+                            cheat.module = parent.module;
+                            cheat.value = (uintptr_t)sum;
+                            myFrame.kind = ParentFrame::Kind::ModuleRel;
+                            myFrame.module = parent.module;
+                            myFrame.baseAddr = cheat.value;
+                            result.cheats.push_back(std::move(cheat));
+                            ++result.imported;
+                        }
+                    } else if (parent.kind == ParentFrame::Kind::Symbol) {
+                        if (result.symbolFields.size() < kCtMaxSymbolFields) {
+                            int64_t totalOff = parent.symOffset + relOff;
+                            result.symbolFields.push_back({parent.symbol, label, type, totalOff, parent.symDeref || hasOffsets});
+                            myFrame.kind = ParentFrame::Kind::Symbol;
+                            myFrame.symbol = parent.symbol;
+                            myFrame.symOffset = totalOff;
+                            myFrame.symDeref = parent.symDeref || hasOffsets;
+                        }
+                        ++result.skippedOther;
+                        result.notes.push_back(label + ": relative child resolved onto symbol '" + parent.symbol + "'");
+                    } else {
+                        ++result.skippedOther;
+                        result.notes.push_back(label + ": relative child address could not be resolved");
+                    }
+                }
+            }
+
+            if (!handledRelativeChild) {
+                if (type < 0) {
+                    if (hasOffsets) ++result.skippedPointer;
+                    else ++result.skippedOther;
+                    result.notes.push_back(label + ": unsupported type '" + typeText + "'");
+                } else {
+                    uintptr_t value = 0;
+                    std::wstring module;
+                    const AddrKind kind = parse_ct_address(addrView, value, module);
+                    if (kind == AddrKind::Unsupported) {
+                        std::vector<int64_t> symOffsets;
+                        std::string offReason;
+                        bool offsetsOk = !hasOffsets || parse_ct_offsets(offsetsXml, symOffsets, offReason);
+                        std::string symName;
+                        int64_t symOff = 0;
+                        bool symDeref = false;
+                        if (offsetsOk && result.symbolFields.size() < kCtMaxSymbolFields &&
+                            parse_ct_dynamic_symbol(addrView, hasOffsets, symOffsets, symName, symOff, symDeref)) {
+                            result.symbolFields.push_back({symName, label, type, symOff, symDeref});
+                            myFrame.kind = ParentFrame::Kind::Symbol;
+                            myFrame.symbol = symName;
+                            myFrame.symOffset = symOff;
+                            myFrame.symDeref = symDeref;
+                            if (hasOffsets) ++result.skippedPointer;
+                            else ++result.skippedOther;
+                            result.notes.push_back(label + ": dynamic symbol '" + symName + "' extracted as Struct blueprint");
+                        } else {
+                            if (hasOffsets) ++result.skippedPointer;
+                            else ++result.skippedOther;
+                            result.notes.push_back(label + ": address could not be represented");
+                        }
+                    } else if (kind == AddrKind::Absolute && value == 0) {
+                        ++result.skippedOther;
+                        result.notes.push_back(label + ": placeholder address 0 skipped");
+                    } else {
+                        CtCheat cheat;
+                        cheat.description = label;
+                        cheat.type = type;
+                        cheat.moduleRelative = kind == AddrKind::Relative;
+                        cheat.module = module;
+                        cheat.value = value;
+                        bool okToAdd = true;
+                        if (hasOffsets) {
+                            if (!cheat.moduleRelative) {
+                                ++result.skippedPointer;
+                                result.notes.push_back(label + ": pointer chain requires a module+offset base (fixed-address pointer skipped)");
+                                okToAdd = false;
+                            } else {
+                                std::string offReason;
+                                if (!parse_ct_offsets(offsetsXml, cheat.offsets, offReason)) {
+                                    ++result.skippedPointer;
+                                    result.notes.push_back(label + ": pointer chain skipped (" + offReason + ")");
+                                    okToAdd = false;
+                                } else {
+                                    cheat.isPointer = true;
+                                    ++result.importedPointer;
+                                }
+                            }
+                        }
+                        if (okToAdd) {
+                            if (!isGroupHeader) {
+                                myFrame.kind = cheat.moduleRelative ? ParentFrame::Kind::ModuleRel : ParentFrame::Kind::Absolute;
+                                myFrame.module = cheat.module;
+                                myFrame.baseAddr = cheat.value;
+                            }
+                            result.cheats.push_back(std::move(cheat));
+                            ++result.imported;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recurse into nested <CheatEntries> children with `myFrame` (empty for group headers).
+        if (childBlockStart != std::string::npos && childBlockStart < closeTag) {
+            walk_ct_entries(xml, childBlockStart, closeTag, isGroupHeader ? ParentFrame{} : myFrame,
+                            depth + 1, totalLuaScanned, result);
+        }
+    }
 }
 
 } // namespace
@@ -570,137 +983,23 @@ CtImportResult parse_ct(const std::string& xml) {
         return result;
     }
 
-    size_t pos = 0;
-    for (;;) {
-        size_t start = xml.find("<CheatEntry", pos);
-        if (start == std::string::npos) break;
-        size_t openEnd = xml.find('>', start);
-        if (openEnd == std::string::npos) break;
-        size_t close = xml.find("</CheatEntry>", openEnd + 1);
-        if (close == std::string::npos) break;
-        // Handle nested <CheatEntry> groups cleanly: if another <CheatEntry
-        // opens before this </CheatEntry>, slice only up to the nested child's
-        // <CheatEntries> (the parent's own header/script) and advance `pos`
-        // to the nested child so every child entry is visited!
-        size_t nested = xml.find("<CheatEntry", openEnd + 1);
-        std::string_view block;
-        if (nested != std::string::npos && nested < close) {
-            block = std::string_view(xml.data() + start, nested - start);
-            pos = nested;
-        } else {
-            block = std::string_view(xml.data() + start, (close + 13) - start);
-            pos = close + 13;
-        }
-        ++result.entries;
+    size_t totalLuaScanned = 0;
+    walk_ct_entries(xml, 0, xml.size(), ParentFrame{}, 0, totalLuaScanned, result);
 
-        // Skip pure group headers with no address and no script.
-        if (trim(element(block, "GroupHeader")) == "1" &&
-            element(block, "AssemblerScript").empty() &&
-            element(block, "Address").empty()) {
-            continue;
-        }
-
-        const std::string desc = unquote(element(block, "Description"));
-        const std::string label = desc.empty() ? ("ct entry " + std::to_string(result.entries)) : desc;
-
-        // ── Tier 1 & Tier 2A: <AssemblerScript> entries (ADR-065) ───────────
-        const std::string_view rawScript = element(block, "AssemblerScript");
-        if (!rawScript.empty()) {
-            const std::string unescaped = xml_unescape(rawScript.substr(0, std::min(rawScript.size(), kCtMaxScriptBytes)));
-            const std::string clean = strip_aa_comments(unescaped);
-            const std::string lowClean = lower(clean);
-            const bool hasLua   = lowClean.find("{$lua}") != std::string::npos;
-            const bool hasAlloc = lowClean.find("alloc(") != std::string::npos ||
-                                  lowClean.find("globalalloc(") != std::string::npos;
-            const auto aobs = extract_aob_directives(clean);
-
-            CtAobNopCheat nopCheat;
-            if (result.aobNops.size() < kCtMaxAobNops &&
-                try_extract_tier1_aob_nop(label, clean, aobs, hasLua, hasAlloc, nopCheat)) {
-                result.aobNops.push_back(std::move(nopCheat));
-                ++result.importedAobNop;
-                continue;
+    // Tier 3 (ADR-066): Bounded linear AOB mining from top-level <LuaScript> (never executed).
+    size_t luaStart = xml.find("<LuaScript");
+    if (luaStart != std::string::npos && totalLuaScanned < kCtMaxTotalLuaBytes) {
+        size_t gt = xml.find('>', luaStart);
+        size_t luaEnd = (gt != std::string::npos) ? xml.find("</LuaScript>", gt + 1) : std::string::npos;
+        if (gt != std::string::npos && luaEnd != std::string::npos && luaEnd > gt + 1) {
+            const size_t rem = kCtMaxTotalLuaBytes - totalLuaScanned;
+            const size_t take = std::min(luaEnd - (gt + 1), std::min(rem, kCtMaxScriptBytes));
+            const std::string luaText = xml_unescape(std::string_view(xml.data() + gt + 1, take));
+            const auto luaAobs = extract_lua_aobs(luaText, take);
+            for (const auto& d : luaAobs) {
+                add_blueprint_dedup(result.blueprints, d, "<LuaScript>", true, false);
             }
-
-            for (const auto& d : aobs) {
-                add_blueprint_dedup(result.blueprints, d, label, hasLua, hasAlloc);
-            }
-            ++result.skippedScript;
-            if (!aobs.empty()) {
-                result.notes.push_back(label + ": complex AA script - " + std::to_string(aobs.size()) +
-                                       " AOB blueprint(s) extracted (not auto-executed)");
-            } else {
-                result.notes.push_back(label + ": auto-assembler script - not imported, rewrite for Auto Asm");
-            }
-            continue;
         }
-
-        const std::string_view offsetsXml = element(block, "Offsets");
-        const bool hasOffsets = !offsetsXml.empty();
-
-        const std::string typeText(element(block, "VariableType"));
-        const int type = ct_type_index(typeText);
-        if (type < 0) {
-            if (hasOffsets) ++result.skippedPointer;
-            else ++result.skippedOther;
-            result.notes.push_back(label + ": unsupported type '" + typeText + "'");
-            continue;
-        }
-
-        const std::string_view addrView = element(block, "Address");
-        uintptr_t value = 0;
-        std::wstring module;
-        const AddrKind kind = parse_ct_address(addrView, value, module);
-        if (kind == AddrKind::Unsupported) {
-            // Tier 2B: check if this is a dynamic script symbol (e.g. player_ptr + 0xC).
-            std::vector<int64_t> symOffsets;
-            std::string offReason;
-            bool offsetsOk = !hasOffsets || parse_ct_offsets(offsetsXml, symOffsets, offReason);
-            std::string symName;
-            int64_t symOff = 0;
-            bool symDeref = false;
-            if (offsetsOk && result.symbolFields.size() < kCtMaxSymbolFields &&
-                parse_ct_dynamic_symbol(addrView, hasOffsets, symOffsets, symName, symOff, symDeref)) {
-                result.symbolFields.push_back({symName, label, type, symOff, symDeref});
-                if (hasOffsets) ++result.skippedPointer;
-                else ++result.skippedOther;
-                result.notes.push_back(label + ": dynamic symbol '" + symName + "' extracted as Struct blueprint");
-                continue;
-            }
-            if (hasOffsets) ++result.skippedPointer;
-            else ++result.skippedOther;
-            result.notes.push_back(label + ": address could not be represented");
-            continue;
-        }
-
-        if (kind == AddrKind::Absolute && value == 0) {
-            ++result.skippedOther;
-            result.notes.push_back(label + ": placeholder address 0 skipped");
-            continue;
-        }
-        CtCheat cheat;
-        cheat.description = label;
-        cheat.type = type;
-        cheat.moduleRelative = kind == AddrKind::Relative;
-        cheat.module = module;
-        cheat.value = value;
-        if (hasOffsets) {
-            if (!cheat.moduleRelative) {
-                ++result.skippedPointer;
-                result.notes.push_back(label + ": pointer chain requires a module+offset base (fixed-address pointer skipped)");
-                continue;
-            }
-            std::string offReason;
-            if (!parse_ct_offsets(offsetsXml, cheat.offsets, offReason)) {
-                ++result.skippedPointer;
-                result.notes.push_back(label + ": pointer chain skipped (" + offReason + ")");
-                continue;
-            }
-            cheat.isPointer = true;
-            ++result.importedPointer;
-        }
-        result.cheats.push_back(std::move(cheat));
-        ++result.imported;
     }
     return result;
 }
