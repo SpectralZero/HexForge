@@ -3,12 +3,13 @@
 **A native, fail-closed Windows x64 reverse-engineering workbench and single-file standalone trainer studio.**
 
 [![release](https://img.shields.io/badge/release-v2.8.0-7D5CFF?style=flat-square)](https://github.com/SpectralZero/HexForge/releases/tag/v2.8.0)
+[![HexForge Learn](https://img.shields.io/badge/HexForge_Learn-Interactive_3D_RE_Studio-E8834A?style=flat-square)](https://hexforge-learn.solay-abris.workers.dev/)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)
 ![language](https://img.shields.io/badge/language-C17%20%2F%20C%2B%2B20-00599C?style=flat-square)
 ![runtime](https://img.shields.io/badge/runtime-DirectX%2011%20%2F%2012-107C10?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)
 
-**[Download Latest Release (v2.8.0)](https://github.com/SpectralZero/HexForge/releases/latest)** · **[Read the Wiki](https://github.com/SpectralZero/HexForge/wiki)** · **[Hard-Logic Playbook](https://github.com/SpectralZero/HexForge/wiki/Hard-Logic-Playbook)** · **[Release Notes](docs/releases/v2.8.0.md)** · **[ADR Log](docs/DECISIONS.md)**
+**[Download Latest Release (v2.8.0)](https://github.com/SpectralZero/HexForge/releases/latest)** · **[Interactive 3D Learning Studio](https://hexforge-learn.solay-abris.workers.dev/)** · **[Read the Wiki](https://github.com/SpectralZero/HexForge/wiki)** · **[Hard-Logic Playbook](https://github.com/SpectralZero/HexForge/wiki/Hard-Logic-Playbook)** · **[Release Notes](docs/releases/v2.8.0.md)** · **[ADR Log](docs/DECISIONS.md)**
 
 ---
 
@@ -17,11 +18,30 @@
 - **Fast Discovery:** AVX2 memory scanner, streaming memory-mapped snapshots & semantic diff (~40 MiB peak RAM on multi-GB captures), entity clustering, and live struct dissection with `Compare B` instance diffing and C++ header export.
 - **Live + Static PE Analysis:** Open live processes or static PE32/PE32+ binaries from disk — Zydis disassembler, local PDB & `.map`/JSON symbol import, `.pdata` call graph, module Strings/IAT/`FF 15` XREFs, and non-destructive `Save Patched Copy As…`.
 - **Crash-Safe Find Writes & Tracing:** Catch exact writers with external Hardware BP or opt-in in-process **VEH+DR0** (full GP/XMM + stack context, zero debug-detach crash window), plus an observation-only `< 0.1 µs/call` function tracer with differential **Trace Diff**.
-- **Certified Code Caves & In-Process Lua 5.4:** Syntax-highlighted Auto Asm and Lua IDEs with live byte preview, up to 128 relocating trampoline hooks, opt-in register/float mutation, DX11 in-game overlay, and fail-closed **De-inject runtime** (Stage A deactivate / Stage B verified unload).
-- **Single-File Standalone Trainer Export:** Export one self-contained `.exe` carrying static CRT/deps, embedded runtime, Inter + JetBrains Mono fonts, 9 dark RE themes (`Obsidian` default), `#VERSION` build health validation, and an in-game DX11 overlay — zero side DLLs and no Studio required.
+- **Certified Code Caves & In-Process Lua 5.4:** Syntax-highlighted Auto Asm and Lua IDEs with live byte preview, up to 128 relocating trampoline hooks, opt-in register/float mutation, DirectX 11 & 12 in-game overlays, and fail-closed **De-inject runtime** (Stage A deactivate / Stage B verified unload).
+- **Single-File Standalone Trainer Export & 4-Tier `.CT` Engine:** Export one self-contained `.exe` carrying static CRT/deps, embedded runtime, Inter + JetBrains Mono fonts, 9 dark RE themes (`Obsidian` default), `#VERSION` build health validation, and an in-game DX11/DX12 overlay — plus a fail-closed 4-tier `.CT` importer with proven byte patches, bounded Lua AOB mining, and live target batch validation.
 - **Multi-Game `.hxproj` Workspaces:** Per-target session bundles referencing xrefs, structs, trainers, and traces by relative path with cross-target refusal and automatic cheat-OFF sanitization on load.
 
-> Deep guides, Lua API reference, Auto Asm rules, and troubleshooting live in the **[HexForge Wiki](https://github.com/SpectralZero/HexForge/wiki)**.
+---
+
+## Learn Reverse Engineering in 3D — HexForge Learn
+
+> [!TIP]
+> **New to x64 reverse engineering or want to master HexForge hands-on?** Launch **[HexForge Learn — Interactive 3D RE Studio](https://hexforge-learn.solay-abris.workers.dev/)** directly in your browser — zero install required.
+
+| Interactive Curriculum | Playable RE Playground | Practice & Mastery |
+| :--- | :--- | :--- |
+| **15 Modules · 85 3D/Isometric Lessons**<br>From memory fundamentals to x64 assembly, pointer chains, hooks, and HexForge v2.8.0 workflows. | **In-Browser Dungeon Arena**<br>Practice scanning, pointer chasing, struct dissection, and patching against a live simulated target. | **55+ Auto-Graded Exercises**<br>Hands-on challenges with instant verification plus a searchable interactive Reference. |
+
+<p align="left">
+  <a href="https://hexforge-learn.solay-abris.workers.dev/">
+    <img src="https://img.shields.io/badge/Launch_HexForge_Learn-Interactive_3D_RE_Studio_%E2%86%92-E8834A?style=for-the-badge" alt="Launch HexForge Learn — Interactive 3D RE Studio" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/SpectralZero/HexForge/wiki">
+    <img src="https://img.shields.io/badge/Read_the_Wiki-Deep_Guides_%26_API-7D5CFF?style=for-the-badge" alt="Read the HexForge Wiki" />
+  </a>
+</p>
 
 ---
 
@@ -50,6 +70,10 @@
 
 ### DirectX 11 In-Game Overlay
 ![HexForge DX11 In-Game Overlay](docs/images/overlay.png)
+
+### Interactive 3D Learning Studio — 85 Lessons & In-Browser RE Playground
+[![HexForge Learn — Interactive 3D RE Studio](docs/images/hexforge-learn.jpg)](https://hexforge-learn.solay-abris.workers.dev/)
+> **[Launch HexForge Learn →](https://hexforge-learn.solay-abris.workers.dev/)** — 15 modules (85 interactive 3D/isometric lessons from zero to x64 RE & HexForge v2.8.0), playable Dungeon Arena RE Playground, 62 auto-graded exercises, and interactive Reference.
 
 ---
 
@@ -105,6 +129,7 @@ Latest verified **v2.4.0 / v2.4.1** heavy gate: **3 iterations, 12 suites each, 
 
 ## Documentation & Contributing
 
+- **[HexForge Learn — Interactive 3D RE Studio](https://hexforge-learn.solay-abris.workers.dev/)** — 15 modules (85 interactive 3D/isometric lessons from zero to x64 RE & HexForge v2.8.0 mastery), playable in-browser Dungeon Arena RE Playground, 62 auto-graded exercises, and interactive Reference.
 - **[HexForge Wiki](https://github.com/SpectralZero/HexForge/wiki)** — Quick Start, Hard-Logic Playbook, Analysis Suite, VEH+DR0, Auto Asm, Lua API, Trainer Export, Troubleshooting, Roadmap.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · **[docs/DECISIONS.md](docs/DECISIONS.md)** · **[docs/TEST_MAP.md](docs/TEST_MAP.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** · **[ACCESSIBILITY.md](ACCESSIBILITY.md)**
 
