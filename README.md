@@ -13,6 +13,10 @@
 
 ---
 
+https://github.com/user-attachments/assets/0fa79f35-09ba-4362-9afa-73169e5369a5
+
+---
+
 ## What HexForge Does
 
 - **Fast Discovery:** AVX2 memory scanner, streaming memory-mapped snapshots & semantic diff (~40 MiB peak RAM on multi-GB captures), entity clustering, and live struct dissection with `Compare B` instance diffing and C++ header export.
